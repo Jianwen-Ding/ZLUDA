@@ -147,4 +147,4 @@ done
 
 [ -n "$out" ] || out=a.out
 run "$ZCC_CLANG" -fPIC "${hostonly[@]}" "${newobjs[@]}" "${objs[@]}" -o "$out" -L"$ZCC_LIB" -lzcudart -lcuda \
-  -Wl,-rpath,"$ZCC_LIB" "${linkargs[@]}" -lm -lpthread
+  -Wl,-rpath,"$ZCC_LIB" -Wl,--allow-shlib-undefined "${linkargs[@]}" -lm -lpthread

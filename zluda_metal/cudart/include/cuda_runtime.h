@@ -10,8 +10,8 @@
 #ifndef ZL_CUDA_RUNTIME_H
 #define ZL_CUDA_RUNTIME_H
 
-#if !defined(__CUDA__) || !defined(__cplusplus)
-#error "cuda_runtime.h: compile with clang -x cuda (C++)"
+#ifndef __cplusplus
+#error "cuda_runtime.h: C++ only"
 #endif
 
 #ifndef CUDA_VERSION
@@ -19,15 +19,18 @@
 #endif
 #define CUDART_VERSION CUDA_VERSION
 #define __CUDART_API_VERSION CUDA_VERSION
+#ifdef __CUDA__
 #ifndef __CUDACC__
 #define __CUDACC__ 1
 #endif
 #define __CUDACC_VER_MAJOR__ (CUDA_VERSION / 1000)
 #define __CUDACC_VER_MINOR__ ((CUDA_VERSION % 1000) / 10)
 #define __CUDACC_VER_BUILD__ 0
-#define __NV_NO_HOST_COMPILER_CHECK 1
+#endif
 
+#ifdef __CUDA__
 #include <__clang_cuda_math_forward_declares.h>
+#endif
 #include <cmath>
 #include <cstdlib>
 #include <cstddef>
@@ -38,7 +41,8 @@
 #include <string.h>
 #include <stdio.h>
 
-/* host_defines */
+/* host_defines; plain C++ host files see the execution space qualifiers as nothing */
+#ifdef __CUDA__
 #define __host__ __attribute__((host))
 #define __device__ __attribute__((device))
 #define __global__ __attribute__((global))
@@ -46,14 +50,24 @@
 #define __constant__ __attribute__((constant))
 #define __managed__ __attribute__((managed))
 #define __launch_bounds__(...) __attribute__((launch_bounds(__VA_ARGS__)))
+#else
+#define __host__
+#define __device__
+#define __global__
+#define __shared__
+#define __constant__
+#define __managed__
+#define __launch_bounds__(...)
+#define __grid_constant__
+#endif
+#ifdef __CUDA__
+#define __grid_constant__ __attribute__((grid_constant))
+#endif
 #define __noinline__ __attribute__((noinline))
 #define __forceinline__ __inline__ __attribute__((always_inline))
 #define __inline_hint__ __attribute__((nv_inline_hint))
 #define __align__(n) __attribute__((aligned(n)))
-#define __thread__ __thread
-#define __restrict__ __restrict
 #define __builtin_align__(a) __align__(a)
-#define __grid_constant__ __attribute__((grid_constant))
 #define __device_builtin__
 #define __cudart_builtin__
 #define __location__(a) __##a##__
@@ -63,6 +77,7 @@
 #include "zl_vector_types.h"
 #include "zl_driver_types.h"
 
+#ifdef __CUDA__
 /* builtin variables (threadIdx, ...) and their conversions to dim3 / uint3 */
 #include <__clang_cuda_builtin_vars.h>
 __device__ inline __cuda_builtin_threadIdx_t::operator dim3() const { return dim3(x, y, z); }
@@ -74,7 +89,11 @@ __device__ inline __cuda_builtin_blockDim_t::operator uint3() const { return {x,
 __device__ inline __cuda_builtin_gridDim_t::operator dim3() const { return dim3(x, y, z); }
 __device__ inline __cuda_builtin_gridDim_t::operator uint3() const { return {x, y, z}; }
 
+#endif
+
 #include "zl_runtime_api.h"
+
+#ifdef __CUDA__
 
 /* device functions: clang's wrappers over __nv_* (libdevice) and NVVM builtins */
 #ifndef __USE_FAST_MATH__
@@ -133,6 +152,29 @@ static __device__ __forceinline__ unsigned int __isLocal(const void *p) { return
 
 #include "zl_device_functions.h"
 
+/* host overloads of min / max; clang's headers have the int device ones, so add the rest on both sides */
+static inline __host__ int min(int a, int b) { return a < b ? a : b; }
+static inline __host__ int max(int a, int b) { return a > b ? a : b; }
+#define ZL_MM(T, A, B)                                                                                           \
+  static inline __host__ __device__ T min(A a, B b) { return (T)a < (T)b ? (T)a : (T)b; }                        \
+  static inline __host__ __device__ T max(A a, B b) { return (T)a > (T)b ? (T)a : (T)b; }
+#define ZL_MM3(T, S, U) ZL_MM(T, U, U) ZL_MM(T, S, U) ZL_MM(T, U, S)
+ZL_MM3(unsigned, int, unsigned)
+ZL_MM(long, long, long)
+ZL_MM3(unsigned long, long, unsigned long)
+ZL_MM(long long, long long, long long)
+ZL_MM3(unsigned long long, long long, unsigned long long)
+#undef ZL_MM3
+#undef ZL_MM
+#define ZL_MF(T, A, B, S)                                                                                        \
+  static inline __host__ __device__ T min(A a, B b) { return __builtin_fmin##S((T)a, (T)b); }                    \
+  static inline __host__ __device__ T max(A a, B b) { return __builtin_fmax##S((T)a, (T)b); }
+ZL_MF(float, float, float, f)
+ZL_MF(double, double, double, )
+ZL_MF(double, float, double, )
+ZL_MF(double, double, float, )
+#undef ZL_MF
+
 /* zcc compiles the device and host sides in parallel: the host side registers a key ("ZLPTX:<id>") as its GPU
  * binary, and this constructor (which runs before clang's registration constructors) tells the runtime where the
  * PTX linked in under that id is. */
@@ -144,4 +186,5 @@ static void __attribute__((constructor(101), used)) __zl_register_ptx_ctor(void)
 }
 #endif
 
+#endif /* __CUDA__ */
 #endif

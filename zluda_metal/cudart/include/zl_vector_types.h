@@ -31,17 +31,17 @@ ZL_VEC(double, double, 16, 16)
 
 struct dim3 {
   unsigned int x, y, z;
-  __attribute__((host, device)) constexpr dim3(unsigned int vx = 1, unsigned int vy = 1, unsigned int vz = 1)
+  __host__ __device__ constexpr dim3(unsigned int vx = 1, unsigned int vy = 1, unsigned int vz = 1)
       : x(vx), y(vy), z(vz) {}
-  __attribute__((host, device)) constexpr dim3(uint3 v) : x(v.x), y(v.y), z(v.z) {}
-  __attribute__((host, device)) constexpr operator uint3() const { return uint3{x, y, z}; }
+  __host__ __device__ constexpr dim3(uint3 v) : x(v.x), y(v.y), z(v.z) {}
+  __host__ __device__ constexpr operator uint3() const { return uint3{x, y, z}; }
 };
 typedef struct dim3 dim3;
 
-#define ZL_MAKE1(N, T) static inline __attribute__((host, device)) N##1 make_##N##1(T x) { N##1 r; r.x = x; return r; }
-#define ZL_MAKE2(N, T) static inline __attribute__((host, device)) N##2 make_##N##2(T x, T y) { N##2 r; r.x = x; r.y = y; return r; }
-#define ZL_MAKE3(N, T) static inline __attribute__((host, device)) N##3 make_##N##3(T x, T y, T z) { N##3 r; r.x = x; r.y = y; r.z = z; return r; }
-#define ZL_MAKE4(N, T) static inline __attribute__((host, device)) N##4 make_##N##4(T x, T y, T z, T w) { N##4 r; r.x = x; r.y = y; r.z = z; r.w = w; return r; }
+#define ZL_MAKE1(N, T) static inline __host__ __device__ N##1 make_##N##1(T x) { N##1 r; r.x = x; return r; }
+#define ZL_MAKE2(N, T) static inline __host__ __device__ N##2 make_##N##2(T x, T y) { N##2 r; r.x = x; r.y = y; return r; }
+#define ZL_MAKE3(N, T) static inline __host__ __device__ N##3 make_##N##3(T x, T y, T z) { N##3 r; r.x = x; r.y = y; r.z = z; return r; }
+#define ZL_MAKE4(N, T) static inline __host__ __device__ N##4 make_##N##4(T x, T y, T z, T w) { N##4 r; r.x = x; r.y = y; r.z = z; r.w = w; return r; }
 #define ZL_MAKE(N, T) ZL_MAKE1(N, T) ZL_MAKE2(N, T) ZL_MAKE3(N, T) ZL_MAKE4(N, T)
 ZL_MAKE(char, signed char)
 ZL_MAKE(uchar, unsigned char)

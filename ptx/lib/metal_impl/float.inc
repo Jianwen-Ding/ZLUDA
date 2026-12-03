@@ -738,6 +738,8 @@
     // table of exceptions
     static inline uint32_t f_exp2_all(uint32_t a)
     {
+        // (the exception's load first: it depends on the operand alone, and its latency then overlaps the evaluation)
+        uint64_t e = EX2_FIX[(a * EX2_FIX_MUL) >> 26];
         float x = __builtin_bit_cast(float, a);
         const float shift = 0x1.8p23f;
         float kf = ND_SUB(ND_FMA(x, 32.0f, shift), shift);
@@ -780,7 +782,6 @@
             float rem = ND_ADD(ND_SUB(yh, n0), yl);
             r = (uint32_t)(int)n0 + (rem > 0.5f) - (rem < -0.5f);
         }
-        uint64_t e = EX2_FIX[(a * EX2_FIX_MUL) >> 26];
         return (uint32_t)(e >> 32) == a ? (uint32_t)e : r;
     }
 #undef ND_ADD
@@ -814,11 +815,12 @@
     // table of exceptions
     static inline uint32_t f_tanh_fast(uint32_t ua)
     {
+        // (the exception's load first: it depends on the operand alone, and its latency then overlaps the evaluation)
+        uint64_t e = TANH_FIX[(ua * TANH_FIX_MUL) >> 26];
         float ep, em;
         f_exp_pm(__builtin_bit_cast(float, ua), &ep, &em);
         float num = __zluda_nd_fsub_f32(ep, em), den = __zluda_nd_fadd_f32(ep, em);
         uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(num, den));
-        uint64_t e = TANH_FIX[(ua * TANH_FIX_MUL) >> 26];
         if ((uint32_t)(e >> 32) == ua)
             r = (uint32_t)e;
         return r;

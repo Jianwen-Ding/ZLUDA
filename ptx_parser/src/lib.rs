@@ -20,6 +20,11 @@ use winnow::{
 use winnow::{prelude::*, Stateful};
 
 mod ast;
+mod helper_table;
+mod helpers;
+mod preprocess;
+mod preprocess_calls;
+pub use preprocess::preprocess;
 pub use ast::*;
 
 impl From<RawMulIntControl> for ast::MulIntControl {
@@ -111,6 +116,11 @@ struct PtxParserState<'a, 'input> {
     errors: &'a mut Vec<PtxError<'input>>,
     function_declarations:
         FxHashMap<&'input str, (Vec<(ast::Type, StateSpace)>, Vec<(ast::Type, StateSpace)>)>,
+    /// names of the `.reg .pred` variables declared so far (instructions whose operand may be a predicate or an
+    /// integer, such as cp.async's ignore-src / src-size)
+    pred_regs: rustc_hash::FxHashSet<&'input str>,
+    /// instructions that follow the last fallback instruction (helper_table::extra), under its predicate
+    helper_extra: Vec<ast::Instruction<ParsedOperandStr<'input>>>,
 }
 
 impl<'a, 'input> PtxParserState<'a, 'input> {
@@ -119,6 +129,26 @@ impl<'a, 'input> PtxParserState<'a, 'input> {
             text,
             errors,
             function_declarations: FxHashMap::default(),
+            pred_regs: Default::default(),
+            helper_extra: Vec::new(),
+        }
+    }
+
+    fn record_preds(&mut self, var: &MultiVariable<&'input str>) {
+        match var {
+            MultiVariable::List(items) => items.iter().for_each(|v| self.record_preds(v)),
+            MultiVariable::Names { info, names } => {
+                if info.v_type == ast::Type::Scalar(ScalarType::Pred) {
+                    self.pred_regs.extend(names.iter().copied());
+                }
+            }
+            MultiVariable::Parameterized { info, name, count } => {
+                if info.v_type == ast::Type::Scalar(ScalarType::Pred) {
+                    for i in 0..*count {
+                        self.pred_regs.insert(&*Box::leak(format!("{name}{i}").into_boxed_str()));
+                    }
+                }
+            }
         }
     }
 
@@ -397,6 +427,42 @@ fn reg_or_immediate<'a, 'input>(
         alt((
             immediate_value.map(|imm| ast::RegOrImmediate::Imm(imm)),
             ident.map(|id| ast::RegOrImmediate::Reg(id)),
+        )),
+    )
+    .parse_next(stream)
+}
+
+/// a value of a module-variable initializer (PTX ISA 5.4.4): a constant, a variable's address `var`, `var+offset`,
+/// or a mask of an address `0xff00(var+offset)`
+fn init_value<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<ast::RegOrImmediate<&'input str>> {
+    fn imm_i64(x: ast::ImmediateValue) -> i64 {
+        match x {
+            ast::ImmediateValue::U64(x) => x as i64,
+            ast::ImmediateValue::S64(x) => x,
+            _ => 0,
+        }
+    }
+    fn sym_offset<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<(&'input str, i64)> {
+        (
+            ident,
+            opt((alt((Token::Plus.value(1i64), Token::Minus.value(-1i64))), int_immediate)),
+        )
+            .map(|(id, off)| (id, off.map(|(sign, x)| sign * imm_i64(x)).unwrap_or(0)))
+            .parse_next(stream)
+    }
+    trace(
+        "init_value",
+        alt((
+            (int_immediate, Token::LParen, sym_offset, Token::RParen)
+                .map(|(m, _, (id, off), _)| ast::RegOrImmediate::SymOffset(id, off, imm_i64(m) as u64)),
+            sym_offset.map(|(id, off)| {
+                if off == 0 {
+                    ast::RegOrImmediate::Reg(id)
+                } else {
+                    ast::RegOrImmediate::SymOffset(id, off, 0)
+                }
+            }),
+            immediate_value.map(ast::RegOrImmediate::Imm),
         )),
     )
     .parse_next(stream)
@@ -759,6 +825,9 @@ fn tuning_directive<'a, 'input>(
         (Token::DotMaxntid, _) => tuple1to3_u32.map(|(nx, ny, nz)| ast::TuningDirective::MaxNtid(nx, ny, nz)),
         (Token::DotReqntid, _) => tuple1to3_u32.map(|(nx, ny, nz)| ast::TuningDirective::ReqNtid(nx, ny, nz)),
         (Token::DotMinnctapersm, _) => u32.map(ast::TuningDirective::MinNCtaPerSm),
+        (Token::DotReqnctapercluster, _) => tuple1to3_u32.map(|(nx, ny, nz)| ast::TuningDirective::ReqNCtaPerCluster(nx, ny, nz)),
+        (Token::DotExplicitcluster, _) => empty.map(|_| ast::TuningDirective::ExplicitCluster),
+        (Token::DotMaxclusterrank, _) => u32.map(ast::TuningDirective::MaxClusterRank),
         (Token::DotNoreturn, _) => empty.map(|_| ast::TuningDirective::NoReturn),
         _ => fail
     }
@@ -876,12 +945,14 @@ fn statement<'a, 'input>(
             label.map(Some),
             debug_directive.map(|_| None),
             terminated(
-                method_space
-                    .flat_map(|space| multi_variable(false, space))
-                    .map(|var| Some(Statement::Variable(var))),
+                variable_statement,
                 Token::Semicolon,
             ),
+            // instructions the fallback lowers although the grammar accepts them
+            preempt_statement,
             predicated_instruction.map(Some),
+            // instructions outside the grammar: helpers.rs / helper_table.rs
+            helper_statement,
             pragma.map(|_| None),
             block_statement.map(Some),
         )),
@@ -890,6 +961,46 @@ fn statement<'a, 'input>(
     )
     .map(Option::flatten)
     .parse_next(stream)
+}
+
+fn preempt_statement<'a, 'input>(
+    stream: &mut PtxParser<'a, 'input>,
+) -> PResult<Option<Statement<ParsedOperandStr<'input>>>> {
+    let (p, i, _) = (opt(pred_at), helpers::preempt_instruction, Token::Semicolon).parse_next(stream)?;
+    with_helper_extra(stream, p, i)
+}
+
+fn helper_statement<'a, 'input>(
+    stream: &mut PtxParser<'a, 'input>,
+) -> PResult<Option<Statement<ParsedOperandStr<'input>>>> {
+    let (p, i, _) = (opt(pred_at), helpers::helper_instruction, Token::Semicolon).parse_next(stream)?;
+    with_helper_extra(stream, p, i)
+}
+
+/// the fallback instruction and the instructions that follow it (helper_table::extra), under its predicate
+fn with_helper_extra<'a, 'input>(
+    stream: &mut PtxParser<'a, 'input>,
+    p: Option<ast::PredAt<&'input str>>,
+    i: ast::Instruction<ParsedOperandStr<'input>>,
+) -> PResult<Option<Statement<ParsedOperandStr<'input>>>> {
+    let extra = std::mem::take(&mut stream.state.helper_extra);
+    if extra.is_empty() {
+        return Ok(Some(ast::Statement::Instruction(p, i)));
+    }
+    let cp = |p: &Option<ast::PredAt<&'input str>>| p.as_ref().map(|x| ast::PredAt { not: x.not, label: x.label });
+    let mut v = vec![ast::Statement::Instruction(cp(&p), i)];
+    v.extend(extra.into_iter().map(|e| ast::Statement::Instruction(cp(&p), e)));
+    Ok(Some(ast::Statement::Block(v)))
+}
+
+fn variable_statement<'a, 'input>(
+    stream: &mut PtxParser<'a, 'input>,
+) -> PResult<Option<Statement<ParsedOperandStr<'input>>>> {
+    let var = method_space
+        .flat_map(|space| multi_variable(false, space))
+        .parse_next(stream)?;
+    stream.state.record_preds(&var);
+    Ok(Some(Statement::Variable(var)))
 }
 
 fn take_till_end_of_statement<
@@ -1103,36 +1214,18 @@ fn multi_variable<'a, 'input: 'a>(
     trace(
         "multi_variable",
         move |stream: &mut PtxParser<'a, 'input>| {
-            let (parsed_type, names, count): (_, Vec<_>, _) = (
-                variable_info(state_space),
-                separated(1.., ident, Token::Comma),
-                // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parameterized-variable-names
-                opt(delimited(Token::Lt, u32.verify(|x| *x != 0), Token::Gt)),
-            )
-                .parse_next(stream)?;
+            let parsed_type = variable_info(state_space).parse_next(stream)?;
             let (align, vector, type_) = match parsed_type {
-                ParsedType::Texref => {
-                    if count.is_some() {
-                        return Err(ErrMode::from_error_kind(stream, ErrorKind::Verify));
-                    }
+                ParsedType::Texref | ParsedType::Surfref => {
+                    let names: Vec<_> = separated(1.., ident, Token::Comma).parse_next(stream)?;
                     return Ok(MultiVariable::Names {
                         info: VariableInfo {
                             align: None,
-                            v_type: Type::Texref,
-                            state_space,
-                            array_init: Vec::new(),
-                        },
-                        names,
-                    });
-                }
-                ParsedType::Surfref => {
-                    if count.is_some() {
-                        return Err(ErrMode::from_error_kind(stream, ErrorKind::Verify));
-                    }
-                    return Ok(MultiVariable::Names {
-                        info: VariableInfo {
-                            align: None,
-                            v_type: Type::Surfref,
+                            v_type: if matches!(parsed_type, ParsedType::Texref) {
+                                Type::Texref
+                            } else {
+                                Type::Surfref
+                            },
                             state_space,
                             array_init: Vec::new(),
                         },
@@ -1145,50 +1238,81 @@ fn multi_variable<'a, 'input: 'a>(
                     scalar,
                 } => (align, vector, scalar),
             };
-            if let Some(count) = count {
-                if names.len() > 1 {
-                    // nvcc does not support parameterized variable names in comma-separated lists of names.
-                    return Err(ErrMode::from_error_kind(stream, ErrorKind::Verify));
-                }
-                let name = names[0];
-                return Ok(MultiVariable::Parameterized {
-                    info: VariableInfo {
-                        align,
-                        v_type: Type::maybe_vector_parsed(vector, type_),
-                        state_space,
-                        array_init: Vec::new(),
-                    },
-                    name,
-                    count,
-                });
-            }
-            let array_dimensions = if state_space != StateSpace::Reg {
-                opt(array_dimensions).parse_next(stream)?
-            } else {
-                None
-            };
-            let initializer = match state_space {
-                StateSpace::Global | StateSpace::Const => match array_dimensions {
-                    Some(ref dimensions) => {
-                        array_initializer(type_, vector, dimensions).parse_next(stream)?
+            // A comma-separated list of names, each with its own parameterized count
+            // (`%r<4>`), array dimensions and initializer:
+            // `.reg .b32 %r<4>, %x<2>, t;` `.shared .u32 a[4], b;`
+            let mut items: Vec<MultiVariable<&'input str>> = Vec::new();
+            loop {
+                let name = ident.parse_next(stream)?;
+                // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parameterized-variable-names
+                let count =
+                    opt(delimited(Token::Lt, u32.verify(|x| *x != 0), Token::Gt)).parse_next(stream)?;
+                if let Some(count) = count {
+                    items.push(MultiVariable::Parameterized {
+                        info: VariableInfo {
+                            align,
+                            v_type: Type::maybe_vector_parsed(vector, type_),
+                            state_space,
+                            array_init: Vec::new(),
+                        },
+                        name,
+                        count,
+                    });
+                } else {
+                    let mut array_dimensions = opt(array_dimensions).parse_next(stream)?;
+                    let initializer = match state_space {
+                        StateSpace::Global | StateSpace::Const
+                            if matches!(stream.input.first(), Some((Token::Eq, _))) =>
+                        {
+                            let mut dims = array_dimensions.clone().unwrap_or_default();
+                            let init = shaped_initializer(stream, type_, vector, &mut dims)?;
+                            if array_dimensions.is_some() {
+                                array_dimensions = Some(dims);
+                            }
+                            init
+                        }
+                        StateSpace::Global | StateSpace::Const => match array_dimensions {
+                            Some(ref dimensions) => {
+                                array_initializer(type_, vector, dimensions).parse_next(stream)?
+                            }
+                            None => value_initializer(type_, vector).parse_next(stream)?,
+                        },
+                        _ => Vec::new(),
+                    };
+                    if let Some(ref dims) = array_dimensions {
+                        if !extern_ && dims[0] == 0 {
+                            return Err(ErrMode::from_error_kind(stream, ErrorKind::Verify));
+                        }
                     }
-                    None => value_initializer(type_, vector).parse_next(stream)?,
-                },
-                _ => Vec::new(),
-            };
-            if let Some(ref dims) = array_dimensions {
-                if !extern_ && dims[0] == 0 {
-                    return Err(ErrMode::from_error_kind(stream, ErrorKind::Verify));
+                    let info = VariableInfo {
+                        align,
+                        v_type: Type::maybe_array(vector, type_, array_dimensions),
+                        state_space,
+                        array_init: initializer,
+                    };
+                    // merge plain names of one type into one Names entry
+                    match items.last_mut() {
+                        Some(MultiVariable::Names { info: prev, names })
+                            if prev.array_init.is_empty()
+                                && info.array_init.is_empty()
+                                && prev.v_type == info.v_type =>
+                        {
+                            names.push(name)
+                        }
+                        _ => items.push(MultiVariable::Names {
+                            info,
+                            names: vec![name],
+                        }),
+                    }
+                }
+                if opt(Token::Comma).parse_next(stream)?.is_none() {
+                    break;
                 }
             }
-            Ok(MultiVariable::Names {
-                info: VariableInfo {
-                    align,
-                    v_type: Type::maybe_array(vector, type_, array_dimensions),
-                    state_space,
-                    array_init: initializer,
-                },
-                names,
+            Ok(if items.len() == 1 {
+                items.pop().unwrap()
+            } else {
+                MultiVariable::List(items)
             })
         },
     )
@@ -1233,6 +1357,108 @@ fn array_initializer<'b, 'a: 'b, 'input: 'a>(
     )
 }
 
+/// An initializer `= { ... }` shaped by the array dimensions (and the vector width, as the
+/// innermost dimension): nested braces each fill one sub-array, padded with zeros, values
+/// without braces fill the elements in order (C's brace elision), and an unsized first
+/// dimension (`a[] = {..}`) takes the initializer's length, which is written back to `dims`.
+fn shaped_initializer<'a, 'input>(
+    stream: &mut PtxParser<'a, 'input>,
+    type_: ScalarType,
+    vector: Option<NonZeroU8>,
+    dims: &mut Vec<u32>,
+) -> PResult<Vec<RegOrImmediate<&'input str>>> {
+    enum Init<'i> {
+        Leaf(RegOrImmediate<&'i str>),
+        List(Vec<Init<'i>>),
+    }
+    fn tree<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<Init<'input>> {
+        if opt(Token::LBrace).parse_next(stream)?.is_some() {
+            let items: Vec<Init<'input>> = separated(0.., tree, Token::Comma).parse_next(stream)?;
+            Token::RBrace.parse_next(stream)?;
+            Ok(Init::List(items))
+        } else {
+            Ok(Init::Leaf(init_value.parse_next(stream)?))
+        }
+    }
+    fn leaves<'i>(t: Init<'i>, out: &mut Vec<RegOrImmediate<&'i str>>) {
+        match t {
+            Init::Leaf(l) => out.push(l),
+            Init::List(v) => v.into_iter().for_each(|x| leaves(x, out)),
+        }
+    }
+    // shape[level..] elements of one sub-array at `level`
+    fn fill<'i>(
+        t: Init<'i>,
+        shape: &[u32],
+        zero: &ast::ImmediateValue,
+        out: &mut Vec<RegOrImmediate<&'i str>>,
+    ) {
+        let total: usize = shape.iter().map(|&d| d as usize).product();
+        let start = out.len();
+        match t {
+            Init::Leaf(l) => out.push(l),
+            Init::List(items) if shape.len() > 1 && items.iter().all(|i| matches!(i, Init::List(_))) => {
+                for item in items.into_iter().take(shape[0] as usize) {
+                    fill(item, &shape[1..], zero, out);
+                }
+            }
+            Init::List(items) => {
+                let mut flat = Vec::new();
+                items.into_iter().for_each(|x| leaves(x, &mut flat));
+                out.extend(flat.into_iter().take(total));
+            }
+        }
+        while out.len() < start + total {
+            out.push(RegOrImmediate::Imm(*zero));
+        }
+    }
+    Token::Eq.parse_next(stream)?;
+    let t = tree(stream)?;
+    let mut shape = dims.clone();
+    if let Some(v) = vector {
+        shape.push(v.get() as u32);
+    }
+    if shape.first() == Some(&0) {
+        let inner: u32 = shape[1..].iter().product::<u32>().max(1);
+        shape[0] = match &t {
+            Init::List(items) if shape.len() > 1 && items.iter().all(|i| matches!(i, Init::List(_))) => {
+                items.len() as u32
+            }
+            Init::List(items) => {
+                let mut n = Vec::new();
+                for i in items {
+                    if let Init::Leaf(_) = i {
+                        n.push(());
+                    } else {
+                        n.push(());
+                    }
+                }
+                let mut flat = Vec::new();
+                if let Init::List(items) = t {
+                    items.into_iter().for_each(|x| leaves(x, &mut flat));
+                    let count = (flat.len() as u32 + inner - 1) / inner;
+                    shape[0] = count.max(1);
+                    dims[0] = shape[0];
+                    let zero = default_immediate_from_type(type_);
+                    let total: usize = shape.iter().map(|&d| d as usize).product();
+                    let mut out = flat;
+                    while out.len() < total {
+                        out.push(RegOrImmediate::Imm(zero));
+                    }
+                    return Ok(out);
+                }
+                unreachable!()
+            }
+            Init::Leaf(_) => 1,
+        };
+        dims[0] = shape[0];
+    }
+    let zero = default_immediate_from_type(type_);
+    let mut out = Vec::new();
+    fill(t, &shape, &zero, &mut out);
+    Ok(out)
+}
+
 fn default_immediate_from_type(type_: ScalarType) -> ast::ImmediateValue {
     match type_.kind() {
         ScalarKind::Bit | ScalarKind::Unsigned | ScalarKind::Pred => ast::ImmediateValue::U64(0),
@@ -1271,7 +1497,7 @@ fn single_value_append<'b, 'a: 'b, 'input: 'a>(
     trace(
         "single_value_append",
         move |stream: &mut PtxParser<'a, 'input>| {
-            let value = reg_or_immediate.parse_next(stream)?;
+            let value = init_value.parse_next(stream)?;
             accumulator.push(value);
             Ok(())
         },
@@ -2011,7 +2237,7 @@ derive_parser!(
         F64Hex(&'input str),
         #[regex(r"0[xX][0-9a-zA-Z]+U?", |lex| lex.slice())]
         Hex(&'input str),
-        #[regex(r"[0-9]*\.[0-9]+([eE][-+]?[0-9]+)?", |lex| lex.slice())]
+        #[regex(r"[0-9]*\.[0-9]+([eE][-+]?[0-9]+)?|[0-9]+[eE][-+]?[0-9]+", |lex| lex.slice())]
         F64(&'input str),
         #[regex(r"[0-9]+U?", |lex| lex.slice())]
         Decimal(&'input str),
@@ -2041,6 +2267,12 @@ derive_parser!(
         DotReqntid,
         #[token(".minnctapersm")]
         DotMinnctapersm,
+        #[token(".reqnctapercluster")]
+        DotReqnctapercluster,
+        #[token(".explicitcluster")]
+        DotExplicitcluster,
+        #[token(".maxclusterrank")]
+        DotMaxclusterrank,
         #[token(".entry")]
         DotEntry,
         #[token(".func")]
@@ -2144,7 +2376,7 @@ derive_parser!(
     // https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-st
     st{.weak}{.ss}{.cop}{.level::eviction_priority}{.level::cache_hint}{.vec}.type  [a], b{, cache_policy} => {
         if level_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("st instruction with cache policy/eviction priority/cache hints".to_string()));
+            // (st instruction with cache policy/eviction priority/cache hints): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::St {
             data: StData {
@@ -2169,7 +2401,7 @@ derive_parser!(
     }
     st.relaxed.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.vec}.type [a], b{, cache_policy} => {
         if level_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("st.relaxed instruction with cache policy/eviction priority/cache hints".to_string()));
+            // (st.relaxed instruction with cache policy/eviction priority/cache hints): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::St {
             data: StData {
@@ -2183,7 +2415,7 @@ derive_parser!(
     }
     st.release.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.vec}.type [a], b{, cache_policy} => {
         if level_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("st.release instruction with cache policy/eviction priority/cache hints".to_string()));
+            // (st.release instruction with cache policy/eviction priority/cache hints): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::St {
             data: StData {
@@ -2196,7 +2428,7 @@ derive_parser!(
         }
     }
     st.mmio.relaxed.sys{.global}.type                                               [a], b => {
-        state.errors.push(PtxError::Todo("st.mmio.relaxed.sys instruction (MMIO store operations)".to_string()));
+        // (st.mmio.relaxed.sys instruction (MMIO store operations)): cache hints, eviction priorities and MMIO do not change the result; ignored
         Instruction::St {
             data: ast::StData {
                 qualifier: ast::LdStQualifier::Relaxed(MemScope::Sys),
@@ -2225,7 +2457,7 @@ derive_parser!(
     ld{.weak}{.ss}{.cop}{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type   d, [a]{.unified}{, cache_policy} => {
         let (a, unified) = a;
         if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || unified || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("ld instruction with cache policy/eviction priority/cache hints/prefetch size".to_string()));
+            // (ld instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
@@ -2240,7 +2472,7 @@ derive_parser!(
     }
     ld.volatile{.ss}{.level::prefetch_size}{.vec}.type                                                      d, [a] => {
         if level_prefetch_size.is_some() {
-            state.errors.push(PtxError::Todo("ld.volatile instruction with prefetch size".to_string()));
+            // (ld.volatile instruction with prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
@@ -2255,7 +2487,7 @@ derive_parser!(
     }
     ld.relaxed.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
         if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("ld.relaxed instruction with cache policy/eviction priority/cache hints/prefetch size".to_string()));
+            // (ld.relaxed instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
@@ -2270,7 +2502,7 @@ derive_parser!(
     }
     ld.acquire.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
         if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("ld.acquire instruction with cache policy/eviction priority/cache hints/prefetch size".to_string()));
+            // (ld.acquire instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
@@ -2284,7 +2516,7 @@ derive_parser!(
         }
     }
     ld.mmio.relaxed.sys{.global}.type                                                                       d, [a] => {
-        state.errors.push(PtxError::Todo("ld.mmio.relaxed.sys instruction (MMIO load operations)".to_string()));
+        // (ld.mmio.relaxed.sys instruction (MMIO load operations)): cache hints, eviction priorities and MMIO do not change the result; ignored
         Instruction::Ld {
             data: LdDetails {
                 qualifier: ast::LdStQualifier::Relaxed(MemScope::Sys),
@@ -2319,7 +2551,7 @@ derive_parser!(
             }
         }
         if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
-            state.errors.push(PtxError::Todo("ld.global.nc instruction with cache policy/eviction priority/cache hints/prefetch size".to_string()));
+            // (ld.global.nc instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
@@ -2338,7 +2570,7 @@ derive_parser!(
                                               .L1::evict_first, .L1::evict_last, .L1::no_allocate};
     .level::cache_hint =                    { .L2::cache_hint };
     .level::prefetch_size: PrefetchSize =   { .L2::64B, .L2::128B, .L2::256B };
-    .vec: VectorPrefix  =                   { .v2, .v4 };
+    .vec: VectorPrefix  =                   { .v2, .v4, .v8 };
     .type: ScalarType =                     { .b8, .b16, .b32, .b64, .b128,
                                               .u8, .u16, .u32, .u64,
                                               .s8, .s16, .s32, .s64,
@@ -2718,6 +2950,9 @@ derive_parser!(
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cvt
     cvt{.ifrnd}{.ftz}{.sat}.dtype.atype         d, a => {
+        if let Some(i) = crate::helper_table::cvt::grammar_override(&mut state.errors, ifrnd.map(|r| r.to_string()), ftz, sat, false, false, dtype.to_string(), atype.to_string(), vec![d.clone(), a.clone()]) {
+            return i;
+        }
         let data = ast::CvtDetails::new(&mut state.errors, ifrnd, ftz, sat, false, dtype, atype);
         let arguments = ast::CvtArgs { dst: d, src: a, src2: None };
         ast::Instruction::Cvt {
@@ -2728,8 +2963,12 @@ derive_parser!(
     // cvt.frnd2{.relu}{.satfinite}.f16x2.f32     d, a, b;
     // cvt.frnd2{.relu}{.satfinite}.bf16.f32      d, a;
     cvt.frnd2{.relu}{.satfinite}.x2_to_type.x2_from_type    d, a {, b} => {
-        if satfinite {
-            state.errors.push(PtxError::Todo("cvt.frnd2 instruction with satfinite modifier".to_string()));
+        {
+            let mut ops = vec![d.clone(), a.clone()];
+            ops.extend(b.clone());
+            if let Some(i) = crate::helper_table::cvt::grammar_override(&mut state.errors, Some(frnd2.to_string()), false, false, relu, satfinite, x2_to_type.to_string(), x2_from_type.to_string(), ops) {
+                return i;
+            }
         }
         let data = ast::CvtDetails::new(&mut state.errors, Some(frnd2), false, false, relu, x2_to_type, x2_from_type);
         ast::Instruction::Cvt {
@@ -2741,7 +2980,7 @@ derive_parser!(
     // cvt.frnd2{.relu}.tf32.f32                   d, a;
     cvt.rn.satfinite{.relu}.f8x2type.f32       d, a, b => {
         if relu {
-            state.errors.push(PtxError::Todo("cvt.rn.satfinite.f8x2 instruction with relu modifier".to_string()));
+            return crate::helper_table::cvt::grammar_override(&mut state.errors, Some(".rn".to_string()), false, false, true, true, f8x2type.to_string(), ".f32".to_string(), vec![d.clone(), a.clone(), b.clone()]).unwrap();
         }
         let data = ast::CvtDetails::new(&mut state.errors, Some(rn), false, false, false, f8x2type, ScalarType::F32);
         ast::Instruction::Cvt {
@@ -4053,34 +4292,14 @@ derive_parser!(
     // https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-cp-async
     cp.async.cop.space.global{.level::cache_hint}{.level::prefetch_size}
                              [dst], [src], cp-size{, src-size}{, cache-policy} => {
-        // TODO: handle cache hints and cache policies
-        let _ = level_cache_hint;
-        let _ = level_prefetch_size;
-        let _ = cache_policy;
-
-        let cp_size = cp_size
-            .as_immediate()
-            .and_then(|imm| imm.as_u64())
-            .and_then(|n| CpAsyncCpSize::from_u64(n))
-            .unwrap_or_else(|| {
-                state.errors.push(PtxError::SyntaxError(format!("invalid cp.async cp-size {} in {:?}", cp_size, state.text)));
-                CpAsyncCpSize::Bytes4
-            });
-
-        let src_size = src_size
-            .and_then(|op| op.as_immediate())
-            .and_then(|imm| imm.as_u64());
-
-        Instruction::CpAsync {
-            data: CpAsyncDetails {
-                caching: cop.into(),
-                space,
-                cp_size,
-                src_size,
-            },
-            arguments: CpAsyncArgs {
-                src_to: dst,
-                src_from: src,
+        // a helper (helper_table/memory.rs): src-size may be a register, or an ignore-src predicate
+        let _ = (level_prefetch_size, cop, space);
+        let pred = matches!(src_size, Some(ast::ParsedOperand::Reg(r)) if state.pred_regs.contains(r));
+        match crate::helper_table::cp_async(dst, src, cp_size, src_size, level_cache_hint, cache_policy, pred) {
+            Ok(i) => i,
+            Err(e) => {
+                state.errors.push(PtxError::Todo(e));
+                Instruction::CpAsyncCommitGroup {}
             }
         }
     }
@@ -4282,10 +4501,11 @@ derive_parser!(
     .type: ScalarType = { .f32, .f64 };
 
     prefetch{.space}.level [a] => {
-        let space = space.unwrap_or(StateSpace::Generic);
-        ast::Instruction::Prefetch {
-            data: PrefetchData { space, level, },
-            arguments: PrefetchArgs { src: a }
+        // a cache hint without effect on the results: a no-op helper (helper_table/memory.rs)
+        let _ = (space, level, a);
+        ast::Instruction::Helper {
+            data: ast::HelperData::new("mem_nop"),
+            arguments: ast::HelperArgs { dst: None, dst2: None, src1: None, src2: None, src3: None, src4: None, src5: None, src6: None },
         }
     }
 

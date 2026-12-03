@@ -31,6 +31,8 @@ pub struct Kernel {
     /// Where the address of the module's device-globals buffer goes in the
     /// parameter buffer (if the kernel uses device globals)
     pub globals_param_offset: Option<u64>,
+    /// Where the launch's dynamic shared memory size (u32) goes in the parameter buffer (%dynamic_smem_size)
+    pub dyn_smem_param_offset: Option<u64>,
 }
 
 /// Writable module-scope device variable, a slice of the globals buffer
@@ -41,12 +43,26 @@ pub struct DeviceGlobal {
     pub size: u64,
 }
 
+/// `.address_size 32` modules (ptx's convert_32bit_to_64bit pass): every kernel takes, after
+/// its own parameters, a 64-bit base and a 32-bit pseudo-pointer per module variable; 32-bit
+/// addresses are offsets from the base.
+#[derive(Clone, Debug, Default)]
+pub struct Module32 {
+    /// kernel name -> number of its source (explicit) parameters
+    pub explicit_params: std::collections::HashMap<String, usize>,
+    /// module variables: (name, initial bytes, alignment), in hidden-argument order
+    pub globals: Vec<(String, Vec<u8>, u32)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct CompiledModule {
+    pub module32: Option<Module32>,
     pub kernels: Vec<Kernel>,
     pub globals: Vec<DeviceGlobal>,
     /// Initial contents of the device-globals buffer
     pub globals_init: Vec<u8>,
+    /// addresses in the initializers, written when the buffer is allocated
+    pub globals_relocs: Vec<ffi::ZludaAirReloc>,
     pub metallib: Vec<u8>,
     /// Textual AIR of the whole module (only when requested)
     pub air_text: Option<String>,
@@ -57,15 +73,63 @@ pub struct CompiledModule {
 #[derive(Default, Clone, Copy)]
 pub struct Options {
     pub keep_text: bool,
+    /// keep doubles and directed roundings in the AIR (for llvm-air2agx, which emulates them)
+    pub portable_air: bool,
+    /// floating point mode fast or fast-ftz (see [`FpMode`]): results within a few ulp of PTX's
+    pub fp_fast: bool,
+    /// floating point mode fast-ftz: binary32 denormals flushed
+    pub fp_ftz: bool,
+}
+
+/// Floating point accuracy, ZLUDA_FP_MODE:
+///
+/// * `fast` (the default): within a few ulp of PTX's results. Division and square root are the hardware's
+///   (1-2 ulp), the `.approx` transcendentals (sin, cos, ex2, lg2, tanh, rsqrt, and their half precision forms)
+///   short single precision evaluations instead of the formal model's correctly rounded ones, NaN results keep
+///   the hardware's bit patterns. Denormals are IEEE (as CUDA's default `-ftz=false`), operations with directed
+///   rounding exact, double precision exact (software).
+/// * `fast-ftz`: `fast`, and single precision denormal operands and results flushed to zero, as CUDA's
+///   `-ftz=true` (`--use_fast_math`): the hardware's own arithmetic, cheapest.
+/// * `strict`: bit for bit PTX as PTX-formalization's model defines it: IEEE single precision with
+///   denormals, correctly rounded division and square root, the model's transcendentals, canonical NaN.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FpMode {
+    Fast,
+    FastFtz,
+    Strict,
+}
+
+impl FpMode {
+    pub fn from_env() -> FpMode {
+        match std::env::var("ZLUDA_FP_MODE").as_deref() {
+            Ok("strict") | Ok("exact") => FpMode::Strict,
+            Ok("fast-ftz") | Ok("ftz") => FpMode::FastFtz,
+            _ => FpMode::Fast,
+        }
+    }
+    /// the compile options of the mode
+    pub fn apply(self, o: Options) -> Options {
+        Options { fp_fast: self != FpMode::Strict, fp_ftz: self == FpMode::FastFtz, ..o }
+    }
 }
 
 pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
-    let ast = ptx_parser::parse_module_checked(ptx).map_err(|errs| {
+    // ZLUDA_COMPILE_TIMES=1: the time of each phase on stderr (air_lower.cpp adds its own)
+    let times = std::env::var_os("ZLUDA_COMPILE_TIMES").is_some();
+    let t0 = std::time::Instant::now();
+    let mut lap = |what: &str| {
+        if times {
+            eprintln!("zluda-compile-time {what} {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+    };
+    let ptx = ptx_parser::preprocess(ptx);
+    let ast = ptx_parser::parse_module_checked(&ptx).map_err(|errs| {
         errs.iter()
             .map(|e| format!("{e:?}"))
             .collect::<Vec<_>>()
             .join("\n")
     })?;
+    lap("parse");
     let module = ptx::to_llvm_module(
         ast,
         ptx::Attributes {
@@ -79,12 +143,29 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
         .then(|| module.llvm_ir.print_module_to_string().to_str().to_string());
     let main_bc = module.llvm_ir.write_bitcode_to_memory();
     let attributes_bc = module.attributes_ir.write_bitcode_to_memory();
-    let lowered = lower_to_air(&main_bc, &attributes_bc, opts.keep_text)?;
+    lap("translate");
+    let lowered = lower_to_air(&main_bc, &attributes_bc, opts.keep_text, opts.portable_air, opts.fp_fast, opts.fp_ftz)?;
+    lap("air-lower");
     let metallib = write_metallib(&lowered.kernels)?;
+    lap("metallib");
+    let module32 = module.metadata32.as_ref().map(|m| Module32 {
+        explicit_params: m
+            .explicit_args_size_align
+            .iter()
+            .map(|(k, a)| (k.clone(), a.len()))
+            .collect(),
+        globals: m
+            .globals
+            .iter()
+            .map(|g| (g.name.clone(), g.initializer.clone(), g.align))
+            .collect(),
+    });
     Ok(CompiledModule {
+        module32,
         kernels: lowered.kernels,
         globals: lowered.globals,
         globals_init: lowered.globals_init,
+        globals_relocs: lowered.relocs,
         air_text: lowered.text,
         metallib,
         zluda_ir_text,
@@ -95,10 +176,18 @@ struct Lowered {
     kernels: Vec<Kernel>,
     globals: Vec<DeviceGlobal>,
     globals_init: Vec<u8>,
+    relocs: Vec<ffi::ZludaAirReloc>,
     text: Option<String>,
 }
 
-fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], want_text: bool) -> Result<Lowered, String> {
+fn lower_to_air(
+    main_bc: &[u8],
+    attributes_bc: &[u8],
+    want_text: bool,
+    portable_air: bool,
+    fp_fast: bool,
+    fp_ftz: bool,
+) -> Result<Lowered, String> {
     let input = ffi::ZludaAirInput {
         main_bc: main_bc.as_ptr(),
         main_len: main_bc.len(),
@@ -107,6 +196,9 @@ fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], want_text: bool) -> Result
         impl_bc: ZLUDA_PTX_METAL_IMPL.as_ptr(),
         impl_len: ZLUDA_PTX_METAL_IMPL.len(),
         want_text: want_text as i32,
+        portable_air: portable_air as i32,
+        fp_fast: fp_fast as i32,
+        fp_ftz: fp_ftz as i32,
     };
     let mut output = ffi::ZludaAirOutput {
         kernels: ptr::null_mut(),
@@ -116,6 +208,8 @@ fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], want_text: bool) -> Result
         globals_init: ptr::null_mut(),
         globals_size: 0,
         module_text: ptr::null_mut(),
+        relocs: ptr::null_mut(),
+        reloc_count: 0,
     };
     let mut error = ptr::null_mut();
     let result = unsafe { ffi::zluda_air_lower(&input, &mut output, &mut error) };
@@ -148,6 +242,7 @@ fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], want_text: bool) -> Result
             air: unsafe { std::slice::from_raw_parts(k.air, k.air_len) }.to_vec(),
             globals_param_offset: (k.globals_param_offset != u64::MAX)
                 .then_some(k.globals_param_offset),
+            dyn_smem_param_offset: (k.dyn_smem_param_offset != u64::MAX).then_some(k.dyn_smem_param_offset),
         });
     }
     let globals = (0..output.global_count)
@@ -163,6 +258,7 @@ fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], want_text: bool) -> Result
     let globals_init =
         unsafe { std::slice::from_raw_parts(output.globals_init, output.globals_size as usize) }
             .to_vec();
+    let relocs = unsafe { std::slice::from_raw_parts(output.relocs, output.reloc_count) }.to_vec();
     let text = (!output.module_text.is_null()).then(|| {
         unsafe { CStr::from_ptr(output.module_text) }
             .to_string_lossy()
@@ -173,6 +269,7 @@ fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], want_text: bool) -> Result
         kernels,
         globals,
         globals_init,
+        relocs,
         text,
     })
 }

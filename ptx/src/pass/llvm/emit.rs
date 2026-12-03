@@ -174,6 +174,16 @@ impl<'a, 'input> ModuleEmitContext<'a, 'input> {
                 }
             }
             unsafe { LLVMSetValueName2(value, name.as_ptr().cast(), name.len()) };
+            // the hidden address arguments of .const variables in 32-bit modules are marked (isspacep.const)
+            if let Some(n) = self.id_defs.ident_map.get(&param.name).and_then(|e| e.name.as_deref()) {
+                if n.starts_with("__zluda_const32_") {
+                    let key = "zluda-const32";
+                    let attr = unsafe {
+                        LLVMCreateStringAttribute(self.context, key.as_ptr().cast(), key.len() as u32, ptr::null(), 0)
+                    };
+                    unsafe { LLVMAddAttributeAtIndex(fn_, i as u32 + 1, attr) };
+                }
+            }
             self.resolver.register(param.name, value);
             if method.is_kernel() {
                 let attr_kind = unsafe {
@@ -287,8 +297,49 @@ impl<'a, 'input> ModuleEmitContext<'a, 'input> {
         if !var.info.array_init.is_empty() {
             let initializer = self.get_array_init(&var.info.v_type, &*var.info.array_init)?;
             unsafe { LLVMSetInitializer(global, initializer) };
+            // mask initializers of addresses (`0xff00(var+4)`, PTX ISA 5.4.4): LLVM has no constant `and` / `lshr`,
+            // the element holds the address and !zluda.init_masks the (element index, mask) pairs; the backend applies
+            // the masks when it relocates the address (zluda_metal/cpp/air_lower.cpp)
+            let masks = var
+                .info
+                .array_init
+                .iter()
+                .enumerate()
+                .filter_map(|(i, x)| match x {
+                    ast::RegOrImmediate::SymOffset(_, _, mask) if *mask != 0 => Some((i as u64, *mask)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !masks.is_empty() {
+                let i64_type = unsafe { LLVMInt64TypeInContext(self.context) };
+                let mut mds = masks
+                    .iter()
+                    .flat_map(|&(i, m)| [i, m])
+                    .map(|x| unsafe { LLVMValueAsMetadata(LLVMConstInt(i64_type, x, 0)) })
+                    .collect::<Vec<_>>();
+                let kind = b"zluda.init_masks";
+                unsafe {
+                    let node = LLVMMDNodeInContext2(self.context, mds.as_mut_ptr(), mds.len());
+                    let kind_id =
+                        LLVMGetMDKindIDInContext(self.context, kind.as_ptr().cast(), kind.len() as u32);
+                    LLVMGlobalSetMetadata(global, kind_id, node);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// the address of `sym` plus `offset` bytes as an integer of type `t` (an initializer `var+offset`)
+    fn symbol_address(&self, sym: SpirvWord, offset: i64, t: LLVMTypeRef) -> Result<LLVMValueRef, TranslateError> {
+        let base = self.resolver.value(sym)?;
+        unsafe {
+            let i8_type = LLVMInt8TypeInContext(self.context);
+            let i64_type = LLVMInt64TypeInContext(self.context);
+            let mut idx = LLVMConstInt(i64_type, offset as u64, 1);
+            let p = if offset != 0 { LLVMConstGEP2(i8_type, base, &mut idx, 1) } else { base };
+            let v = LLVMConstPtrToInt(p, i64_type);
+            Ok(if LLVMGetIntTypeWidth(t) < 64 { LLVMConstTrunc(v, t) } else { v })
+        }
     }
 
     fn get_array_init(
@@ -297,33 +348,66 @@ impl<'a, 'input> ModuleEmitContext<'a, 'input> {
         array_init: &[ast::RegOrImmediate<SpirvWord>],
     ) -> Result<*mut LLVMValue, TranslateError> {
         let initializer = match type_ {
-            ast::Type::Array(None, scalar, dimensions) => {
-                if dimensions.len() != 1 {
-                    todo!()
-                }
-                if dimensions[0] as usize != array_init.len() {
-                    return Err(error_unreachable());
-                }
-                let type_ = get_scalar_type(self.context, *scalar);
+            ast::Type::Array(_, scalar, _) | ast::Type::Vector(_, scalar) => {
+                // arrays of any rank and of vectors: the values in element order, nested to
+                // the LLVM type (array of array of ... vector)
+                let elem_type = get_scalar_type(self.context, *scalar);
                 let mut elements = array_init
                     .iter()
                     .map(|elem| match elem {
-                        ast::RegOrImmediate::Reg(reg) => {
-                            Ok(unsafe { LLVMConstPtrToInt(self.resolver.value(*reg)?, type_) })
+                        ast::RegOrImmediate::Reg(reg) => self.symbol_address(*reg, 0, elem_type),
+                        ast::RegOrImmediate::SymOffset(reg, off, _) => {
+                            self.symbol_address(*reg, *off, elem_type)
                         }
                         ast::RegOrImmediate::Imm(imm) => {
                             Ok(get_immediate_value(self.context, scalar, imm))
                         }
                     })
-                    .collect::<Result<Vec<_>, _>>()?;
-                unsafe { LLVMConstArray2(type_, elements.as_mut_ptr(), elements.len() as u64) }
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter();
+                unsafe fn build(
+                    t: LLVMTypeRef,
+                    elem_type: LLVMTypeRef,
+                    elements: &mut impl Iterator<Item = LLVMValueRef>,
+                ) -> Result<LLVMValueRef, TranslateError> {
+                    // packed element types (.f16x2: <2 x half>) are one value each
+                    if t == elem_type {
+                        return Ok(elements.next().unwrap_or_else(|| LLVMConstNull(t)));
+                    }
+                    match LLVMGetTypeKind(t) {
+                        LLVMTypeKind::LLVMArrayTypeKind => {
+                            let et = LLVMGetElementType(t);
+                            let mut v = (0..LLVMGetArrayLength2(t))
+                                .map(|_| build(et, elem_type, elements))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            Ok(LLVMConstArray2(et, v.as_mut_ptr(), v.len() as u64))
+                        }
+                        LLVMTypeKind::LLVMVectorTypeKind => {
+                            let et = LLVMGetElementType(t);
+                            let mut v = (0..LLVMGetVectorSize(t))
+                                .map(|_| build(et, elem_type, elements))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            Ok(LLVMConstVector(v.as_mut_ptr(), v.len() as u32))
+                        }
+                        _ => Ok(elements.next().unwrap_or_else(|| LLVMConstNull(t))),
+                    }
+                }
+                let llvm_type = get_type(self.context, type_)?;
+                unsafe { build(llvm_type, elem_type, &mut elements)? }
             }
             ast::Type::Scalar(scalar) => {
-                let initializer = match array_init {
-                    [ast::RegOrImmediate::Imm(init)] => init,
+                let t = get_scalar_type(self.context, *scalar);
+                match array_init {
+                    [ast::RegOrImmediate::Imm(init)] => get_immediate_value(self.context, scalar, init),
+                    // `.global .u64 p = var;`, `= var+4` (PTX ISA 5.4.4)
+                    [ast::RegOrImmediate::Reg(reg)] if scalar.kind() != ast::ScalarKind::Float => {
+                        self.symbol_address(*reg, 0, t)?
+                    }
+                    [ast::RegOrImmediate::SymOffset(reg, off, _)] if scalar.kind() != ast::ScalarKind::Float => {
+                        self.symbol_address(*reg, *off, t)?
+                    }
                     _ => return Err(error_mismatched_type()),
-                };
-                get_immediate_value(self.context, scalar, initializer)
+                }
             }
             _ => {
                 todo!()
@@ -374,6 +458,14 @@ impl<'a, 'input> ModuleEmitContext<'a, 'input> {
                     let value = format!("{ctas},1024");
                     self.emit_fn_attribute_string(fn_, "amdgpu-waves-per-eu", &value);
                 }
+                ptx_parser::TuningDirective::ReqNCtaPerCluster(x, y, z) => {
+                    let value = format!("{x},{y},{z}");
+                    self.emit_fn_attribute_string(fn_, "zluda-cluster-dims", &value);
+                }
+                ptx_parser::TuningDirective::ExplicitCluster => {
+                    self.emit_fn_attribute_string(fn_, "zluda-explicit-cluster", "1");
+                }
+                ptx_parser::TuningDirective::MaxClusterRank(_) => {}
             }
         }
     }
@@ -465,6 +557,16 @@ fn get_immediate_value(
     imm: &ast::ImmediateValue,
 ) -> *mut LLVMValue {
     let type_ = get_scalar_type(context, *scalar_type);
+    // a predicate immediate is true when nonzero (`mov.pred p, 2;`)
+    if *scalar_type == ast::ScalarType::Pred {
+        let v = match imm {
+            ast::ImmediateValue::U64(x) => *x != 0,
+            ast::ImmediateValue::S64(x) => *x != 0,
+            ast::ImmediateValue::F32(x) => *x != 0.0,
+            ast::ImmediateValue::F64(x) => *x != 0.0,
+        };
+        return unsafe { LLVMConstInt(type_, v as u64, 0) };
+    }
     match imm {
         ast::ImmediateValue::U64(x) => get_const_int_unsigned(context, *scalar_type, *x),
         ast::ImmediateValue::S64(x) => get_const_int_signed(context, *scalar_type, *x),
@@ -492,10 +594,16 @@ fn get_input_argument_type(
     state_space: ast::StateSpace,
 ) -> Result<LLVMTypeRef, TranslateError> {
     match state_space {
-        ast::StateSpace::ParamEntry | ast::StateSpace::Shared => {
+        // pointers; helper functions (ast::Instruction::Helper) also take .global / generic ones
+        ast::StateSpace::ParamEntry
+        | ast::StateSpace::Shared
+        | ast::StateSpace::Global
+        | ast::StateSpace::Generic => {
             Ok(unsafe { LLVMPointerTypeInContext(context, get_state_space(state_space)?) })
         }
         ast::StateSpace::Reg => get_type(context, v_type),
+        // .local pointer arguments of helper functions
+        ast::StateSpace::Local => Ok(unsafe { LLVMPointerTypeInContext(context, get_state_space(state_space)?) }),
         ast::StateSpace::Global | ast::StateSpace::Const
             if matches!(v_type, ast::Type::Texref | ast::Type::Surfref) =>
         {
@@ -734,6 +842,7 @@ impl<'a> MethodEmitContext<'a> {
             | ast::Instruction::ReduxSync { .. }
             | ast::Instruction::LdMatrix { .. }
             | ast::Instruction::Prmt { .. }
+        | ast::Instruction::Helper { .. }
             | ast::Instruction::Mma { .. }
             | ast::Instruction::Dp2a { .. }
             | ast::Instruction::Tanh { .. }
@@ -764,6 +873,20 @@ impl<'a> MethodEmitContext<'a> {
         let src = self.resolver.value(arguments.src)?;
         let load = unsafe { LLVMBuildLoad2(builder, op_type, src, LLVM_UNNAMED.as_ptr()) };
         apply_qualifier(load, data.qualifier)?;
+        // ld.global.nc: the data is read-only for the kernel's lifetime (PTX ISA), an invariant load, which later
+        // passes may move past stores and atomics (that cannot write it)
+        if data.non_coherent
+            && matches!(data.qualifier, ast::LdStQualifier::Weak)
+            && matches!(data.state_space, ast::StateSpace::Global)
+        {
+            let kind = b"invariant.load";
+            unsafe {
+                let node = LLVMMDNodeInContext2(self.context, ptr::null_mut(), 0);
+                let kind_id =
+                    LLVMGetMDKindIDInContext(self.context, kind.as_ptr().cast(), kind.len() as u32);
+                LLVMSetMetadata(load, kind_id, LLVMMetadataAsValue(self.context, node));
+            }
+        }
         unsafe {
             LLVMSetAlignment(
                 load,
@@ -1170,8 +1293,10 @@ impl<'a> MethodEmitContext<'a> {
         data: ast::CarryDetails,
         arguments: ast::SubExtendedArgs<SpirvWord>,
     ) -> Result<(), TranslateError> {
+        // CC.CF is the borrow after sub.cc / subc.cc, which subc subtracts and addc adds (PTX
+        // ISA 9.7.1.x; ZLUDA's hardware-validated subc_cc_s32): no inversion
         self.emit_extended_arithmetic(
-            true,
+            false,
             LLVMOpcode::LLVMSub,
             "usub",
             data,
@@ -1704,10 +1829,41 @@ impl<'a> MethodEmitContext<'a> {
         };
         let src1 = self.resolver.value(arguments.src1)?;
         let src2 = self.resolver.value(arguments.src2)?;
+        let signed = matches!(data, ptx_parser::DivDetails::Signed(_));
+        let (src2, zero) = unsafe { self.safe_divisor(src1, src2, signed) };
+        let q = unsafe { integer_div(self.builder, src1, src2, LLVM_UNNAMED.as_ptr()) };
+        // PTX: a quotient by zero is all ones
+        let ones = unsafe { LLVMConstAllOnes(LLVMTypeOf(src1)) };
         self.resolver.with_result(arguments.dst, |dst| unsafe {
-            integer_div(self.builder, src1, src2, dst)
+            LLVMBuildSelect(self.builder, zero, ones, q, dst)
         });
         Ok(())
+    }
+
+    /// A divisor LLVM's division is defined for, as PTX's integer division needs (PTX
+    /// defines x / 0 and x % 0, and MIN / -1 wraps): 1 in place of 0 and, for signed
+    /// division, of -1 when the dividend is the minimum. Returns it and whether it was 0.
+    unsafe fn safe_divisor(
+        &mut self,
+        src1: LLVMValueRef,
+        src2: LLVMValueRef,
+        signed: bool,
+    ) -> (LLVMValueRef, LLVMValueRef) {
+        let t = LLVMTypeOf(src2);
+        let b = self.builder;
+        let n = LLVM_UNNAMED.as_ptr();
+        let zero = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntEQ, src2, LLVMConstInt(t, 0, 0), n);
+        let mut bad = zero;
+        if signed {
+            let bits = LLVMGetIntTypeWidth(t);
+            let min = LLVMConstInt(t, 1u64 << (bits - 1), 0);
+            let is_min = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntEQ, src1, min, n);
+            let is_m1 = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntEQ, src2, LLVMConstAllOnes(t), n);
+            let ovf = LLVMBuildAnd(b, is_min, is_m1, n);
+            bad = LLVMBuildOr(b, zero, ovf, n);
+        }
+        let safe = LLVMBuildSelect(b, bad, LLVMConstInt(t, 1, 0), src2, n);
+        (safe, zero)
     }
 
     fn emit_div_float(
@@ -2912,8 +3068,12 @@ impl<'a> MethodEmitContext<'a> {
         };
         let src1 = self.resolver.value(arguments.src1)?;
         let src2 = self.resolver.value(arguments.src2)?;
+        let signed = matches!(data.kind(), ptx_parser::ScalarKind::Signed);
+        let (src2, zero) = unsafe { self.safe_divisor(src1, src2, signed) };
+        let r = unsafe { llvm_fn(self.builder, src1, src2, LLVM_UNNAMED.as_ptr()) };
+        // PTX: a remainder by zero is the dividend
         self.resolver.with_result(arguments.dst, |dst_name| unsafe {
-            llvm_fn(self.builder, src1, src2, dst_name)
+            LLVMBuildSelect(self.builder, zero, src1, r, dst_name)
         });
         Ok(())
     }
@@ -3983,10 +4143,15 @@ fn get_or_create_struct_type<'a>(
         ("struct".to_string(), Vec::new()),
         |(mut name, mut types), t| {
             name.push('.');
-            if let ast::Type::Scalar(scalar) = t {
-                write!(name, "{}", LLVMTypeDisplay(*scalar)).ok();
-            } else {
-                return Err(error_unreachable());
+            match t {
+                ast::Type::Scalar(scalar) => {
+                    write!(name, "{}", LLVMTypeDisplay(*scalar)).ok();
+                }
+                // .reg .v2 / .v4 return values (PTX ISA 7.1)
+                ast::Type::Vector(n, scalar) => {
+                    write!(name, "v{}{}", n, LLVMTypeDisplay(*scalar)).ok();
+                }
+                _ => return Err(error_unreachable()),
             }
             types.push(get_type(context, t)?);
             Ok((name, types))

@@ -11,6 +11,9 @@ pub struct ZludaAirInput {
     pub impl_bc: *const u8,
     pub impl_len: usize,
     pub want_text: c_int,
+    pub portable_air: c_int,
+    pub fp_fast: c_int,
+    pub fp_ftz: c_int,
 }
 
 #[repr(C)]
@@ -25,6 +28,7 @@ pub struct ZludaAirKernel {
     pub air: *mut u8,
     pub air_len: usize,
     pub globals_param_offset: u64,
+    pub dyn_smem_param_offset: u64,
 }
 
 #[repr(C)]
@@ -43,6 +47,18 @@ pub struct ZludaAirOutput {
     pub globals_init: *mut u8,
     pub globals_size: u64,
     pub module_text: *mut c_char,
+    pub relocs: *mut ZludaAirReloc,
+    pub reloc_count: usize,
+}
+
+/// an address in a device variable's initializer (air_lower.h)
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ZludaAirReloc {
+    pub at: u64,
+    pub size: u64,
+    pub addend: u64,
+    pub mask: u64,
 }
 
 #[repr(C)]

@@ -16,6 +16,9 @@ typedef struct ZludaAirInput
     const uint8_t *impl_bc; // zluda_ptx_metal_impl.bc
     size_t impl_len;
     int want_text; // also return the whole AIR module as text
+    int portable_air; // keep doubles and directed roundings (for llvm-air2agx's air-emulate-f64)
+    int fp_fast;      // floating point within a few ulp (ZLUDA_FP_MODE, compile.rs): hardware operations
+    int fp_ftz;       // and binary32 denormals flushed (ZLUDA_FP_MODE=fast-ftz)
 } ZludaAirInput;
 
 typedef struct ZludaAirKernel
@@ -32,6 +35,8 @@ typedef struct ZludaAirKernel
     // Offset in the parameter buffer of the 64-bit address of the module's
     // device-globals buffer, or UINT64_MAX if the kernel uses no device globals
     uint64_t globals_param_offset;
+    // Offset in the parameter buffer of a u32 the launch sets to its dynamic shared memory size, or UINT64_MAX
+    uint64_t dyn_smem_param_offset;
 } ZludaAirKernel;
 
 // A writable module-scope `.global` variable, emulated as a slice of a
@@ -43,6 +48,16 @@ typedef struct ZludaAirGlobal
     uint64_t size;
 } ZludaAirGlobal;
 
+// An address in a device variable's initializer: the runtime writes the low `size` bytes of
+// (address of the device-globals buffer + addend), or with a mask, of (v & mask) >> ctz(mask), at offset `at`
+typedef struct ZludaAirReloc
+{
+    uint64_t at;
+    uint64_t size;
+    uint64_t addend;
+    uint64_t mask;
+} ZludaAirReloc;
+
 typedef struct ZludaAirOutput
 {
     ZludaAirKernel *kernels;
@@ -52,6 +67,8 @@ typedef struct ZludaAirOutput
     uint8_t *globals_init; // initial contents of the device-globals buffer
     uint64_t globals_size;
     char *module_text;
+    ZludaAirReloc *relocs;
+    size_t reloc_count;
 } ZludaAirOutput;
 
 int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *output, char **error);

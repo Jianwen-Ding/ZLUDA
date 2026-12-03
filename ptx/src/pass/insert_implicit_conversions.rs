@@ -81,6 +81,12 @@ fn insert_implicit_conversions_impl<'input>(
     {
         convert_to_texobj(resolver, type_, src_ptr)?;
     }
+    // helper operands (the fallback instructions) follow PTX's relaxed operand rules where the
+    // exact ones reject them: a helper's slot types do not know the register's width
+    // mov too (PTX ISA 9.7.10.3 / the Sail model: `mov.u16 %r32, ..` writes the value zero-extended to the register)
+    let is_mov = matches!(stmt, ExpandedStatement::Instruction(ast::Instruction::Mov { .. }));
+    let is_helper =
+        is_mov || matches!(stmt, ExpandedStatement::Instruction(ast::Instruction::Helper { .. }));
     let statement = stmt.visit_map::<SpirvWord, TranslateError>(
         &mut |operand,
               type_state: Option<(&ast::Type, ast::StateSpace)>,
@@ -100,11 +106,27 @@ fn insert_implicit_conversions_impl<'input>(
             } else {
                 default_implicit_conversion
             };
-            match conversion_fn(
+            let conv = conversion_fn(
                 (*operand_space, &operand_type),
                 (instruction_space, instr_type),
                 is_32bit,
-            )? {
+            );
+            let conv = match conv {
+                Err(_) if is_helper && !relaxed_type_check => {
+                    let relaxed = if is_dst {
+                        should_convert_relaxed_dst_wrapper
+                    } else {
+                        should_convert_relaxed_src_wrapper
+                    };
+                    match relaxed((*operand_space, &operand_type), (instruction_space, instr_type), is_32bit) {
+                        // the model's mov writes the value as it is (zero-extended), also for .s types
+                        Ok(Some(ConversionKind::SignExtend)) if is_mov => Ok(Some(ConversionKind::Default)),
+                        c => c,
+                    }
+                }
+                c => c,
+            };
+            match conv? {
                 Some(conv_kind) => {
                     let conv_output = if is_dst { &mut post_conv } else { &mut *func };
                     let mut from_type = instr_type.clone();
@@ -208,11 +230,11 @@ fn is_addressable(this: ast::StateSpace) -> bool {
         | ast::StateSpace::Global
         | ast::StateSpace::ParamEntry
         | ast::StateSpace::Local
-        | ast::StateSpace::Shared => true,
+        | ast::StateSpace::Shared
+        | ast::StateSpace::SharedCluster
+        | ast::StateSpace::SharedCta => true,
         ast::StateSpace::Param | ast::StateSpace::Reg => false,
-        ast::StateSpace::SharedCluster
-        | ast::StateSpace::SharedCta
-        | ast::StateSpace::ParamFunc => todo!(),
+        ast::StateSpace::ParamFunc => todo!(),
     }
 }
 
@@ -240,15 +262,18 @@ fn default_implicit_conversion_space(
                 | ast::StateSpace::Const
                 | ast::StateSpace::Local
                 | ast::StateSpace::Shared
+                | ast::StateSpace::SharedCta
+                | ast::StateSpace::SharedCluster
                 | ast::StateSpace::Param => Ok(Some(ConversionKind::BitToPtr)),
                 _ => Err(error_mismatched_type()),
             },
             (ast::Type::Scalar(ast::ScalarType::B32), _)
             | (ast::Type::Scalar(ast::ScalarType::U32), _)
             | (ast::Type::Scalar(ast::ScalarType::S32), _) => match instruction_space {
-                ast::StateSpace::Local | ast::StateSpace::Shared => {
-                    Ok(Some(ConversionKind::BitToPtr))
-                }
+                ast::StateSpace::Local
+                | ast::StateSpace::Shared
+                | ast::StateSpace::SharedCta
+                | ast::StateSpace::SharedCluster => Ok(Some(ConversionKind::BitToPtr)),
                 _ => Err(error_mismatched_type()),
             },
             _ => Err(error_mismatched_type()),

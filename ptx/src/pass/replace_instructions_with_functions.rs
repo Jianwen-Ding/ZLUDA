@@ -567,7 +567,12 @@ fn run_instruction<'input>(
             to_call(resolver, fn_declarations, "bmsk_clamp_b32".into(), i)?
         }
         i @ ptx_parser::Instruction::Bar { .. } => {
-            to_call(resolver, fn_declarations, "bar_sync".into(), i)?
+            // bar.sync a, b: the thread count is a second argument
+            let name = match &i {
+                ptx_parser::Instruction::Bar { arguments, .. } if arguments.src2.is_some() => "bar_sync_count",
+                _ => "bar_sync",
+            };
+            to_call(resolver, fn_declarations, name.into(), i)?
         }
         ptx_parser::Instruction::BarRed { data, arguments } => {
             if arguments.src_threadcount.is_some() {
@@ -673,25 +678,42 @@ fn run_instruction<'input>(
         i @ ptx_parser::Instruction::LdMatrix { data, .. } => {
             let shape = match data.shape {
                 ptx_parser::MatrixShape::M8n8 => "m8n8",
-                ptx_parser::MatrixShape::M16n16 => return Err(error_todo()),
+                ptx_parser::MatrixShape::M16n16 => "m16n16",
             };
             let number = match data.number {
                 ptx_parser::MatrixNumber::X2 => "x2",
                 ptx_parser::MatrixNumber::X4 => "x4",
-                ptx_parser::MatrixNumber::X1 => return Err(error_todo()),
+                ptx_parser::MatrixNumber::X1 => "x1",
             };
             let trans = if data.transpose { "_trans" } else { "" };
             let type_str = match data.type_ {
                 ptx_parser::ScalarType::B16 => "b16",
-                ptx_parser::ScalarType::B8 => return Err(error_todo()),
+                ptx_parser::ScalarType::B8 => "b8",
                 _ => return Err(error_unreachable()),
             };
 
             to_call(
                 resolver,
                 fn_declarations,
-                format!("ldmatrix_{}_{}{}_{}", shape, number, trans, type_str).into(),
+                format!(
+                    "ldmatrix_{}_{}{}_{}{}",
+                    shape,
+                    number,
+                    trans,
+                    type_str,
+                    if data.state_space == ast::StateSpace::Generic { "_generic" } else { "" }
+                )
+                .into(),
                 i,
+            )?
+        }
+        ptx_parser::Instruction::Helper { data, arguments } => {
+            let name = data.name.clone();
+            to_call(
+                resolver,
+                fn_declarations,
+                name.into(),
+                ptx_parser::Instruction::Helper { data, arguments },
             )?
         }
         i @ ptx_parser::Instruction::Prmt { .. } => {

@@ -21,6 +21,10 @@
 // header is used.
 
 #include <stdint.h>
+#ifndef INT64_MIN
+#define INT64_MIN (-9223372036854775807ll - 1)
+#define INT64_MAX 9223372036854775807ll
+#endif
 
 #define FUNC(NAME) __attribute__((used)) __zluda_ptx_impl_##NAME
 #define SHARED_SPACE __attribute__((address_space(3)))
@@ -52,14 +56,80 @@ extern "C"
     float air_sqrt(float) __asm("air.sqrt.f32");
     _Float16 air_tanh_f16(_Float16) __asm("air.tanh.f16");
 
+    // IEEE binary32 operations (subnormals kept, correctly rounded) whatever the kernel's
+    // denormal mode: replaced by air_lower.cpp (lowerIEEEHelperCalls)
+    float __zluda_ieee_fadd_f32(float, float);
+    float __zluda_ieee_fsub_f32(float, float);
+    float __zluda_ieee_fmul_f32(float, float);
+    float __zluda_ieee_fdiv_f32(float, float);
+    float __zluda_ieee_sqrt_f32(float);
+    float __zluda_ieee_fma_f32(float, float, float);
+
+    // Binary32 operations whose operands and results are never subnormal (proven, or checked exhaustively, by
+    // the helper using them): every denormal mode gives the IEEE result, so air_lower.cpp
+    // (lowerNoDenormalHelperCalls) emits the plain operation (llvm.sqrt for the root), rounding to nearest, without
+    // !agx.keep-denormals
+    __attribute__((const)) float __zluda_nd_fadd_f32(float, float);
+    __attribute__((const)) float __zluda_nd_fsub_f32(float, float);
+    __attribute__((const)) float __zluda_nd_fmul_f32(float, float);
+    __attribute__((const)) float __zluda_nd_fdiv_f32(float, float);
+    __attribute__((const)) float __zluda_nd_fma_f32(float, float, float);
+    __attribute__((const)) float __zluda_nd_sqrt_f32(float);
+
     // ---------------------------------------------------------------------
     // Special registers
     // ---------------------------------------------------------------------
-    uint32_t FUNC(sreg_tid)(uint8_t member) { return __zluda_metal_thread_position_in_threadgroup(member); }
-    uint32_t FUNC(sreg_ntid)(uint8_t member) { return __zluda_metal_threads_per_threadgroup(member); }
-    uint32_t FUNC(sreg_ctaid)(uint8_t member) { return __zluda_metal_threadgroup_position_in_grid(member); }
-    uint32_t FUNC(sreg_nctaid)(uint8_t member) { return __zluda_metal_threadgroups_per_grid(member); }
-    uint32_t FUNC(sreg_laneid)() { return __zluda_metal_thread_index_in_simdgroup(); }
+    // Thread-block clusters: a cluster of C CTAs is one threadgroup whose z is C times the CTA's (the AIR lowering's
+    // resolveCluster resolves __zluda_metal_cluster_dim to the kernel's .reqnctapercluster, 1 without)
+    uint32_t __zluda_metal_cluster_dim(uint32_t dim);
+    uint32_t __zluda_metal_explicit_cluster();
+    static inline uint32_t cluster_size()
+    {
+        return __zluda_metal_cluster_dim(0) * __zluda_metal_cluster_dim(1) * __zluda_metal_cluster_dim(2);
+    }
+    static inline uint32_t cta_ntid_z() { return __zluda_metal_threads_per_threadgroup(2) / cluster_size(); }
+    // (without clusters, tid.z < ntid.z: rank 0 and tid.z itself, with no division)
+    static inline uint32_t cluster_rank()
+    {
+        return cluster_size() == 1 ? 0 : __zluda_metal_thread_position_in_threadgroup(2) / cta_ntid_z();
+    }
+    // the CTA's position in its cluster along dim
+    static inline uint32_t cluster_cta(uint32_t dim)
+    {
+        uint32_t r = cluster_rank();
+        uint32_t x = __zluda_metal_cluster_dim(0), y = __zluda_metal_cluster_dim(1);
+        return dim == 0 ? r % x : dim == 1 ? (r / x) % y : dim == 2 ? r / (x * y) : 0;
+    }
+    uint32_t FUNC(sreg_tid)(uint8_t member)
+    {
+        uint32_t t = __zluda_metal_thread_position_in_threadgroup(member);
+        return member == 2 && cluster_size() != 1 ? t % cta_ntid_z() : t;
+    }
+    uint32_t FUNC(sreg_ntid)(uint8_t member)
+    {
+        return member == 2 ? cta_ntid_z() : __zluda_metal_threads_per_threadgroup(member);
+    }
+    uint32_t FUNC(sreg_ctaid)(uint8_t member)
+    {
+        if (member > 2)
+            return __zluda_metal_threadgroup_position_in_grid(member);
+        return __zluda_metal_threadgroup_position_in_grid(member) * __zluda_metal_cluster_dim(member) + cluster_cta(member);
+    }
+    uint32_t FUNC(sreg_nctaid)(uint8_t member)
+    {
+        if (member > 2)
+            return __zluda_metal_threadgroups_per_grid(member);
+        return __zluda_metal_threadgroups_per_grid(member) * __zluda_metal_cluster_dim(member);
+    }
+    uint32_t FUNC(sreg_cluster_ctarank)() { return cluster_rank(); }
+    uint32_t FUNC(sreg_cluster_nctarank)() { return cluster_size(); }
+    uint32_t FUNC(sreg_clusterid)(uint8_t member) { return member > 2 ? 0 : __zluda_metal_threadgroup_position_in_grid(member); }
+    uint32_t FUNC(sreg_nclusterid)(uint8_t member) { return member > 2 ? 1 : __zluda_metal_threadgroups_per_grid(member); }
+    uint32_t FUNC(sreg_cluster_ctaid)(uint8_t member) { return cluster_cta(member); }
+    uint32_t FUNC(sreg_cluster_nctaid)(uint8_t member) { return member > 2 ? 1 : __zluda_metal_cluster_dim(member); }
+    bool FUNC(sreg_is_explicit_cluster)() { return __zluda_metal_explicit_cluster() != 0; }
+    // (SIMD groups are 32 wide: the mask lets shuffle index checks such as lane ^ c > 31 fold)
+    uint32_t FUNC(sreg_laneid)() { return __zluda_metal_thread_index_in_simdgroup() & 31; }
     uint32_t FUNC(sreg_lanemask_le)() { return (2U << __zluda_ptx_impl_sreg_laneid()) - 1U; }
     uint32_t FUNC(sreg_lanemask_lt)() { return (1U << __zluda_ptx_impl_sreg_laneid()) - 1U; }
     uint32_t FUNC(sreg_lanemask_ge)() { return (~0U) << __zluda_ptx_impl_sreg_laneid(); }
@@ -191,12 +261,7 @@ extern "C"
     BAR_RED_IMPL(and, 1, if (!p) *(volatile SHARED_SPACE uint32_t *)&bar_red_scratch = 0u)
     BAR_RED_IMPL(or, 0, if (p) *(volatile SHARED_SPACE uint32_t *)&bar_red_scratch = 1u)
 
-    void FUNC(nanosleep_u32)(uint32_t) {}
-
     void FUNC(__assertfail)(uint64_t, uint64_t, uint32_t, uint64_t, uint64_t) {}
-
-    // printf is not supported by the Metal backend; the arguments are dropped
-    int FUNC(vprintf)(const char *, void *) { return 0; }
 
     // ---------------------------------------------------------------------
     // Bit manipulation (portable)
@@ -214,6 +279,8 @@ extern "C"
 
     uint64_t FUNC(bfe_u64)(uint64_t base, uint32_t pos, uint32_t len)
     {
+        pos &= 0xFFU;
+        len &= 0xFFU;
         if (pos >= 64 || len == 0)
             return 0;
         if (len >= 64 || pos + len >= 64)
@@ -236,6 +303,8 @@ extern "C"
 
     int64_t FUNC(bfe_s64)(int64_t base, uint32_t pos, uint32_t len)
     {
+        pos &= 0xFFU;
+        len &= 0xFFU;
         if (len == 0)
             return 0;
         if (pos >= 64)
@@ -257,6 +326,8 @@ extern "C"
 
     uint64_t FUNC(bfi_b64)(uint64_t insert, uint64_t base, uint32_t pos, uint32_t len)
     {
+        pos &= 0xFFU;
+        len &= 0xFFU;
         if (pos >= 64)
             return base;
         uint64_t mask = len >= 64 ? (UINT64_MAX << pos) : (((1UL << len) - 1UL) << pos);
@@ -347,4 +418,18 @@ extern "C"
     };
     DivF64Part1Result FUNC(div_f64_part1)(double x, double y) { return {x, y, 0.0, 0}; }
     double FUNC(div_f64_part2)(double x, double y, double, double, double, uint8_t) { return x / y; }
+
+    // Instructions lowered by the fallback parser (ptx_parser/src/helper_table), one file per
+    // family. Control words are immediates; after inlining they fold away.
+#include "metal_impl/fallback_core.inc"
+#include "metal_impl/cvt.inc"
+#include "metal_impl/float.inc"
+#include "metal_impl/matrix.inc"
+#include "metal_impl/memory.inc"
+#include "metal_impl/tensor.inc"
+#include "metal_impl/warp.inc"
+#include "metal_impl/sreg.inc"
+#include "metal_impl/devrt.inc"
+#include "metal_impl/texture.inc"
+#include "metal_impl/multimem.inc"
 }

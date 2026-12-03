@@ -514,6 +514,53 @@ ptx_parser_macros::generate_instruction_type!(
                 src: T
             }
         },
+        // An instruction implemented by a helper function `__zluda_ptx_impl_<name>` (see HelperData):
+        // up to two destinations and six sources, each with its own type and state space.
+        Helper {
+            data: HelperData,
+            arguments<T>: {
+                dst: {
+                    repr: Option<T>,
+                    type: { data.ty(0) },
+                    space: { data.space(0) },
+                },
+                dst2: {
+                    repr: Option<T>,
+                    type: { data.ty(1) },
+                    space: { data.space(1) },
+                },
+                src1: {
+                    repr: Option<T>,
+                    type: { data.ty(2) },
+                    space: { data.space(2) },
+                },
+                src2: {
+                    repr: Option<T>,
+                    type: { data.ty(3) },
+                    space: { data.space(3) },
+                },
+                src3: {
+                    repr: Option<T>,
+                    type: { data.ty(4) },
+                    space: { data.space(4) },
+                },
+                src4: {
+                    repr: Option<T>,
+                    type: { data.ty(5) },
+                    space: { data.space(5) },
+                },
+                src5: {
+                    repr: Option<T>,
+                    type: { data.ty(6) },
+                    space: { data.space(6) },
+                },
+                src6: {
+                    repr: Option<T>,
+                    type: { data.ty(7) },
+                    space: { data.space(7) },
+                },
+            }
+        },
         Prmt {
             type: Type::Scalar(ScalarType::B32),
             arguments<T>: {
@@ -1145,6 +1192,13 @@ where
                                     (self)(ident, type_space, is_dst, relaxed_type_check)?,
                                 )),
                                 Some(RegOrImmediate::Imm(imm)) => Some(RegOrImmediate::Imm(imm)),
+                                Some(RegOrImmediate::SymOffset(ident, off, mask)) => {
+                                    Some(RegOrImmediate::SymOffset(
+                                        (self)(ident, type_space, is_dst, relaxed_type_check)?,
+                                        off,
+                                        mask,
+                                    ))
+                                }
                                 None => None,
                             })
                         })
@@ -1288,6 +1342,8 @@ pub enum MultiVariable<ID> {
         info: VariableInfo<ID>,
         names: Vec<ID>,
     },
+    /// several declarations of one statement (`.reg .b32 %r<4>, %x<2>;`)
+    List(Vec<MultiVariable<ID>>),
 }
 
 #[derive(Clone)]
@@ -1626,6 +1682,10 @@ pub struct ShfDetails {
 pub enum RegOrImmediate<Ident> {
     Reg(Ident),
     Imm(ImmediateValue),
+    /// a module-variable initializer `var+offset` or a mask of it `0xff00(var+offset)` (PTX ISA 5.4.4):
+    /// (variable, offset in bytes, mask; 0 is no mask)
+    #[display("{_1}({_0}+{_2})")]
+    SymOffset(Ident, i64, u64),
 }
 
 #[derive(Clone)]
@@ -1965,12 +2025,14 @@ impl LdMatrixDetails {
             shape,
             number,
             transpose,
-            state_space: ss.unwrap_or(StateSpace::Shared),
+            // without .shared the address is generic (it must fall in the .shared window)
+            state_space: ss.unwrap_or(StateSpace::Generic),
             type_,
         }
     }
     pub fn get_loaded_type(&self) -> Type {
-        let count = self.number.get();
+        // an m16n16 matrix is two registers per thread
+        let count = self.number.get() * if matches!(self.shape, MatrixShape::M16n16) { 2 } else { 1 };
         Type::Vector(count, ScalarType::B32)
     }
 }
@@ -1994,6 +2056,10 @@ pub enum TuningDirective {
     ReqNtid(u32, u32, u32),
     MinNCtaPerSm(u32),
     NoReturn,
+    /// thread-block clusters (a cluster runs as one AGX threadgroup, zluda_metal/cpp/air_lower.cpp)
+    ReqNCtaPerCluster(u32, u32, u32),
+    ExplicitCluster,
+    MaxClusterRank(u32),
 }
 
 pub struct MethodDeclaration<'input, ID> {
@@ -2184,11 +2250,11 @@ impl SetpData {
     ) -> Self {
         let flush_to_zero = match (ftz, type_) {
             (_, ScalarType::F32) => Some(ftz),
-            (true, _) => {
-                state.errors.push(PtxError::NonF32Ftz);
+            // ".ftz applies only to .f32 comparisons": accepted and ignored for other types
+            _ => {
+                let _ = &state;
                 None
             }
-            _ => None,
         };
         let type_kind = type_.kind();
         let cmp_op = if type_kind == ScalarKind::Float {
@@ -3003,5 +3069,36 @@ impl SuldData {
             TexDimensions::D3 => 4,
         };
         Type::Vector(dims, ScalarType::S32)
+    }
+}
+
+
+/// Operand slots of `Instruction::Helper`: 0 = dst, 1 = dst2, 2.. = src1..src6.
+#[derive(Clone, PartialEq)]
+pub struct HelperData {
+    pub name: String,
+    pub operands: Vec<(Type, StateSpace)>,
+}
+
+impl HelperData {
+    pub fn new(name: impl Into<String>) -> Self {
+        HelperData {
+            name: name.into(),
+            operands: vec![(Type::Scalar(ScalarType::B32), StateSpace::Reg); 8],
+        }
+    }
+    pub fn with(mut self, slot: usize, t: ScalarType) -> Self {
+        self.operands[slot] = (Type::Scalar(t), StateSpace::Reg);
+        self
+    }
+    pub fn with_type(mut self, slot: usize, t: Type, space: StateSpace) -> Self {
+        self.operands[slot] = (t, space);
+        self
+    }
+    pub fn ty(&self, slot: usize) -> Type {
+        self.operands[slot].0.clone()
+    }
+    pub fn space(&self, slot: usize) -> StateSpace {
+        self.operands[slot].1
     }
 }

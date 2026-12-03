@@ -646,7 +646,14 @@
     // operands where that differs from the model (closer to a rounding boundary) are in exception tables
     // (TANH_FIX, EX2_FIX), found by, and checked with, the exhaustive comparison over every binary32 operand
     // (zluda_metal/tests/stress/exhaustive/fastpath.cpp, IEEE and flushing operations).
-    static const __attribute__((address_space(4))) float F_EXP2_32[64] = {
+    // T[2 i] (returned) and T[2 i + 1] (*lo) of a table of hi, lo pairs, 8-byte aligned: one 64-bit load
+    static inline float f_tab_pair(const __attribute__((address_space(4))) float *t, int i, float *lo)
+    {
+        uint64_t p = ((const __attribute__((address_space(4))) uint64_t *)t)[i];
+        *lo = __builtin_bit_cast(float, (uint32_t)(p >> 32));
+        return __builtin_bit_cast(float, (uint32_t)p);
+    }
+    static const __attribute__((address_space(4), aligned(8))) float F_EXP2_32[64] = {
         0x1p+0f, 0x0p+0f, 0x1.059b0ep+0f, -0x1.9d4f52p-25f, 0x1.0b5586p+0f, 0x1.9f3122p-25f,
         0x1.11301ep+0f, -0x1.fdb496p-25f, 0x1.172b84p+0f, -0x1.c15742p-27f, 0x1.1d4874p+0f, -0x1.d2e8cap-25f,
         0x1.2387a6p+0f, 0x1.ceac48p-25f, 0x1.29e9ep+0f, -0x1.5c0424p-25f, 0x1.306fep+0f, 0x1.4636e2p-25f,
@@ -665,7 +672,7 @@
     // RN(T 2^m (h + l)) with T = F_EXP2_32[j], if certain
     static inline float f_exp_round(int j, int m, float h, float l)
     {
-        float th = F_EXP2_32[2 * j], tl = F_EXP2_32[2 * j + 1];
+        float tl, th = f_tab_pair(F_EXP2_32, j, &tl);
         float ph = ND_MUL(th, h);
         float pl = ND_ADD(ND_FMA(th, h, -ph), ND_FMA(th, l, ND_MUL(tl, h)));
         return ND_MUL(ND_ADD(ph, pl), __builtin_bit_cast(float, (uint32_t)(m + 127) << 23));
@@ -748,7 +755,7 @@
         float h2 = ND_ADD(h1, hz), t2 = ND_ADD(ND_SUB(h1, h2), hz);
         float lp = ND_ADD(ND_ADD(t1, t2), ND_ADD(odd, ceven));
         int j = k & 31, m = k >> 5;
-        float th = F_EXP2_32[2 * j], tl = F_EXP2_32[2 * j + 1];
+        float tl, th = f_tab_pair(F_EXP2_32, j, &tl);
         float ph = ND_MUL(th, h2);
         float pl = ND_ADD(ND_FMA(th, h2, -ph), ND_FMA(th, lp, ND_MUL(tl, h2)));
         uint32_t r;
@@ -1012,7 +1019,7 @@
         0x1.970e5p-1f, 0x1.920fb4p-1f, 0x1.8d3018p-1f, 0x1.886e6p-1f, 0x1.83c978p-1f, 0x1.7f406p-1f,
         0x1.7ad22p-1f, 0x1.767dcep-1f, 0x1.724288p-1f, 0x1.6e1f76p-1f, 0x1.6a13cep-1f, 0x1.661ec6p-1f,
         0x1.623fa8p-1f, 0x1.5e75bcp-1f, 0x1.5ac056p-1f, 0x1.571ed4p-1f};
-    static const __attribute__((address_space(4))) float F_LG2_L[128] = {
+    static const __attribute__((address_space(4), aligned(8))) float F_LG2_L[128] = {
         -0x1.a152eep-2f, -0x1.a6b326p-27f, -0x1.921804p-2f, 0x1.a1a556p-28f, -0x1.8304d8p-2f, 0x1.df844cp-27f,
         -0x1.7418acp-2f, 0x1.db59c4p-30f, -0x1.6552b2p-2f, -0x1.61c8b8p-28f, -0x1.56b22cp-2f, -0x1.809bcap-27f,
         -0x1.48365ep-2f, -0x1.00e582p-27f, -0x1.39de8cp-2f, -0x1.8d4ad8p-27f, -0x1.2baa08p-2f, -0x1.49eb34p-27f,
@@ -1107,9 +1114,9 @@
         float ye = ND_FMA(lo, 0x1.715476p+0f, ND_FMA(b, 0x1.4ae0cp-26f, ND_FMA(b, 0x1.715476p+0f, -y)));
         // E + L + y
         float e1, e2;
-        float s1 = f_two_sum((float)E, F_LG2_L[2 * i], &e1);
+        float Ll, s1 = f_two_sum((float)E, f_tab_pair(F_LG2_L, i, &Ll), &e1);
         float s2 = f_two_sum(s1, y, &e2);
-        float low = ND_ADD(ND_ADD(e1, e2), ND_ADD(F_LG2_L[2 * i + 1], ye));
+        float low = ND_ADD(ND_ADD(e1, e2), ND_ADD(Ll, ye));
         float v = ND_ADD(s2, low);
         float d = ND_ADD(ND_SUB(s2, v), low);
         float dl = ND_MUL(__builtin_fabsf(v), 0x1p-40f);
@@ -1245,7 +1252,7 @@
     // The result is within about 2^-42 (relative); it is returned only when both ends of v + d +- 2^-40 v round to
     // the same v, and when the result is not close to 0 (S = 0 with |r| < 2^-14, k > 0), otherwise false (the double
     // path). Checked exhaustively against it (zluda_metal/tests/stress/exhaustive/fastpath.cpp).
-    static const __attribute__((address_space(4))) float F_SIN_64[128] = {
+    static const __attribute__((address_space(4), aligned(8))) float F_SIN_64[128] = {
         0.0f, 0.0f, 0x1.917a6cp-4f, -0x1.eb25eap-31f, 0x1.8f8b84p-3f, -0x1.cb2cfap-30f,
         0x1.294062p-2f, 0x1.dab3ep-27f, 0x1.87de2ap-2f, 0x1.abaa58p-28f, 0x1.e2b5d4p-2f, -0x1.fe4272p-28f,
         0x1.1c73b4p-1f, -0x1.9465cep-27f, 0x1.44cf32p-1f, 0x1.424776p-27f, 0x1.6a09e6p-1f, 0x1.9fcef4p-27f,
@@ -1306,7 +1313,7 @@
         // cos r - 1 = -z/2 + z^2 (1/24 - z/720)
         float cmh = ND_MUL(zh, -0.5f);
         float cml = ND_FMA(zl, -0.5f, ND_MUL(ND_MUL(zh, zh), ND_FMA(zh, -0x1.6c16c2p-10f, 0x1.555556p-5f)));
-        float Sh = F_SIN_64[2 * js], Sl = F_SIN_64[2 * js + 1], Ch = F_SIN_64[2 * jc], Cl = F_SIN_64[2 * jc + 1];
+        float Sl, Sh = f_tab_pair(F_SIN_64, js, &Sl), Cl, Ch = f_tab_pair(F_SIN_64, jc, &Cl);
         float a1 = ND_MUL(Sh, cmh);
         float a1l = ND_ADD(ND_FMA(Sh, cmh, -a1), ND_ADD(ND_MUL(Sh, cml), ND_MUL(Sl, cmh)));
         float a2 = ND_MUL(Ch, srh);

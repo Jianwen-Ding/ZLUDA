@@ -756,10 +756,11 @@
         float v = ND_ADD(ph, pl);
         if (m >= -125 || (m == -126 && v >= 1.0f))
         {
-            // 2^m in two factors (m = 128 just below x = 128: overflow to infinity)
-            int m1 = m >> 1, m2 = m - m1;
-            v = ND_MUL(v, __builtin_bit_cast(float, (uint32_t)(m1 + 127) << 23));
-            r = __builtin_bit_cast(uint32_t, ND_MUL(v, __builtin_bit_cast(float, (uint32_t)(m2 + 127) << 23)));
+            // v 2^m, exact: m added to v's exponent field (v is normal, below 2^(65/64), and the result's exponent
+            // at least -126), a sum at or above infinity's bits overflowing to infinity (m up to 128 just below
+            // x = 128; the sum stays below 2^32)
+            uint32_t s = __builtin_bit_cast(uint32_t, v) + ((uint32_t)m << 23);
+            r = s < 0x7F800000u ? s : 0x7F800000u;
         }
         else
         {

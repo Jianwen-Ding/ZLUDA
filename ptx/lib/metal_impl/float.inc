@@ -801,6 +801,21 @@
         0x7fffffff00000000ull, 0x7fffffff00000000ull, 0x7fffffff00000000ull, 0x7fffffff00000000ull,
         0x7fffffff00000000ull, 0x7fffffff00000000ull, 0x7fffffff00000000ull, 0x3f5ab7823f317ed8ull,
         0x3e6998063e659fe0ull, 0x7fffffff00000000ull, 0x3e11f5703e10fa6cull, 0x7fffffff00000000ull};
+#ifndef ZLUDA_NO_FAST_PATHS
+    // tanh |x| for the bits ua of 2^-12 <= |x| < 20: e^|x| and e^-|x| from the binary32 fast path, then the
+    // table of exceptions
+    static inline uint32_t f_tanh_fast(uint32_t ua)
+    {
+        float ep, em;
+        f_exp_pm(__builtin_bit_cast(float, ua), &ep, &em);
+        float num = __zluda_nd_fsub_f32(ep, em), den = __zluda_nd_fadd_f32(ep, em);
+        uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(num, den));
+        uint64_t e = TANH_FIX[(ua * TANH_FIX_MUL) >> 26];
+        if ((uint32_t)(e >> 32) == ua)
+            r = (uint32_t)e;
+        return r;
+    }
+#endif
     // tanh.approx: halves correctly rounded; f32 as (e^x - e^-x) / (e^x + e^-x) of correctly rounded
     // exponentials, each operation rounded (ptx_math.sail)
     static inline uint64_t f_tanh(uint64_t a, uint32_t t, bool ftz)
@@ -825,15 +840,7 @@
 #ifndef ZLUDA_NO_FAST_PATHS
         {
             // 2^-12 <= |x| < 20: the binary32 fast path for e^|x|, e^-|x| (tanh is odd: the exponentials swap)
-            uint32_t ua = (uint32_t)a & 0x7FFFFFFFu;
-            float ep, em;
-            f_exp_pm(__builtin_bit_cast(float, ua), &ep, &em);
-            float num = __zluda_nd_fsub_f32(ep, em), den = __zluda_nd_fadd_f32(ep, em);
-            uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(num, den));
-            uint64_t e = TANH_FIX[(ua * TANH_FIX_MUL) >> 26];
-            if ((uint32_t)(e >> 32) == ua)
-                r = (uint32_t)e;
-            return r | ((uint32_t)a & 0x80000000u);
+            return f_tanh_fast((uint32_t)a & 0x7FFFFFFFu) | ((uint32_t)a & 0x80000000u);
         }
 #endif
         double xd = xf_to_d(x);
@@ -851,6 +858,21 @@
         uint32_t t = (ctrl >> 4) & 15;
         if (ctrl & F_PK)
             return (uint32_t)f_tanh(a & 0xFFFF, t, false) | ((uint32_t)f_tanh(a >> 16, t, false) << 16);
+#ifndef ZLUDA_NO_FAST_PATHS
+        if (t == T_F32)
+        {
+            // f_tanh's cases on the bits (its decoding normalizes subnormals in a loop): NaN, |x| >= 20 (and
+            // infinities) +-1, |x| < 2^-12 x itself (a subnormal flushed with .ftz), else the fast path
+            uint32_t ua = a & 0x7FFFFFFFu, s = a & 0x80000000u;
+            if (ua > 0x7F800000u)
+                return 0x7FFFFFFFu;
+            if (ua >= 0x41A00000u)
+                return s | 0x3F800000u;
+            if (ua < 0x39800000u)
+                return (ctrl & F_FTZ) && ua < 0x00800000u ? s : a;
+            return f_tanh_fast(ua) | s;
+        }
+#endif
         return (uint32_t)f_tanh(a, t, ctrl & F_FTZ);
     }
 
@@ -1308,21 +1330,25 @@
     {
         bool issin = !(ctrl & 1), ftz = ctrl & F_FTZ;
         uint32_t pf = ftz ? PF_FTZ : 0;
+#ifndef ZLUDA_NO_FAST_PATHS
+        {
+            // the cases below on the bits first (the decoding normalizes subnormals in a loop): NaN and
+            // infinities, |x| < 2^-12 (zeros and subnormals, flushed with .ftz) sin x = x, cos x = 1, the fast path
+            uint32_t ua = a & 0x7FFFFFFFu;
+            if (ua >= 0x7F800000u)
+                return 0x7FFFFFFF;
+            if (ua < 0x39800000u)
+                return issin ? (ftz && ua < 0x00800000u ? a & 0x80000000u : a) : 0x3F800000u;
+            float v;
+            if (ua < 0x43480000u && f_sincos_fast(__builtin_bit_cast(float, ua), !issin, &v)) // |x| < 200
+                return __builtin_bit_cast(uint32_t, v) ^ (issin ? a & 0x80000000u : 0);
+        }
+#endif
         XF x = xdec_t(a, T_F32, ftz);
         if (x.c != XF_FIN)
             return 0x7FFFFFFF;
         if (x.m == 0)
             return issin ? (uint32_t)xpost(x, T_F32, pf) : 0x3F800000u;
-#ifndef ZLUDA_NO_FAST_PATHS
-        {
-            uint32_t ua = (uint32_t)a & 0x7FFFFFFFu;
-            if (ua < 0x39800000u) // |x| < 2^-12: sin x rounds to x, cos x to 1
-                return issin ? (uint32_t)xpost(x, T_F32, pf) : 0x3F800000u;
-            float v;
-            if (ua < 0x43480000u && f_sincos_fast(__builtin_bit_cast(float, ua), !issin, &v)) // |x| < 200
-                return __builtin_bit_cast(uint32_t, v) ^ (issin ? (uint32_t)a & 0x80000000u : 0);
-        }
-#endif
         double ax = xf_to_d(xf_abs(x));
         int q = 0;
         double r = ax;

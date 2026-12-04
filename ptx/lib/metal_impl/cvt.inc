@@ -640,6 +640,17 @@
             *r = f != f ? 0x7FFFFFFFu : __builtin_bit_cast(uint32_t, f);
             return true;
         }
+        if (c == (T_F32 | T_BF16 << 5)) // cvt.f32.bf16
+        {
+            // the bf16 bits are the float's upper half (subnormals stay subnormal: .ftz flushes them to a
+            // zero of their sign), a NaN the canonical one
+            uint32_t u = (uint32_t)(uint16_t)a << 16;
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u)
+                *r = 0x7FFFFFFF;
+            else
+                *r = ((ctrl & C_FTZ) && (u & 0x7F800000u) == 0) ? (u & 0x80000000u) : u;
+            return true;
+        }
         if (c == (T_F16 | T_F32 << 5)) // cvt.rn.f16.f32
         {
             // (the NaN test as a float comparison: x != x, one instruction)

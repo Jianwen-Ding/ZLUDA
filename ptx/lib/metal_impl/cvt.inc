@@ -658,6 +658,20 @@
             *r = x != x ? 0x7FFFu : __builtin_bit_cast(uint16_t, (_Float16)x);
             return true;
         }
+        if (c == (T_BF16 | T_F32 << 5)) // cvt.rn.bf16.f32
+        {
+            // bf16 has the float's exponent range: rounding to nearest even on the bits is the conversion for
+            // every finite float (subnormals to bf16 subnormals, overflow to infinity); .ftz flushes a
+            // subnormal operand to a zero of its sign first, a NaN gives the canonical one
+            uint32_t u = (uint32_t)a;
+            if ((ctrl & C_FTZ) && (u & 0x7F800000u) == 0)
+                u &= 0x80000000u;
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u)
+                *r = 0x7FFF;
+            else
+                *r = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+            return true;
+        }
         if (c == (T_F64 | T_F32 << 5) && !(ctrl & C_FTZ)) // cvt.f64.f32
         {
             uint32_t u = (uint32_t)a;
@@ -696,6 +710,15 @@
     CVT_SCALAR_S(32, uint32_t)
     CVT_SCALAR_S(64, uint64_t)
 
+    // one element of a pair: the scalar fast paths where they apply (cvt.rn.{f16,bf16}x2.f32: cvt_fast accepts
+    // only those control words, which take no scale), else xcvt
+    static inline uint32_t cvt_pair_elem(uint64_t v, uint32_t ctrl, uint32_t scale)
+    {
+        uint64_t fr;
+        if (cvt_fast(v, ctrl, &fr))
+            return (uint32_t)fr;
+        return (uint32_t)xcvt(v, ctrl, scale, 0, 0);
+    }
     // cvt d, a, b{, scale} with a and b scalars of the source type: a in the upper element.
     // Destinations: f16x2 / bf16x2 (32 bits), x2 of an 8-bit format (16 bits), e2m1x2 (8 bits).
 #define CVT_PAIR(DN, DT, SN, ST) CVT_PAIR1(DN, DT, SN, ST, 8, uint8_t) CVT_PAIR1(DN, DT, SN, ST, 16, uint16_t)
@@ -704,8 +727,8 @@
     {                                                                                                            \
         uint32_t dt = ctrl & 31;                                                                                 \
         uint32_t w = t_ieee(dt) ? 16 : elem_bits(dt);                                                            \
-        uint32_t hi = (uint32_t)xcvt((uint64_t)a, ctrl, scale_hi(ctrl, s), 0, 0);                                \
-        uint32_t lo = (uint32_t)xcvt((uint64_t)b, ctrl, s & 255, 0, 0);                                          \
+        uint32_t hi = cvt_pair_elem((uint64_t)a, ctrl, scale_hi(ctrl, s));                                     \
+        uint32_t lo = cvt_pair_elem((uint64_t)b, ctrl, s & 255);                                                 \
         return (DT)((hi << w) | lo);                                                                             \
     }
 #define CVT_PAIR_S(SN, ST)            \

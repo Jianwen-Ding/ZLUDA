@@ -3533,6 +3533,7 @@ static void lowerIEEEHelperCalls(Module &m)
 // become the plain LLVM operation after the floating point modes are resolved: rounding to nearest, without
 // !agx.keep-denormals.
 // ZLUDA_ND_RECIP=0: __zluda_nd_fdiv_f32(1, d) as the backend's general correctly rounded division
+// (and __zluda_nd_fdivq_f32 too)
 static const bool g_nd_recip = [] {
     const char *v = getenv("ZLUDA_ND_RECIP");
     return !v || strcmp(v, "0") != 0;
@@ -3573,7 +3574,26 @@ static void lowerNoDenormalHelperCalls(Module &m)
             Value *y = b.CreateIntrinsic(Intrinsic::fma, {f}, {e, y0, y0});
             r = b.CreateSelect(b.CreateFCmpUNO(y, y), y0, y);
         }
-        else if (n == "fdiv_f32")
+        else if (n == "fdivq_f32" && g_nd_recip)
+        {
+            // a / b with |a|, |b| in [2^-100, 2^100]: the correctly rounded reciprocal y as above, q0 = a y,
+            // q = q0 + (a - b q0) y (Markstein: y the rounded 1 / b, q0 within an ulp, the remainder exact). The
+            // backend's division takes the same steps on the significands (a in [1, 2), b in [2, 4)) and scales the
+            // quotient back; here every intermediate, the remainder (about 2^-24 |a|) included, is a normal float,
+            // so the steps scale exactly and the two agree, without the scaling, zero, infinity and NaN cases.
+            Value *d = ci->getArgOperand(1);
+            Type *f = a0->getType();
+            Value *nd = b.CreateFNeg(d);
+            Value *y0 = b.CreateFDiv(ConstantFP::get(f, 1.0), d);
+            if (auto *yi = dyn_cast<Instruction>(y0))
+                yi->setHasApproxFunc(true);
+            Value *e = b.CreateIntrinsic(Intrinsic::fma, {f}, {nd, y0, ConstantFP::get(f, 1.0)});
+            Value *y = b.CreateIntrinsic(Intrinsic::fma, {f}, {e, y0, y0});
+            Value *q0 = b.CreateFMul(a0, y);
+            Value *rr = b.CreateIntrinsic(Intrinsic::fma, {f}, {nd, q0, a0});
+            r = b.CreateIntrinsic(Intrinsic::fma, {f}, {rr, y, q0});
+        }
+        else if (n == "fdiv_f32" || n == "fdivq_f32")
             r = b.CreateFDiv(a0, ci->getArgOperand(1));
         else if (n == "fma_f32")
             r = b.CreateIntrinsic(Intrinsic::fma, {a0->getType()}, {a0, ci->getArgOperand(1), ci->getArgOperand(2)});

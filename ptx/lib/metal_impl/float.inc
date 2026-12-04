@@ -820,7 +820,8 @@
         float ep, em;
         f_exp_pm(__builtin_bit_cast(float, ua), &ep, &em);
         float num = __zluda_nd_fsub_f32(ep, em), den = __zluda_nd_fadd_f32(ep, em);
-        uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(num, den));
+        // (2^-12 <= |x| < 20: num in [2^-11, 2^29], den in [2, 2^29], the bounded division)
+        uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdivq_f32(num, den));
         if ((uint32_t)(e >> 32) == ua)
             r = (uint32_t)e;
         return r;

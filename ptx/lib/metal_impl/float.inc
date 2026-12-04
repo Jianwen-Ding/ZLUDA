@@ -333,6 +333,23 @@
         if (rm == RM_RN && (f_pf(ctrl, t) & ~PF_RELU) == 0 && !(ctrl & F_OOB) && op <= 3 &&
             f_half_fast(op, t, a, b, c, f_pf(ctrl, t) & PF_RELU, &fast))
             return fast;
+        auto subn = [](uint64_t u) { return (uint32_t)((u & 0x7FFFFFFFu) - 1u) < 0x7FFFFFu; };
+        if (t == T_F32 && op <= 3 && rm == RM_RN && (ctrl & F_SAT) && (f_pf(ctrl, t) & ~(PF_SAT | PF_FTZ)) == 0 &&
+            !(ctrl & F_OOB) && !(ftz && (subn(a) || subn(b) || (op == 3 && subn(c)))))
+        {
+            // {add,sub,mul,fma}.rn.sat{.ftz}.f32: the IEEE operation (subnormals kept; with .ftz, subnormal operands
+            // take the exact path: flushing them here in front of the IEEE operation is dropped by LLVM in a flushing
+            // module), then clamped on the bits: a NaN and a negative nonzero to +0, -0 kept, above 1 to 1; .ftz
+            // flushes a subnormal result to +0
+            float x = __builtin_bit_cast(float, (uint32_t)a), y = __builtin_bit_cast(float, (uint32_t)b);
+            float v = op == 0 ? __zluda_ieee_fadd_f32(x, y)
+                      : op == 1 ? __zluda_ieee_fsub_f32(x, y)
+                      : op == 2 ? __zluda_ieee_fmul_f32(x, y)
+                                : __zluda_ieee_fma_f32(x, y, __builtin_bit_cast(float, (uint32_t)c));
+            uint32_t u = __builtin_bit_cast(uint32_t, v), m = u & 0x7FFFFFFFu;
+            uint32_t r = m > 0x7F800000u ? 0u : (u >> 31) ? (m ? 0u : u) : m >= 0x3F800000u ? 0x3F800000u : u;
+            return (ftz && (r & 0x7F800000u) == 0) ? (r & 0x80000000u) : r;
+        }
         if (op >= 4)
         {
             bool isMin = op == 4 || op == 6;

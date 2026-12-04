@@ -681,13 +681,14 @@
                 *r = __builtin_bit_cast(uint64_t, (double)__builtin_bit_cast(float, u));
             return true;
         }
-        if ((c & ~(31u | 3u << 10)) == (T_F32 << 5 | C_IRND) &&
+        if (((c & ~(31u | 3u << 10)) == (T_F32 << 5 | C_IRND) || (c & ~(31u | 3u << 10)) == (T_F16 << 5 | C_IRND)) &&
             ((c & 31) == T_S32 || (c & 31) == T_U32 || (c & 31) == T_S64 || (c & 31) == T_U64))
         {
-            // cvt.{rni,rzi,rmi,rpi}.{s32,u32,s64,u64}.f32: rounded to an integral float (rint, trunc, floor, ceil),
+            // cvt.{rni,rzi,rmi,rpi}.{s32,u32,s64,u64}.{f32,f16}: rounded to an integral float (rint, trunc, floor, ceil),
             // then converted saturating, NaN -> 0 (64-bit destinations: 2^63, as xf2i). Zeros and subnormals on the bits (the ALU may flush them): 0,
             // except a subnormal without .ftz rounded down (negative: -1) or up (positive: 1)
-            uint32_t u = (uint32_t)a;
+            // (a half source widened first, exactly: its subnormals are normal floats)
+            uint32_t u = ((c >> 5) & 31) == T_F16 ? __builtin_bit_cast(uint32_t, (float)__builtin_bit_cast(_Float16, (uint16_t)a)) : (uint32_t)a;
             uint32_t rm = (c >> 10) & 3, dt = c & 31;
             bool ez = (u & 0x7F800000u) == 0, neg = u >> 31;
             float f = ez ? 0.0f : __builtin_bit_cast(float, u);
@@ -807,6 +808,51 @@
             else
                 v = sg | (uint32_t)__builtin_rintf(__builtin_bit_cast(float, mag) * (e4 ? 512.0f : 65536.0f));
             *r = v;
+            return true;
+        }
+        if (c == (T_TF32 | T_F32 << 5 | RM_RNA << 10) || c == (T_TF32 | T_F32 << 5 | RM_RN << 10) ||
+            c == (T_TF32 | T_F32 << 5 | RM_RZ << 10))
+        {
+            // cvt.{rna,rn,rz}.tf32.f32: the float's bits rounded at 10 mantissa bits on the magnitude (the low 13
+            // bits cleared; overflow carries into infinity), NaN the canonical one; .ftz flushes a subnormal operand
+            uint32_t u = (uint32_t)a;
+            if ((ctrl & C_FTZ) && (u & 0x7F800000u) == 0)
+                u &= 0x80000000u;
+            uint32_t m = u & 0x7FFFFFFFu, rm = (c >> 10) & 7;
+            uint32_t add = rm == RM_RNA ? 0x1000u : rm == RM_RN ? 0xFFFu + ((m >> 13) & 1u) : 0u;
+            *r = m > 0x7F800000u ? 0x7FFFFFFFu : (u & 0x80000000u) | ((m + add) & ~0x1FFFu);
+            return true;
+        }
+        if (c == (T_BF16 | T_F32 << 5 | RM_RZ << 10) || c == (T_BF16 | T_F32 << 5 | RM_RM << 10) ||
+            c == (T_BF16 | T_F32 << 5 | RM_RP << 10) || c == (T_BF16 | T_F32 << 5 | C_RELU))
+        {
+            // cvt.{rz,rm,rp}.bf16.f32: the upper half, plus one on the magnitude where bits were dropped and the
+            // rounding is away from zero (rm negative, rp positive; past the largest finite: infinity);
+            // cvt.rn.relu.bf16.f32: nearest even, a negative to +0. .ftz flushes a subnormal operand first, a NaN
+            // gives the canonical one
+            uint32_t u = (uint32_t)a, rm = (c >> 10) & 3;
+            if ((ctrl & C_FTZ) && (u & 0x7F800000u) == 0)
+                u &= 0x80000000u;
+            bool neg = u >> 31;
+            uint32_t t;
+            if (c & C_RELU)
+                t = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+            else
+                t = (u >> 16) + (((u & 0xFFFFu) && (rm == RM_RM ? neg : rm == RM_RP ? !neg : false)) ? 1u : 0u);
+            *r = (u & 0x7FFFFFFFu) > 0x7F800000u ? 0x7FFFu : ((c & C_RELU) && neg) ? 0u : t;
+            return true;
+        }
+        if ((c & ~(3u << 10)) == (T_F16 | T_F16 << 5 | C_IRND))
+        {
+            // cvt.{rni,rzi,rmi,rpi}.f16.f16: in float (every half is a normal float or zero; the integral result is
+            // a half again, exactly), NaN the canonical one
+            float f = (float)__builtin_bit_cast(_Float16, (uint16_t)a);
+            uint32_t rm = (c >> 10) & 3;
+            if (rm == RM_RN) f = __builtin_rintf(f);
+            else if (rm == RM_RZ) f = __builtin_truncf(f);
+            else if (rm == RM_RM) f = __builtin_floorf(f);
+            else f = __builtin_ceilf(f);
+            *r = f != f ? 0x7FFFu : __builtin_bit_cast(uint16_t, (_Float16)f);
             return true;
         }
         if (c == (T_F32 | T_F32 << 5 | C_SAT))

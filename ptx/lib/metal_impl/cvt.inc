@@ -634,11 +634,10 @@
         uint32_t c = ctrl & ~C_FTZ;
         if (c == (T_F32 | T_F16 << 5)) // cvt.f32.f16
         {
-            uint16_t h = (uint16_t)a;
-            if ((h & 0x7C00) == 0x7C00 && (h & 0x3FF))
-                *r = 0x7FFFFFFF;
-            else
-                *r = __builtin_bit_cast(uint32_t, (float)__builtin_bit_cast(_Float16, h));
+            // (the NaN test on the converted value: one float comparison, where the half's bits took two
+            // masks and two integer comparisons; a half NaN converts to a float NaN, nothing else does)
+            float f = (float)__builtin_bit_cast(_Float16, (uint16_t)a);
+            *r = f != f ? 0x7FFFFFFFu : __builtin_bit_cast(uint32_t, f);
             return true;
         }
         if (c == (T_F16 | T_F32 << 5)) // cvt.rn.f16.f32

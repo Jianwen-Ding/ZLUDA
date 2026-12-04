@@ -1281,7 +1281,14 @@
 #define ND_SUB __zluda_nd_fsub_f32
 #define ND_MUL __zluda_nd_fmul_f32
 #define ND_FMA __zluda_nd_fma_f32
-    static inline bool f_sincos_fast(float ax, bool iscos, float *out)
+    // f_sincos_fast in two steps: the reduction and the polynomials (shared by sin and cos of one operand,
+    // fsincos2_f32), then the table and the rounding check of each
+    struct SinCosRed
+    {
+        int k;
+        float sh, srh, srl, cmh, cml;
+    };
+    static inline SinCosRed f_sincos_red(float ax)
     {
         const float shift = 0x1.8p23f;
         float kf = ND_SUB(ND_FMA(ax, 0x1.45f306p+3f, shift), shift);
@@ -1298,9 +1305,6 @@
         float e3 = ND_SUB(ND_SUB(s2, ND_SUB(s3, b3)), ND_ADD(p4, b3));
         float low = ND_SUB(ND_SUB(ND_ADD(ND_ADD(e1, e2), e3), p5), p6);
         float sh = ND_ADD(s3, low), sl = ND_SUB(low, ND_SUB(sh, s3));
-        int js = (k + (iscos ? 16 : 0)) & 63, jc = (js + 16) & 63;
-        if ((js & 31) == 0 && k != 0 && __builtin_fabsf(sh) < 0x1p-14f)
-            return false;
         // z = r^2
         float zh = ND_MUL(sh, sh);
         float zl = ND_ADD(ND_FMA(sh, sh, -zh), ND_MUL(ND_ADD(sh, sh), sl));
@@ -1315,6 +1319,15 @@
         // cos r - 1 = -z/2 + z^2 (1/24 - z/720)
         float cmh = ND_MUL(zh, -0.5f);
         float cml = ND_FMA(zl, -0.5f, ND_MUL(ND_MUL(zh, zh), ND_FMA(zh, -0x1.6c16c2p-10f, 0x1.555556p-5f)));
+        return SinCosRed{k, sh, srh, srl, cmh, cml};
+    }
+    static inline bool f_sincos_fin(const SinCosRed &q, bool iscos, float *out)
+    {
+        int k = q.k;
+        float sh = q.sh, srh = q.srh, srl = q.srl, cmh = q.cmh, cml = q.cml;
+        int js = (k + (iscos ? 16 : 0)) & 63, jc = (js + 16) & 63;
+        if ((js & 31) == 0 && k != 0 && __builtin_fabsf(sh) < 0x1p-14f)
+            return false;
         float Sl, Sh = f_tab_pair(F_SIN_64, js, &Sl), Cl, Ch = f_tab_pair(F_SIN_64, jc, &Cl);
         float a1 = ND_MUL(Sh, cmh);
         float a1l = ND_ADD(ND_FMA(Sh, cmh, -a1), ND_ADD(ND_MUL(Sh, cml), ND_MUL(Sl, cmh)));
@@ -1331,6 +1344,10 @@
             return false;
         *out = v;
         return true;
+    }
+    static inline bool f_sincos_fast(float ax, bool iscos, float *out)
+    {
+        return f_sincos_fin(f_sincos_red(ax), iscos, out);
     }
 #undef ND_ADD
 #undef ND_SUB
@@ -1381,6 +1398,25 @@
         if (issin && x.s)
             v = -v;
         return (uint32_t)d_round_to(v, T_F32, pf);
+    }
+    // sin.approx and cos.approx{.ftz}.f32 of one operand (ptx/src/pass/fuse_sincos.rs): {sin, cos}, each as
+    // fsincos_f32 gives it; the reduction and the polynomials of the fast path are shared. ctrl: 12 .ftz
+    typedef uint32_t U32x2 __attribute__((ext_vector_type(2)));
+    U32x2 FUNC(fsincos2_f32)(uint32_t a, uint32_t ctrl)
+    {
+#ifndef ZLUDA_NO_FAST_PATHS
+        // the operands of fsincos_f32's fast path: 2^-12 <= |x| < 200
+        uint32_t ua = a & 0x7FFFFFFFu;
+        if (ua >= 0x39800000u && ua < 0x43480000u)
+        {
+            SinCosRed q = f_sincos_red(__builtin_bit_cast(float, ua));
+            float vs, vc;
+            bool oks = f_sincos_fin(q, false, &vs), okc = f_sincos_fin(q, true, &vc);
+            if (oks && okc)
+                return U32x2{__builtin_bit_cast(uint32_t, vs) ^ (a & 0x80000000u), __builtin_bit_cast(uint32_t, vc)};
+        }
+#endif
+        return U32x2{__zluda_ptx_impl_fsincos_f32(a, ctrl & ~1u), __zluda_ptx_impl_fsincos_f32(a, ctrl | 1u)};
     }
 
     // ---------------------------------------------------------------- packed integer lanes (gx_intx, PTX-EXEC-PRED)

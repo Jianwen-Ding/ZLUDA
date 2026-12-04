@@ -3532,6 +3532,11 @@ static void lowerIEEEHelperCalls(Module &m)
 // whose operands and results are never subnormal, so that the hardware's flushing operation is the IEEE one. They
 // become the plain LLVM operation after the floating point modes are resolved: rounding to nearest, without
 // !agx.keep-denormals.
+// ZLUDA_ND_RECIP=0: __zluda_nd_fdiv_f32(1, d) as the backend's general correctly rounded division
+static const bool g_nd_recip = [] {
+    const char *v = getenv("ZLUDA_ND_RECIP");
+    return !v || strcmp(v, "0") != 0;
+}();
 static void lowerNoDenormalHelperCalls(Module &m)
 {
     std::vector<CallInst *> calls;
@@ -3552,6 +3557,22 @@ static void lowerNoDenormalHelperCalls(Module &m)
             r = b.CreateFSub(a0, ci->getArgOperand(1));
         else if (n == "fmul_f32")
             r = b.CreateFMul(a0, ci->getArgOperand(1));
+        else if (n == "fdiv_f32" && g_nd_recip && isa<ConstantFP>(a0) && cast<ConstantFP>(a0)->isExactlyValue(1.0))
+        {
+            // 1 / d with d and 1 / d never subnormal: y0 = rcp(d) (an afn division: agx-lower-air's llvm.agx.rcp),
+            // then the Newton step y = y0 + y0 (1 - d y0). The backend's correctly rounded division takes the same
+            // step on d's mantissa scaled to [2, 4) and scales the result back; rcp's result scales exactly with its
+            // operand's exponent (both normal), so the two agree. For d = +-0 or +-inf the step is a NaN (0 * inf)
+            // and y0 is the quotient; a NaN d gives a NaN either way.
+            Value *d = ci->getArgOperand(1);
+            Type *f = a0->getType();
+            Value *y0 = b.CreateFDiv(ConstantFP::get(f, 1.0), d);
+            if (auto *yi = dyn_cast<Instruction>(y0))
+                yi->setHasApproxFunc(true);
+            Value *e = b.CreateIntrinsic(Intrinsic::fma, {f}, {b.CreateFNeg(d), y0, ConstantFP::get(f, 1.0)});
+            Value *y = b.CreateIntrinsic(Intrinsic::fma, {f}, {e, y0, y0});
+            r = b.CreateSelect(b.CreateFCmpUNO(y, y), y0, y);
+        }
         else if (n == "fdiv_f32")
             r = b.CreateFDiv(a0, ci->getArgOperand(1));
         else if (n == "fma_f32")

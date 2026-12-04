@@ -681,18 +681,35 @@
                 *r = __builtin_bit_cast(uint64_t, (double)__builtin_bit_cast(float, u));
             return true;
         }
-        if (c == (T_S32 | T_F32 << 5 | RM_RZ << 10 | C_IRND) || c == (T_U32 | T_F32 << 5 | RM_RZ << 10 | C_IRND))
+        if ((c & ~(31u | 3u << 10)) == (T_F32 << 5 | C_IRND) &&
+            ((c & 31) == T_S32 || (c & 31) == T_U32 || (c & 31) == T_S64 || (c & 31) == T_U64))
         {
-            // cvt.rzi.{s32,u32}.f32: truncate, saturating, NaN -> 0 (subnormals truncate to 0 either way)
-            float f = __builtin_bit_cast(float, (uint32_t)a);
-            bool sgn = (c & 31) == T_S32;
-            uint32_t v;
+            // cvt.{rni,rzi,rmi,rpi}.{s32,u32,s64,u64}.f32: rounded to an integral float (rint, trunc, floor, ceil),
+            // then converted saturating, NaN -> 0 (64-bit destinations: 2^63, as xf2i). Zeros and subnormals on the bits (the ALU may flush them): 0,
+            // except a subnormal without .ftz rounded down (negative: -1) or up (positive: 1)
+            uint32_t u = (uint32_t)a;
+            uint32_t rm = (c >> 10) & 3, dt = c & 31;
+            bool ez = (u & 0x7F800000u) == 0, neg = u >> 31;
+            float f = ez ? 0.0f : __builtin_bit_cast(float, u);
+            if (rm == RM_RN)
+                f = __builtin_rintf(f);
+            else if (rm == RM_RM)
+                f = __builtin_floorf(f);
+            else if (rm == RM_RP)
+                f = __builtin_ceilf(f);
+            if (ez && (u & 0x7FFFFFu) && !(ctrl & C_FTZ) && (rm == RM_RM ? neg : rm == RM_RP ? !neg : false))
+                f = neg ? -1.0f : 1.0f;
+            uint64_t v;
             if (f != f)
-                v = 0;
-            else if (sgn)
+                v = (dt == T_S64 || dt == T_U64) ? 0x8000000000000000ull : 0;
+            else if (dt == T_S32)
                 v = f >= 2147483648.0f ? 0x7FFFFFFFu : f <= -2147483648.0f ? 0x80000000u : (uint32_t)(int32_t)f;
-            else
+            else if (dt == T_U32)
                 v = f >= 4294967296.0f ? 0xFFFFFFFFu : !(f > 0.0f) ? 0u : (uint32_t)f;
+            else if (dt == T_S64)
+                v = f >= 0x1p63f ? 0x7FFFFFFFFFFFFFFFull : f <= -0x1p63f ? 0x8000000000000000ull : (uint64_t)(int64_t)f;
+            else
+                v = f >= 0x1p64f ? ~0ull : !(f > 0.0f) ? 0ull : (uint64_t)f;
             *r = v;
             return true;
         }

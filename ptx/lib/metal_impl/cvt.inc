@@ -642,11 +642,9 @@
         }
         if (c == (T_F16 | T_F32 << 5)) // cvt.rn.f16.f32
         {
-            uint32_t u = (uint32_t)a;
-            if ((u & 0x7FFFFFFF) > 0x7F800000)
-                *r = 0x7FFF;
-            else
-                *r = __builtin_bit_cast(uint16_t, (_Float16)__builtin_bit_cast(float, u));
+            // (the NaN test as a float comparison: x != x, one instruction)
+            float x = __builtin_bit_cast(float, (uint32_t)a);
+            *r = x != x ? 0x7FFFu : __builtin_bit_cast(uint16_t, (_Float16)x);
             return true;
         }
         if (c == (T_F64 | T_F32 << 5) && !(ctrl & C_FTZ)) // cvt.f64.f32

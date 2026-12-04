@@ -254,8 +254,8 @@
         {
             float x = (float)__builtin_bit_cast(_Float16, (uint16_t)a), y = (float)__builtin_bit_cast(_Float16, (uint16_t)b);
             float v = op == 0 ? x + y : op == 1 ? x - y : x * y;
-            uint16_t h = __builtin_bit_cast(uint16_t, (_Float16)v);
-            *r = ((h & 0x7FFF) > 0x7C00) ? 0x7FFF : h;
+            // (a NaN result: v is a NaN exactly where its rounding to half is one)
+            *r = v != v ? 0x7FFFu : __builtin_bit_cast(uint16_t, (_Float16)v);
             return true;
         }
         // bf16: subnormal bf16 values are subnormal f32 ones; a constant operation of them would be
@@ -541,10 +541,9 @@
 #else
             float fr = op == 1 ? __zluda_ieee_sqrt_f32(fx) : __zluda_ieee_fdiv_f32(fx, fy);
 #endif
-            uint32_t r = __builtin_bit_cast(uint32_t, fr);
-            if ((r & 0x7FFFFFFFu) > 0x7F800000u)
+            if (fr != fr)
                 return 0x7FFFFFFFu;
-            return fl(r);
+            return fl(__builtin_bit_cast(uint32_t, fr));
         }
         XF x = xdec_t(op == 2 ? 0x3F800000u : a, T_F32, ftz), y = xdec_t(op == 2 ? a : b, T_F32, ftz);
         XF v = op == 1 ? xf_sqrt(x, 24) : xf_div(x, y, 24);
@@ -935,14 +934,14 @@
             // the root of a binary32 value is never subnormal (2^-74.5 <= s < 2^64, or 0, inf, NaN), nor is 1 / s:
             // the division needs no subnormal handling, and the root none either once a subnormal operand is scaled
             float s = f_sqrt_rn(__builtin_bit_cast(float, fl(a)));
-            uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(1.0f, s));
+            float rf = __zluda_nd_fdiv_f32(1.0f, s);
 #else
             float s = __zluda_ieee_sqrt_f32(__builtin_bit_cast(float, fl(a)));
-            uint32_t r = __builtin_bit_cast(uint32_t, __zluda_ieee_fdiv_f32(1.0f, s));
+            float rf = __zluda_ieee_fdiv_f32(1.0f, s);
 #endif
-            if ((r & 0x7FFFFFFFu) > 0x7F800000u)
+            if (rf != rf)
                 return 0x7FFFFFFFu;
-            return fl(r);
+            return fl(__builtin_bit_cast(uint32_t, rf));
         }
         XF x = xdec_t(a, T_F32, ftz);
         XF r = xround_t(xf_sqrt(x, 24), T_F32, RM_RN, 0, 0, false);

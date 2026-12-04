@@ -3328,6 +3328,29 @@ static void fastFPHelpers(Module &m)
         Value *r = b.CreateLShr(b.CreateAdd(u, b.CreateAdd(b.getInt32(0x7FFF), odd)), 16);
         return b.CreateSelect(b.CreateFCmpUNO(v, v), b.getInt32(0x7FFF), r);
     };
+    // fsincos2_f32 (sin and cos of one operand, ptx/src/pass/fuse_sincos.rs) back to its two fsincos_f32
+    // calls, approximated below like the others
+    if (Function *one = m.getFunction("__zluda_ptx_impl_fsincos_f32"))
+    {
+        std::vector<CallInst *> pairs;
+        for (Function &f : m)
+            for (Instruction &i : instructions(f))
+                if (auto *ci = dyn_cast<CallInst>(&i))
+                    if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()))
+                        if (callee->getName() == "__zluda_ptx_impl_fsincos2_f32" && ci->arg_size() == 2)
+                            pairs.push_back(ci);
+        for (CallInst *ci : pairs)
+        {
+            IRBuilder<> b(ci);
+            Value *a = ci->getArgOperand(0), *k = ci->getArgOperand(1);
+            Value *sv = b.CreateCall(one, {a, b.CreateAnd(k, ConstantInt::get(k->getType(), ~1ull))});
+            Value *cv = b.CreateCall(one, {a, b.CreateOr(k, ConstantInt::get(k->getType(), 1))});
+            Value *v = b.CreateInsertElement(PoisonValue::get(ci->getType()), sv, uint64_t(0));
+            v = b.CreateInsertElement(v, cv, uint64_t(1));
+            ci->replaceAllUsesWith(v);
+            ci->eraseFromParent();
+        }
+    }
     std::vector<CallInst *> calls;
     for (Function &f : m)
         for (Instruction &i : instructions(f))

@@ -52,6 +52,9 @@ ND_PRELUDE
 #include "cvt.inc"
 #include "float.inc"
 static uint32_t sqrt_rn(uint32_t a, uint32_t ctrl) { return __zluda_ptx_impl_fdivsqrt_f32(a, 0, ctrl | 1); }
+// fsincos2_f32's two results (sin and cos of one operand, ptx/src/pass/fuse_sincos.rs)
+static uint32_t sincos2_sin(uint32_t a, uint32_t ctrl) { return __zluda_ptx_impl_fsincos2_f32(a, ctrl).x; }
+static uint32_t sincos2_cos(uint32_t a, uint32_t ctrl) { return __zluda_ptx_impl_fsincos2_f32(a, ctrl).y; }
 } // namespace fast
 #define ZLUDA_NO_FAST_PATHS
 namespace ref
@@ -150,6 +153,11 @@ static const Case cases[] = {
     {"sin.approx.ftz.f32", fast::__zluda_ptx_impl_fsincos_f32, ref::__zluda_ptx_impl_fsincos_f32, 1 << 12},
     {"cos.approx.f32", fast::__zluda_ptx_impl_fsincos_f32, ref::__zluda_ptx_impl_fsincos_f32, 1},
     {"cos.approx.ftz.f32", fast::__zluda_ptx_impl_fsincos_f32, ref::__zluda_ptx_impl_fsincos_f32, 1 | 1 << 12},
+    // sin and cos of one operand from one call (against the exact paths of each)
+    {"sincos2.sin.f32", fast::sincos2_sin, ref::__zluda_ptx_impl_fsincos_f32, 0},
+    {"sincos2.sin.ftz.f32", fast::sincos2_sin, ref::__zluda_ptx_impl_fsincos_f32, 1 << 12},
+    {"sincos2.cos.f32", fast::sincos2_cos, ref::__zluda_ptx_impl_fsincos_f32, 1},
+    {"sincos2.cos.ftz.f32", fast::sincos2_cos, ref::__zluda_ptx_impl_fsincos_f32, 1 | 1 << 12},
     {"rsqrt.approx.f32", fast::__zluda_ptx_impl_frsqrt_f32, ref::__zluda_ptx_impl_frsqrt_f32, 0},
     {"rsqrt.approx.ftz.f32", fast::__zluda_ptx_impl_frsqrt_f32, ref::__zluda_ptx_impl_frsqrt_f32, 1 << 12},
     {"rsqrt.approx.f32/model", fast::__zluda_ptx_impl_frsqrt_f32, ref::__zluda_ptx_impl_frsqrt_f32, 0, model_rsqrt},

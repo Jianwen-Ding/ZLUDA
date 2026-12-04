@@ -24,6 +24,7 @@ mod normalize_basic_blocks;
 mod normalize_identifiers;
 mod normalize_predicates;
 mod optimize_function_arguments;
+mod fuse_sincos;
 mod rcp_f64_into_div;
 mod remove_unreachable_basic_blocks;
 mod replace_instructions_with_functions;
@@ -90,6 +91,8 @@ pub fn to_llvm_module<'input>(
     on_pass_end("deparamize_functions");
     let directives = rcp_f64_into_div::run(&mut flat_resolver, directives)?;
     on_pass_end("rcp_f64_into_div");
+    let directives = fuse_sincos::run(directives)?;
+    on_pass_end("fuse_sincos");
     let directives =
         replace_instructions_with_functions_fp_required::run(&mut flat_resolver, directives)?;
     on_pass_end("replace_instructions_with_functions_fp_required");

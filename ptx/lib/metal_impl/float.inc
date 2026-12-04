@@ -646,7 +646,14 @@
     // operands where that differs from the model (closer to a rounding boundary) are in exception tables
     // (TANH_FIX, EX2_FIX), found by, and checked with, the exhaustive comparison over every binary32 operand
     // (zluda_metal/tests/stress/exhaustive/fastpath.cpp, IEEE and flushing operations).
-    static const __attribute__((address_space(4))) float F_EXP2_32[64] = {
+    // T[2 i] (returned) and T[2 i + 1] (*lo) of a table of hi, lo pairs, 8-byte aligned: one 64-bit load
+    static inline float f_tab_pair(const __attribute__((address_space(4))) float *t, int i, float *lo)
+    {
+        uint64_t p = ((const __attribute__((address_space(4))) uint64_t *)t)[i];
+        *lo = __builtin_bit_cast(float, (uint32_t)(p >> 32));
+        return __builtin_bit_cast(float, (uint32_t)p);
+    }
+    static const __attribute__((address_space(4), aligned(8))) float F_EXP2_32[64] = {
         0x1p+0f, 0x0p+0f, 0x1.059b0ep+0f, -0x1.9d4f52p-25f, 0x1.0b5586p+0f, 0x1.9f3122p-25f,
         0x1.11301ep+0f, -0x1.fdb496p-25f, 0x1.172b84p+0f, -0x1.c15742p-27f, 0x1.1d4874p+0f, -0x1.d2e8cap-25f,
         0x1.2387a6p+0f, 0x1.ceac48p-25f, 0x1.29e9ep+0f, -0x1.5c0424p-25f, 0x1.306fep+0f, 0x1.4636e2p-25f,
@@ -665,7 +672,7 @@
     // RN(T 2^m (h + l)) with T = F_EXP2_32[j], if certain
     static inline float f_exp_round(int j, int m, float h, float l)
     {
-        float th = F_EXP2_32[2 * j], tl = F_EXP2_32[2 * j + 1];
+        float tl, th = f_tab_pair(F_EXP2_32, j, &tl);
         float ph = ND_MUL(th, h);
         float pl = ND_ADD(ND_FMA(th, h, -ph), ND_FMA(th, l, ND_MUL(tl, h)));
         return ND_MUL(ND_ADD(ph, pl), __builtin_bit_cast(float, (uint32_t)(m + 127) << 23));
@@ -731,6 +738,8 @@
     // table of exceptions
     static inline uint32_t f_exp2_all(uint32_t a)
     {
+        // (the exception's load first: it depends on the operand alone, and its latency then overlaps the evaluation)
+        uint64_t e = EX2_FIX[(a * EX2_FIX_MUL) >> 26];
         float x = __builtin_bit_cast(float, a);
         const float shift = 0x1.8p23f;
         float kf = ND_SUB(ND_FMA(x, 32.0f, shift), shift);
@@ -748,7 +757,7 @@
         float h2 = ND_ADD(h1, hz), t2 = ND_ADD(ND_SUB(h1, h2), hz);
         float lp = ND_ADD(ND_ADD(t1, t2), ND_ADD(odd, ceven));
         int j = k & 31, m = k >> 5;
-        float th = F_EXP2_32[2 * j], tl = F_EXP2_32[2 * j + 1];
+        float tl, th = f_tab_pair(F_EXP2_32, j, &tl);
         float ph = ND_MUL(th, h2);
         float pl = ND_ADD(ND_FMA(th, h2, -ph), ND_FMA(th, lp, ND_MUL(tl, h2)));
         uint32_t r;
@@ -756,10 +765,11 @@
         float v = ND_ADD(ph, pl);
         if (m >= -125 || (m == -126 && v >= 1.0f))
         {
-            // 2^m in two factors (m = 128 just below x = 128: overflow to infinity)
-            int m1 = m >> 1, m2 = m - m1;
-            v = ND_MUL(v, __builtin_bit_cast(float, (uint32_t)(m1 + 127) << 23));
-            r = __builtin_bit_cast(uint32_t, ND_MUL(v, __builtin_bit_cast(float, (uint32_t)(m2 + 127) << 23)));
+            // v 2^m, exact: m added to v's exponent field (v is normal, below 2^(65/64), and the result's exponent
+            // at least -126), a sum at or above infinity's bits overflowing to infinity (m up to 128 just below
+            // x = 128; the sum stays below 2^32)
+            uint32_t s = __builtin_bit_cast(uint32_t, v) + ((uint32_t)m << 23);
+            r = s < 0x7F800000u ? s : 0x7F800000u;
         }
         else
         {
@@ -772,7 +782,6 @@
             float rem = ND_ADD(ND_SUB(yh, n0), yl);
             r = (uint32_t)(int)n0 + (rem > 0.5f) - (rem < -0.5f);
         }
-        uint64_t e = EX2_FIX[(a * EX2_FIX_MUL) >> 26];
         return (uint32_t)(e >> 32) == a ? (uint32_t)e : r;
     }
 #undef ND_ADD
@@ -801,6 +810,22 @@
         0x7fffffff00000000ull, 0x7fffffff00000000ull, 0x7fffffff00000000ull, 0x7fffffff00000000ull,
         0x7fffffff00000000ull, 0x7fffffff00000000ull, 0x7fffffff00000000ull, 0x3f5ab7823f317ed8ull,
         0x3e6998063e659fe0ull, 0x7fffffff00000000ull, 0x3e11f5703e10fa6cull, 0x7fffffff00000000ull};
+#ifndef ZLUDA_NO_FAST_PATHS
+    // tanh |x| for the bits ua of 2^-12 <= |x| < 20: e^|x| and e^-|x| from the binary32 fast path, then the
+    // table of exceptions
+    static inline uint32_t f_tanh_fast(uint32_t ua)
+    {
+        // (the exception's load first: it depends on the operand alone, and its latency then overlaps the evaluation)
+        uint64_t e = TANH_FIX[(ua * TANH_FIX_MUL) >> 26];
+        float ep, em;
+        f_exp_pm(__builtin_bit_cast(float, ua), &ep, &em);
+        float num = __zluda_nd_fsub_f32(ep, em), den = __zluda_nd_fadd_f32(ep, em);
+        uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(num, den));
+        if ((uint32_t)(e >> 32) == ua)
+            r = (uint32_t)e;
+        return r;
+    }
+#endif
     // tanh.approx: halves correctly rounded; f32 as (e^x - e^-x) / (e^x + e^-x) of correctly rounded
     // exponentials, each operation rounded (ptx_math.sail)
     static inline uint64_t f_tanh(uint64_t a, uint32_t t, bool ftz)
@@ -825,15 +850,7 @@
 #ifndef ZLUDA_NO_FAST_PATHS
         {
             // 2^-12 <= |x| < 20: the binary32 fast path for e^|x|, e^-|x| (tanh is odd: the exponentials swap)
-            uint32_t ua = (uint32_t)a & 0x7FFFFFFFu;
-            float ep, em;
-            f_exp_pm(__builtin_bit_cast(float, ua), &ep, &em);
-            float num = __zluda_nd_fsub_f32(ep, em), den = __zluda_nd_fadd_f32(ep, em);
-            uint32_t r = __builtin_bit_cast(uint32_t, __zluda_nd_fdiv_f32(num, den));
-            uint64_t e = TANH_FIX[(ua * TANH_FIX_MUL) >> 26];
-            if ((uint32_t)(e >> 32) == ua)
-                r = (uint32_t)e;
-            return r | ((uint32_t)a & 0x80000000u);
+            return f_tanh_fast((uint32_t)a & 0x7FFFFFFFu) | ((uint32_t)a & 0x80000000u);
         }
 #endif
         double xd = xf_to_d(x);
@@ -851,6 +868,21 @@
         uint32_t t = (ctrl >> 4) & 15;
         if (ctrl & F_PK)
             return (uint32_t)f_tanh(a & 0xFFFF, t, false) | ((uint32_t)f_tanh(a >> 16, t, false) << 16);
+#ifndef ZLUDA_NO_FAST_PATHS
+        if (t == T_F32)
+        {
+            // f_tanh's cases on the bits (its decoding normalizes subnormals in a loop): NaN, |x| >= 20 (and
+            // infinities) +-1, |x| < 2^-12 x itself (a subnormal flushed with .ftz), else the fast path
+            uint32_t ua = a & 0x7FFFFFFFu, s = a & 0x80000000u;
+            if (ua > 0x7F800000u)
+                return 0x7FFFFFFFu;
+            if (ua >= 0x41A00000u)
+                return s | 0x3F800000u;
+            if (ua < 0x39800000u)
+                return (ctrl & F_FTZ) && ua < 0x00800000u ? s : a;
+            return f_tanh_fast(ua) | s;
+        }
+#endif
         return (uint32_t)f_tanh(a, t, ctrl & F_FTZ);
     }
 
@@ -989,7 +1021,7 @@
         0x1.970e5p-1f, 0x1.920fb4p-1f, 0x1.8d3018p-1f, 0x1.886e6p-1f, 0x1.83c978p-1f, 0x1.7f406p-1f,
         0x1.7ad22p-1f, 0x1.767dcep-1f, 0x1.724288p-1f, 0x1.6e1f76p-1f, 0x1.6a13cep-1f, 0x1.661ec6p-1f,
         0x1.623fa8p-1f, 0x1.5e75bcp-1f, 0x1.5ac056p-1f, 0x1.571ed4p-1f};
-    static const __attribute__((address_space(4))) float F_LG2_L[128] = {
+    static const __attribute__((address_space(4), aligned(8))) float F_LG2_L[128] = {
         -0x1.a152eep-2f, -0x1.a6b326p-27f, -0x1.921804p-2f, 0x1.a1a556p-28f, -0x1.8304d8p-2f, 0x1.df844cp-27f,
         -0x1.7418acp-2f, 0x1.db59c4p-30f, -0x1.6552b2p-2f, -0x1.61c8b8p-28f, -0x1.56b22cp-2f, -0x1.809bcap-27f,
         -0x1.48365ep-2f, -0x1.00e582p-27f, -0x1.39de8cp-2f, -0x1.8d4ad8p-27f, -0x1.2baa08p-2f, -0x1.49eb34p-27f,
@@ -1084,9 +1116,9 @@
         float ye = ND_FMA(lo, 0x1.715476p+0f, ND_FMA(b, 0x1.4ae0cp-26f, ND_FMA(b, 0x1.715476p+0f, -y)));
         // E + L + y
         float e1, e2;
-        float s1 = f_two_sum((float)E, F_LG2_L[2 * i], &e1);
+        float Ll, s1 = f_two_sum((float)E, f_tab_pair(F_LG2_L, i, &Ll), &e1);
         float s2 = f_two_sum(s1, y, &e2);
-        float low = ND_ADD(ND_ADD(e1, e2), ND_ADD(F_LG2_L[2 * i + 1], ye));
+        float low = ND_ADD(ND_ADD(e1, e2), ND_ADD(Ll, ye));
         float v = ND_ADD(s2, low);
         float d = ND_ADD(ND_SUB(s2, v), low);
         float dl = ND_MUL(__builtin_fabsf(v), 0x1p-40f);
@@ -1222,7 +1254,7 @@
     // The result is within about 2^-42 (relative); it is returned only when both ends of v + d +- 2^-40 v round to
     // the same v, and when the result is not close to 0 (S = 0 with |r| < 2^-14, k > 0), otherwise false (the double
     // path). Checked exhaustively against it (zluda_metal/tests/stress/exhaustive/fastpath.cpp).
-    static const __attribute__((address_space(4))) float F_SIN_64[128] = {
+    static const __attribute__((address_space(4), aligned(8))) float F_SIN_64[128] = {
         0.0f, 0.0f, 0x1.917a6cp-4f, -0x1.eb25eap-31f, 0x1.8f8b84p-3f, -0x1.cb2cfap-30f,
         0x1.294062p-2f, 0x1.dab3ep-27f, 0x1.87de2ap-2f, 0x1.abaa58p-28f, 0x1.e2b5d4p-2f, -0x1.fe4272p-28f,
         0x1.1c73b4p-1f, -0x1.9465cep-27f, 0x1.44cf32p-1f, 0x1.424776p-27f, 0x1.6a09e6p-1f, 0x1.9fcef4p-27f,
@@ -1249,7 +1281,14 @@
 #define ND_SUB __zluda_nd_fsub_f32
 #define ND_MUL __zluda_nd_fmul_f32
 #define ND_FMA __zluda_nd_fma_f32
-    static inline bool f_sincos_fast(float ax, bool iscos, float *out)
+    // f_sincos_fast in two steps: the reduction and the polynomials (shared by sin and cos of one operand,
+    // fsincos2_f32), then the table and the rounding check of each
+    struct SinCosRed
+    {
+        int k;
+        float sh, srh, srl, cmh, cml;
+    };
+    static inline SinCosRed f_sincos_red(float ax)
     {
         const float shift = 0x1.8p23f;
         float kf = ND_SUB(ND_FMA(ax, 0x1.45f306p+3f, shift), shift);
@@ -1266,9 +1305,6 @@
         float e3 = ND_SUB(ND_SUB(s2, ND_SUB(s3, b3)), ND_ADD(p4, b3));
         float low = ND_SUB(ND_SUB(ND_ADD(ND_ADD(e1, e2), e3), p5), p6);
         float sh = ND_ADD(s3, low), sl = ND_SUB(low, ND_SUB(sh, s3));
-        int js = (k + (iscos ? 16 : 0)) & 63, jc = (js + 16) & 63;
-        if ((js & 31) == 0 && k != 0 && __builtin_fabsf(sh) < 0x1p-14f)
-            return false;
         // z = r^2
         float zh = ND_MUL(sh, sh);
         float zl = ND_ADD(ND_FMA(sh, sh, -zh), ND_MUL(ND_ADD(sh, sh), sl));
@@ -1283,7 +1319,16 @@
         // cos r - 1 = -z/2 + z^2 (1/24 - z/720)
         float cmh = ND_MUL(zh, -0.5f);
         float cml = ND_FMA(zl, -0.5f, ND_MUL(ND_MUL(zh, zh), ND_FMA(zh, -0x1.6c16c2p-10f, 0x1.555556p-5f)));
-        float Sh = F_SIN_64[2 * js], Sl = F_SIN_64[2 * js + 1], Ch = F_SIN_64[2 * jc], Cl = F_SIN_64[2 * jc + 1];
+        return SinCosRed{k, sh, srh, srl, cmh, cml};
+    }
+    static inline bool f_sincos_fin(const SinCosRed &q, bool iscos, float *out)
+    {
+        int k = q.k;
+        float sh = q.sh, srh = q.srh, srl = q.srl, cmh = q.cmh, cml = q.cml;
+        int js = (k + (iscos ? 16 : 0)) & 63, jc = (js + 16) & 63;
+        if ((js & 31) == 0 && k != 0 && __builtin_fabsf(sh) < 0x1p-14f)
+            return false;
+        float Sl, Sh = f_tab_pair(F_SIN_64, js, &Sl), Cl, Ch = f_tab_pair(F_SIN_64, jc, &Cl);
         float a1 = ND_MUL(Sh, cmh);
         float a1l = ND_ADD(ND_FMA(Sh, cmh, -a1), ND_ADD(ND_MUL(Sh, cml), ND_MUL(Sl, cmh)));
         float a2 = ND_MUL(Ch, srh);
@@ -1300,6 +1345,10 @@
         *out = v;
         return true;
     }
+    static inline bool f_sincos_fast(float ax, bool iscos, float *out)
+    {
+        return f_sincos_fin(f_sincos_red(ax), iscos, out);
+    }
 #undef ND_ADD
 #undef ND_SUB
 #undef ND_MUL
@@ -1308,21 +1357,25 @@
     {
         bool issin = !(ctrl & 1), ftz = ctrl & F_FTZ;
         uint32_t pf = ftz ? PF_FTZ : 0;
+#ifndef ZLUDA_NO_FAST_PATHS
+        {
+            // the cases below on the bits first (the decoding normalizes subnormals in a loop): NaN and
+            // infinities, |x| < 2^-12 (zeros and subnormals, flushed with .ftz) sin x = x, cos x = 1, the fast path
+            uint32_t ua = a & 0x7FFFFFFFu;
+            if (ua >= 0x7F800000u)
+                return 0x7FFFFFFF;
+            if (ua < 0x39800000u)
+                return issin ? (ftz && ua < 0x00800000u ? a & 0x80000000u : a) : 0x3F800000u;
+            float v;
+            if (ua < 0x43480000u && f_sincos_fast(__builtin_bit_cast(float, ua), !issin, &v)) // |x| < 200
+                return __builtin_bit_cast(uint32_t, v) ^ (issin ? a & 0x80000000u : 0);
+        }
+#endif
         XF x = xdec_t(a, T_F32, ftz);
         if (x.c != XF_FIN)
             return 0x7FFFFFFF;
         if (x.m == 0)
             return issin ? (uint32_t)xpost(x, T_F32, pf) : 0x3F800000u;
-#ifndef ZLUDA_NO_FAST_PATHS
-        {
-            uint32_t ua = (uint32_t)a & 0x7FFFFFFFu;
-            if (ua < 0x39800000u) // |x| < 2^-12: sin x rounds to x, cos x to 1
-                return issin ? (uint32_t)xpost(x, T_F32, pf) : 0x3F800000u;
-            float v;
-            if (ua < 0x43480000u && f_sincos_fast(__builtin_bit_cast(float, ua), !issin, &v)) // |x| < 200
-                return __builtin_bit_cast(uint32_t, v) ^ (issin ? (uint32_t)a & 0x80000000u : 0);
-        }
-#endif
         double ax = xf_to_d(xf_abs(x));
         int q = 0;
         double r = ax;
@@ -1345,6 +1398,25 @@
         if (issin && x.s)
             v = -v;
         return (uint32_t)d_round_to(v, T_F32, pf);
+    }
+    // sin.approx and cos.approx{.ftz}.f32 of one operand (ptx/src/pass/fuse_sincos.rs): {sin, cos}, each as
+    // fsincos_f32 gives it; the reduction and the polynomials of the fast path are shared. ctrl: 12 .ftz
+    typedef uint32_t U32x2 __attribute__((ext_vector_type(2)));
+    U32x2 FUNC(fsincos2_f32)(uint32_t a, uint32_t ctrl)
+    {
+#ifndef ZLUDA_NO_FAST_PATHS
+        // the operands of fsincos_f32's fast path: 2^-12 <= |x| < 200
+        uint32_t ua = a & 0x7FFFFFFFu;
+        if (ua >= 0x39800000u && ua < 0x43480000u)
+        {
+            SinCosRed q = f_sincos_red(__builtin_bit_cast(float, ua));
+            float vs, vc;
+            bool oks = f_sincos_fin(q, false, &vs), okc = f_sincos_fin(q, true, &vc);
+            if (oks && okc)
+                return U32x2{__builtin_bit_cast(uint32_t, vs) ^ (a & 0x80000000u), __builtin_bit_cast(uint32_t, vc)};
+        }
+#endif
+        return U32x2{__zluda_ptx_impl_fsincos_f32(a, ctrl & ~1u), __zluda_ptx_impl_fsincos_f32(a, ctrl | 1u)};
     }
 
     // ---------------------------------------------------------------- packed integer lanes (gx_intx, PTX-EXEC-PRED)

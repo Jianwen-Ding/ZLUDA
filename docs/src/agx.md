@@ -1133,6 +1133,14 @@ Kernels read their 32-bit constants too wide for an immediate from uniform regis
 arguments): fewer general purpose registers and more resident SIMD-groups. `ZLUDA_AGX_UNIFORM_CONSTANTS=0` compiles
 with `mov_imm` instead, in the driver and `zoc` and, at build time, for the agx_libs kernels.
 
+The AIR carries the module flag `air.explicit-barriers`: PTX orders every exchange through shared memory with its own
+barriers, so the AIR target's Metal pipeline does not add threadgroup barriers by its heuristics (`air-tg-barrier-insert`,
+for producers that leave that synchronization implicit). On 695 PTX-formalization programs and simulator probes
+(no nvcc-generated PTX) this takes the Metal AIR from 882 to 614 barriers (173 programs with fewer), and the 201 that
+use barriers or shared memory give the same results on an M2 Max with and without them (with shared memory zeroed:
+16 read uninitialized shared memory). `ZLUDA_AIR_INSERT_BARRIERS=1` leaves the flag
+out (the barriers as before).
+
 `ZLUDA_AIR_ZERO_SHARED=1` makes the AIR for Metal zero its shared memory at the start of a kernel, for checks against
 results computed with shared memory that starts as zero (the simulator, the K semantics). PTX leaves it undefined, and a
 GPU's holds what ran before; this costs every launch, so it is not for applications.

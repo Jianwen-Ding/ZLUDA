@@ -8,7 +8,10 @@
 //! ... and any larger prime as one pass). A contiguous power-of-two axis of up to 4096 (f32) / 2048 (f64) points is
 //! one launch instead (`{s,d}fft_small*`: tiles of transforms in threadgroup memory, every pass between
 //! barriers); a longer one up to that squared, n = n1 n2, is two (n1 strided n2-point transforms, then the
-//! twiddles and n2 n1-point transforms stored transposed; tiles of adjacent columns keep the accesses contiguous). The user's layout (cufftPlanMany's embed,
+//! twiddles and n2 n1-point transforms stored transposed; tiles of adjacent columns keep the accesses contiguous).
+//! Other contiguous lengths of radices 2, 3, 4, 5, 7 and 8 up to 2048 (f32) / 1024 (f64) are one launch of
+//! `{s,d}fft_smix` (two threadgroup buffers, one pass each way between barriers). 1D R2C / C2R of a power-of-two
+//! length read and write the user's layouts directly (`{s,d}fft_small_{r,i}*`). The user's layout (cufftPlanMany's embed,
 //! stride and distance; real input or output; the half spectrum of R2C / C2R) is moved to and from that by
 //! `{s,d}fft_gather` / `{s,d}fft_scatter`, skipped when the data is already contiguous complex. Twiddle tables
 //! (exp(-2 pi i k / n), computed in f64 on the host) are made once per plan. Results are unnormalized, as
@@ -117,6 +120,11 @@ fn tile_cols(n: i64) -> i64 {
     env_i64("ZLUDA_FFT_TILE_COLS", (tile_points() / n).max(if n >= 1024 { 4 } else { 1 }))
 }
 
+/// threads per workgroup of {s,d}fft_smix at most
+fn mix_block() -> i64 {
+    env_i64("ZLUDA_FFT_MIX_BLOCK", 256)
+}
+
 /// A launch of `grid` workgroups of `block` threads
 fn launch_block(name: &str, grid: u32, block: u32, args: &[Arg]) -> R {
     if !crate::backend::use_agx() {
@@ -188,6 +196,26 @@ fn radices(mut n: i64) -> Vec<i64> {
     if n > 1 {
         f.push(n);
     }
+    f
+}
+
+/// radices() at most 8 (those of {s,d}fft_smix): 8s first, then 4, 2 and the odd primes
+fn radices_mix(mut n: i64) -> Vec<i64> {
+    let mut f = Vec::new();
+    while n % 8 == 0 {
+        f.push(8);
+        n /= 8;
+    }
+    if n % 4 == 0 {
+        f.push(4);
+        n /= 4;
+    }
+    if n % 2 == 0 {
+        f.push(2);
+        n /= 2;
+    }
+    let mut odd = radices(n);
+    f.append(&mut odd);
     f
 }
 
@@ -484,6 +512,16 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
             passes.push((a.n, 0, 1, 1, a.tw.0, 0));
             continue;
         }
+        // any other length of radices 2, 3, 4, 5, 7, 8 (at most 6) within half the threadgroup memory: one launch of
+        // {pre}fft_smix (radix -3 here; Ns carries the packed radices)
+        let rs = radices_mix(a.n);
+        if small_ok && a.s == 1 && a.n >= 8 && a.n <= small_max(e == 8) / 2 && rs.len() <= 6
+            && rs.iter().all(|r| [2, 3, 4, 5, 7, 8].contains(r))
+        {
+            let packed = rs.iter().rev().fold(0i64, |acc, &r| (acc << 5) | r);
+            passes.push((a.n, -3, packed | ((rs.len() as i64) << 32), 1, a.tw.0, 0));
+            continue;
+        }
         if let (true, Some((n2, t1, t2))) = (small_ok && std::env::var_os("ZLUDA_FFT_NO_SPLIT").is_none(), &a.split) {
             passes.push((a.n, -1, *n2, 1, t2.0, 0));
             passes.push((a.n, -2, *n2, 1, t1.0, a.tw.0));
@@ -506,6 +544,20 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
         let free = if cur == tmps[0].0 { tmps[1].0 } else { tmps[0].0 };
         let dst = if last && direct_out && odata != cur { odata } else { free };
         let tw = if tw == 0 { one.as_ref().map(|t| t.0).ok_or(CUFFT_INTERNAL_ERROR)? } else { tw };
+        if r == -3 {
+            let nt = total / n;
+            let c = 1;
+            // threads: about the largest pass's butterflies (n / smallest radix), at most mix_block()
+            let rmin = (0..(ns >> 32)).map(|i| (ns >> (5 * i)) & 31).min().unwrap_or(2);
+            let block = ((c * n / rmin + 31) / 32 * 32).clamp(32, mix_block()) as u32;
+            let grid = ((nt / c) as u64).clamp(1, 1 << 16) as u32;
+            launch_block(&format!("{pre}fft_smix"), grid, block, &[
+                i32v(total), i32v(n), i32v(ns >> 32), i32v(ns & 0xffff_ffff), Arg::Addr(cur), Arg::Addr(dst),
+                Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c),
+            ])?;
+            cur = dst;
+            continue;
+        }
         if r <= 0 {
             let sm = small_max(e == 8);
             let (n2, n1) = (ns, n / ns);

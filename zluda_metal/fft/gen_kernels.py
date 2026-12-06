@@ -315,7 +315,7 @@ def bfly(p, t, r, tag=None, shared=False):
         w.append("        %s = arith.addi %s, %s : i32" % (o, N("%ob1"), N("%%nso%d" % tt) if tt else "%c0"))
         if shared:
             pos = v("p")
-            w.append("        %s = arith.addi %s, %s : i32" % (pos, o, N("%off")))
+            w.append("        %s = arith.addi %s, %s : i32" % (pos, o, N("%offo")))
         else:
             os_ = v("p")
             w.append("        %s = arith.muli %s, %%s : i32" % (os_, o))
@@ -386,6 +386,7 @@ def small(p, t, var="", K=1, one=False):
         if one:  # a single transform per workgroup: u < n / r, no offset
             head = """        %j_{g} = arith.addi %tid0, %kb{k} : i32
         %off_{g} = arith.addi %c0, %c0 : i32
+        %offo_{g} = arith.addi %c0, %c0 : i32
 """
         else:
             head = """        %u_{g} = arith.addi %tid0, %kb{k} : i32
@@ -393,6 +394,7 @@ def small(p, t, var="", K=1, one=False):
         %nm_{g} = arith.subi {npt}, %c1 : i32
         %j_{g} = arith.andi %u_{g}, %nm_{g} : i32
         %off_{g} = arith.shli %tc_{g}, %lg : i32
+        %offo_{g} = arith.addi %off_{g}, %c0 : i32
 """
         return (head + """        %nsm_{g} = arith.subi {ns}, %c1 : i32
         %k_{g} = arith.andi %j_{g}, %nsm_{g} : i32
@@ -577,6 +579,106 @@ def small(p, t, var="", K=1, one=False):
            kbs="".join("      %%kb%d = arith.muli %%bd, %%c%d : i32\n" % (k, k) for k in range(2 * K)), ein=elem("cfi"), eout=elem("cfo"), ld=ld, st=st, var=var, kk=("_k2" if K == 2 else "") + ("_1" if one else ""), twin=tw_in.replace("            ", "          "))
 
 
+MIX = (2, 3, 4, 5, 7, 8)
+
+
+def smix(p, t):
+    """{p}fft_smix: one transform (C = 1) of any length n whose radices are all in MIX (the host's radices(), at most 6, packed
+    5 bits each in `rad`, first pass lowest), C n <= SMALL[t] / 2, per workgroup: loaded into one of two
+    threadgroup buffers, each Stockham pass reading one and writing the other (threads loop over the C n / r
+    butterflies; one barrier per pass), stored from the last."""
+    sh = SMALL[t] // 2
+    cases = []
+    for r in MIX:
+        g = "x%d" % r
+        comp, store = bfly(p, t, r, tag=g, shared=True)
+        setup = """              %j_{g} = arith.addi %u, %c0 : i32
+              %off_{g} = arith.addi %soff, %c0 : i32
+              %offo_{g} = arith.addi %doff, %c0 : i32
+              %km_{g} = arith.muli %k, %m : i32
+              %ob1_{g} = arith.addi %ob, %k : i32
+""".format(g=g) + "".join("              %%nso%d_%s = arith.muli %%ns, %%c%d : i32\n" % (q, g, q) for q in range(1, r)) + "".join("              %%np%d_%s = arith.muli %%npt, %%c%d : i32\n" % (q, g, q) for q in range(1, r))
+        body = "\n".join(comp + store).replace("SHN", str(2 * sh))
+        cases.append("""            case {r} {{
+{setup}{body}
+              scf.yield
+            }}""".format(r=r, setup=setup, body=body))
+    return """    gpu.func @{p}fft_smix(%total: i32, %n: i32, %npass: i32, %rad: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %C: i32) workgroup(%sre: memref<{sh2}x{t}, 3>, %sim: memref<{sh2}x{t}, 3>) kernel {{
+      %bidx = gpu.block_id x
+      %gdx = gpu.grid_dim x
+      %tidx = gpu.thread_id x
+      %bdx = gpu.block_dim x
+      %bid = arith.index_cast %bidx : index to i32
+      %gd = arith.index_cast %gdx : index to i32
+      %tid0 = arith.index_cast %tidx : index to i32
+      %bd = arith.index_cast %bdx : index to i32
+{consts}      %c31 = arith.constant 31 : i32
+      %csh = arith.constant {sh} : i32
+      %nsgn = arith.negf %sgn : {t}
+      %rt = arith.constant 0.70710678118654752440 : {t}
+      %nrt = arith.constant -0.70710678118654752440 : {t}
+      %cn = arith.muli %C, %n : i32
+      %nt0 = arith.divui %total, %n : i32
+      %nt = arith.divui %nt0, %C : i32
+      scf.for %tile = %bid to %nt step %gd : i32 {{
+        %tb0 = arith.muli %tile, %cn : i32
+        scf.for %l = %tid0 to %cn step %bd : i32 {{
+          %pe = arith.addi %tb0, %l : i32
+          %a0 = arith.addi %pe, %pe : i32
+          %a1 = arith.addi %a0, %c1 : i32
+          %i0 = arith.index_cast %a0 : i32 to index
+          %i1 = arith.index_cast %a1 : i32 to index
+          %ie = arith.index_cast %l : i32 to index
+          %xr = memref.load %x[%i0] : memref<?x{t}, 1>
+          %xi = memref.load %x[%i1] : memref<?x{t}, 1>
+          memref.store %xr, %sre[%ie] : memref<{sh2}x{t}, 3>
+          memref.store %xi, %sim[%ie] : memref<{sh2}x{t}, 3>
+        }}
+        gpu.barrier
+        %nsf, %soff_f = scf.for %ps = %c0 to %npass step %c1 iter_args(%ns = %c1, %soff = %c0) -> (i32, i32) : i32 {{
+          %sh5 = arith.muli %ps, %c5 : i32
+          %rs = arith.shrui %rad, %sh5 : i32
+          %r = arith.andi %rs, %c31 : i32
+          %doff = arith.subi %csh, %soff : i32
+          %npt = arith.divui %n, %r : i32
+          %nsr0 = arith.muli %ns, %r : i32
+          %m = arith.divui %n, %nsr0 : i32
+          %ri = arith.index_cast %r : i32 to index
+          scf.for %u = %tid0 to %npt step %bd : i32 {{
+            %k = arith.remui %u, %ns : i32
+            %blk = arith.divui %u, %ns : i32
+            %ob = arith.muli %blk, %nsr0 : i32
+            scf.index_switch %ri
+{cases}
+            default {{
+              scf.yield
+            }}
+          }}
+          gpu.barrier
+          %nsr = arith.muli %ns, %r : i32
+          scf.yield %nsr, %doff : i32, i32
+        }}
+        scf.for %l = %tid0 to %cn step %bd : i32 {{
+          %pe = arith.addi %tb0, %l : i32
+          %a0 = arith.addi %pe, %pe : i32
+          %a1 = arith.addi %a0, %c1 : i32
+          %i0 = arith.index_cast %a0 : i32 to index
+          %i1 = arith.index_cast %a1 : i32 to index
+          %ls = arith.addi %l, %soff_f : i32
+          %ie = arith.index_cast %ls : i32 to index
+          %xr = memref.load %sre[%ie] : memref<{sh2}x{t}, 3>
+          %xi = memref.load %sim[%ie] : memref<{sh2}x{t}, 3>
+          memref.store %xr, %y[%i0] : memref<?x{t}, 1>
+          memref.store %xi, %y[%i1] : memref<?x{t}, 1>
+        }}
+        gpu.barrier
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, sh=sh, sh2=2 * sh, cases="\n".join(cases),
+           consts="".join("      %%c%d = arith.constant %d : i32\n" % (q, q) for q in range(0, 9)))
+
+
 def coords():
     """(b, i0, i1, i2) of contiguous element g of a batch of n0 x n1 x n2 arrays"""
     return """        %b = arith.divui %g, %vol : i32
@@ -704,6 +806,7 @@ def main():
         out.append(small(p, t, "", 1, True))
         out.append(small(p, t, "_r", 1, True))
         out.append(small(p, t, "_i", 1, True))
+        out.append(smix(p, t))
     out.append(ftr())
     print("".join(out))
 

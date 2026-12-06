@@ -16,7 +16,7 @@ that and the user's layout. src/fft.rs launches them.
   with w[e] = exp(-2 pi i e / n) (the host's table, conjugated by sgn = -1 for the inverse transform): the twiddle
   of input q and the radix-r DFT in one factor. One thread per output; r is a runtime value (any radix), r = 1 with
   Ns = n is a copy.
-* {p}fft_bfly{2,3,4,5,7,8}: the same pass for those radices, one thread per butterfly (each input loaded once, the
+* {p}fft_bfly{2,3,4,5,7,8,16}: the same pass for those radices, one thread per butterfly (each input loaded once, the
   radix-r DFT in registers).
 * {p}fft_gather: the user's layout (cufftPlanMany's embed / stride / dist, up to three dimensions) -> contiguous
   complex. mode 0 complex input, 1 real input (imaginary 0), 2 a half spectrum (C2R input: the last axis holds
@@ -121,7 +121,7 @@ def stage(p, t):
 """.format(p=p, t=t, gid=gid())
 
 
-BFLY = (2, 3, 4, 5, 7, 8)
+BFLY = (2, 3, 4, 5, 7, 8, 16)
 
 
 def bfly(p, t, r):
@@ -221,8 +221,26 @@ def bfly(p, t, r):
             return dft_odd(ys)
         e = dft(ys[0::2])
         o = dft(ys[1::2])
-        tw = [o[0], mul_w8(o[1], False), mul_mi(o[2]), mul_w8(o[3], True)]
-        return [cadd(e[q], tw[q]) for q in range(4)] + [csub(e[q], tw[q]) for q in range(4)]
+        h = len(ys) // 2
+        tw = [mul_root(o[q], q, len(ys)) for q in range(h)]
+        return [cadd(e[q], tw[q]) for q in range(h)] + [csub(e[q], tw[q]) for q in range(h)]
+
+    def mul_root(z, q, nn):
+        """z exp(-i sgn 2 pi q / nn), q < nn / 2"""
+        if q == 0:
+            return z
+        if 4 * q == nn:
+            return mul_mi(z)
+        if 8 * q == nn:
+            return mul_w8(z, False)
+        if 8 * q == 3 * nn:
+            return mul_w8(z, True)
+        ang = 2 * math.pi * q / nn
+        c, sn = const(math.cos(ang)), const(math.sin(ang))
+        si = op("mulf", "%sgn", z[1])
+        nsr = op("mulf", "%nsgn", z[0])
+        # (c zr + s sgn zi, c zi - s sgn zr)
+        return (fma(c, z[0], op("mulf", sn, si)), fma(c, z[1], op("mulf", sn, nsr)))
 
     def cload(mem, pos):
         a0 = v("a")

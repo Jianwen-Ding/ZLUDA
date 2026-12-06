@@ -19,13 +19,13 @@ static POSTFIX_MODIFIERS: &[&str] = &[
     ".v2", ".v4", ".v8",
     ".s8", ".s16", ".s16x2", ".s32", ".s64",
     ".u8", ".u16", ".u16x2", ".u32", ".u64",
-    ".f16", ".f16x2", ".f32", ".f64",
+    ".f16", ".f16x2", ".f32", ".f32x2", ".f64",
     ".b8", ".b16", ".b32", ".b64", ".b128",
     ".pred",
     ".bf16", ".bf16x2", ".e4m3", ".e5m2", ".tf32",
 ];
 
-static POSTFIX_TYPES: &[&str] = &["ScalarType", "VectorPrefix"];
+static POSTFIX_TYPES: &[&str] = &["ScalarType", "VectorPrefix", "PackedCvtType"];
 
 struct OpcodeDefinitions {
     definitions: Vec<SingleOpcodeDefinition>,
@@ -827,12 +827,19 @@ fn emit_definition_parser(
                 empty
             }
         };
-        let operand = {
+        // `[a]` is also written as an array element, `a[r + 8]`: the brackets are part of the operand then
+        let memory = arg.pre_bracket && arg.post_bracket;
+        let pre_bracket = if memory { quote! { empty } } else { pre_bracket };
+        let operand = if memory {
+            quote! {
+                memory_operand
+            }
+        } else {
             quote! {
                 ParsedOperandStr::parse
             }
         };
-        let post_bracket = if arg.post_bracket {
+        let post_bracket = if arg.post_bracket && !memory {
             quote! {
                 winnow::token::any.verify(|(t, _)| *t == #token_type::RBracket).void()
             }

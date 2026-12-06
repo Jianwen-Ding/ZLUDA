@@ -10,6 +10,7 @@ use std::{
 use strum::IntoEnumIterator;
 use strum_macros::EnumIter;
 
+mod agx_matrix;
 mod convert_32bit_to_64bit;
 mod deparamize_functions;
 mod expand_operands;
@@ -38,6 +39,11 @@ mod test;
 static ZLUDA_PTX_IMPL: &'static [u8] = include_bytes!("../../lib/zluda_ptx_impl.bc");
 static ZLUDA_PTX_IMPL_CONSTRAINED: &'static [u8] =
     include_bytes!("../../lib/zluda_ptx_impl_constrained.bc");
+// lib/zluda_ptx_impl_agx.ll (textual LLVM IR, see the comment at its top) as bitcode when build.rs could assemble
+// it, else as it is.
+// The Air target's helpers: the AIR helpers on lib/zluda_ptx_impl_air.ll's primitives (see build.rs);
+// empty when build.rs had no LLVM to build them with.
+static ZLUDA_PTX_IMPL_AIR: &'static [u8] = include_bytes!(concat!(env!("OUT_DIR"), "/zluda_ptx_impl_air.bc"));
 const ZLUDA_PTX_PREFIX: &'static str = "__zluda_ptx_impl_";
 
 quick_error! {
@@ -52,6 +58,31 @@ quick_error! {
         Todo(msg: String) {
             display("TODO: {}", msg)
         }
+        /// A feature the target hardware does not have.
+        Unsupported(msg: String) {
+            display("{}", msg)
+        }
+    }
+}
+
+/// The GPU architecture that code is generated for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum Target {
+    /// AMD GPUs, with the AMDGPU LLVM backend.
+    #[default]
+    Amdgpu,
+    /// Apple GPUs, through upstream AIR: portable AIR,
+    /// which the AIR target's Metal pipeline
+    /// packages for Metal and the AGX backend compiles (agx-lower-air). The
+    /// IR is AIR's: air-kernel
+    /// kernels, AIR's system values and SIMD-group functions, no AGX
+    /// intrinsics.
+    Air,
+}
+
+impl Target {
+    pub fn is_air(self) -> bool {
+        matches!(self, Target::Air)
     }
 }
 
@@ -65,13 +96,89 @@ pub struct Attributes {
 pub fn to_llvm_module<'input>(
     ast: ast::Module<'input>,
     attributes: Attributes,
+    on_pass_end: impl FnMut(&str),
+) -> Result<Module, TranslateError> {
+    to_llvm_module_for_target(ast, attributes, Target::Amdgpu, on_pass_end)
+}
+
+/// Options of the translation.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub target: Target,
+    /// Follow the floating point semantics of PTX exactly where the AGX
+    /// hardware differs: the generated code implements IEEE 754 binary32
+    /// arithmetic (denormals, correctly rounded division and square root) and
+    /// canonical NaNs in software, and `.sat` keeps `-0.0`. Slower; ignored
+    /// for AMDGPU.
+    pub strict_fp: bool,
+    /// With `strict_fp`: `tex.1d` / `tex.2d` with float coordinates filter in f32 as outside it (the per-axis
+    /// weights still quantised to 1/256, each step rounded to nearest: a few ulps from the model's exact sum
+    /// rounded once) instead of the software double precision sampler, most of the strict code of texture-heavy
+    /// kernels. An error margin for textures only; the arithmetic stays strict.
+    pub f32_textures: bool,
+    /// Keep `.loc` as LLVM debug locations (line tables only), for the AGX
+    /// backend's checked mode to name the source of a bad access.
+    pub debug_locations: bool,
+    /// AGX: bytes of stack per thread for `alloca` of a dynamic size (CUDA's
+    /// `CU_LIMIT_STACK_SIZE`; 0 for its default, 1024); the frames of recursive
+    /// functions get four times as much.
+    pub stack_size: u32,
+    /// AGX: compute `mma` and `wmma` with f16, bf16 or tf32 A and B as 8x8x8
+    /// SIMD-group matrix products in f32 (the matrix unit on G14): much
+    /// faster, but the sums are a chain of rounded fused multiply-adds with
+    /// f32 denormals flushed instead of exact sums rounded once.
+    pub fast_mma: bool,
+}
+
+/// Drops the `.loc` statements of every function.
+fn drop_locs<P: ast::Operand>(statements: &mut Vec<ast::Statement<P>>) {
+    statements.retain(|s| !matches!(s, ast::Statement::Loc(_)));
+    for s in statements {
+        if let ast::Statement::Block(b) = s {
+            drop_locs(b);
+        }
+    }
+}
+
+pub fn to_llvm_module_for_target<'input>(
+    ast: ast::Module<'input>,
+    attributes: Attributes,
+    target: Target,
+    on_pass_end: impl FnMut(&str),
+) -> Result<Module, TranslateError> {
+    to_llvm_module_with_options(
+        ast,
+        attributes,
+        Options {
+            target,
+            ..Options::default()
+        },
+        on_pass_end,
+    )
+}
+
+pub fn to_llvm_module_with_options<'input>(
+    ast: ast::Module<'input>,
+    attributes: Attributes,
+    options: Options,
     mut on_pass_end: impl FnMut(&str),
 ) -> Result<Module, TranslateError> {
+    let Options { target, strict_fp, f32_textures, debug_locations, stack_size, fast_mma } = options;
+    let strict_fp = strict_fp && target.is_air();
+    let mut ast = ast;
+    if !debug_locations {
+        for d in ast.directives.iter_mut() {
+            if let ast::Directive::Method(_, ast::Function { body: Some(body), .. }) = d {
+                drop_locs(body);
+            }
+        }
+    }
+    let files = if debug_locations { ast.files.iter().map(|&(i, f)| (i, f.to_string())).collect() } else { Vec::new() };
     let sm_version = ast.sm_version;
     let mut flat_resolver = GlobalStringIdentResolver2::<'input>::new(SpirvWord(1));
     let mut scoped_resolver = ScopedResolver::new(&mut flat_resolver);
     let sreg_map = SpecialRegistersMap::new(&mut scoped_resolver)?;
-    let directives = normalize_identifiers::run(&mut scoped_resolver, ast.directives)?;
+    let directives = normalize_identifiers::run(&mut scoped_resolver, merge_symbols(ast.directives))?;
     on_pass_end("normalize_identifiers");
     let directives = replace_known_functions::run(&mut flat_resolver, directives);
     on_pass_end("replace_known_functions");
@@ -81,12 +188,13 @@ pub fn to_llvm_module<'input>(
     on_pass_end("optimize_function_arguments");
     let directives = resolve_function_pointers::run(directives)?;
     on_pass_end("resolve_function_pointers");
-    let directives = fix_special_registers::run(&mut flat_resolver, &sreg_map, directives)?;
+    let directives = fix_special_registers::run(&mut flat_resolver, &sreg_map, target, directives)?;
     on_pass_end("fix_special_registers");
     let directives = expand_operands::run(&mut flat_resolver, directives)?;
     on_pass_end("expand_operands");
     let directives = insert_post_saturation::run(&mut flat_resolver, directives)?;
     on_pass_end("insert_post_saturation");
+    let directives = append_implicit_ret(directives);
     let directives = deparamize_functions::run(&mut flat_resolver, directives)?;
     on_pass_end("deparamize_functions");
     let directives = rcp_f64_into_div::run(&mut flat_resolver, directives)?;
@@ -94,20 +202,24 @@ pub fn to_llvm_module<'input>(
     let directives = fuse_sincos::run(directives)?;
     on_pass_end("fuse_sincos");
     let directives =
-        replace_instructions_with_functions_fp_required::run(&mut flat_resolver, directives)?;
+        replace_instructions_with_functions_fp_required::run(&mut flat_resolver, target, directives)?;
     on_pass_end("replace_instructions_with_functions_fp_required");
     let directives = normalize_basic_blocks::run(&mut flat_resolver, directives)?;
     on_pass_end("normalize_basic_blocks");
-    let directives = remove_unreachable_basic_blocks::run(directives)?;
+    let directives = remove_unreachable_basic_blocks::run(directives, target.is_air())?;
     on_pass_end("remove_unreachable_basic_blocks");
+    instruction_mode_to_global_mode::set_f32_always_ftz(sm_version < 20);
+    // mma / wmma / wgmma with f16, bf16 or tf32 A and B through the SIMD-group matrix multiply-accumulate (a few ulps
+    // from the exact sums) except under strict floating point, where `fast_mma` asks for it too
+    agx_matrix::set_fast_mma((fast_mma || !strict_fp) && target.is_air());
     let directives = instruction_mode_to_global_mode::run(&mut flat_resolver, directives)?;
     on_pass_end("instruction_mode_to_global_mode");
-    let mut directives = insert_explicit_load_store::run(&mut flat_resolver, directives)?;
+    let mut directives = insert_explicit_load_store::run(&mut flat_resolver, directives, target.is_air())?;
     on_pass_end("insert_explicit_load_store");
     let mut metadata32 = None;
     if ast.address_size == 32 {
         let (new_directives, new_module32) =
-            convert_32bit_to_64bit::run(&mut flat_resolver, directives)?;
+            convert_32bit_to_64bit::run(&mut flat_resolver, directives, target.is_air())?;
         directives = new_directives;
         metadata32 = Some(new_module32);
         on_pass_end("convert_32bit_to_64bit");
@@ -115,14 +227,16 @@ pub fn to_llvm_module<'input>(
     let directives =
         insert_implicit_conversions::run(ast.address_size == 32, &mut flat_resolver, directives)?;
     on_pass_end("insert_implicit_conversions");
-    let directives = replace_instructions_with_functions::run(&mut flat_resolver, directives)?;
+    let directives =
+        replace_instructions_with_functions::run(&mut flat_resolver, target, strict_fp, strict_fp && !f32_textures, directives)?;
     on_pass_end("replace_instructions_with_functions");
     let directives = hoist_globals::run(directives)?;
     on_pass_end("hoist_globals");
-    let fp_mode = get_fp_mode(&directives[..]);
+    let fp_mode = get_fp_mode(target, &directives[..]);
     on_pass_end("get_fp_mode");
     let context = llvm_zluda::utils::Context::new();
-    let llvm_ir = llvm::emit::run(&context, flat_resolver, directives, fp_mode)?;
+    let llvm_ir =
+        llvm::emit::run(&context, flat_resolver, directives, fp_mode, target, strict_fp, stack_size, &files)?;
     let attributes_ir = llvm::attributes::run(&context, attributes)?;
     on_pass_end("emit_llvm");
     Ok(Module {
@@ -132,14 +246,101 @@ pub fn to_llvm_module<'input>(
         metadata: kernel_metadata::ModuleMetadataV1::new(sm_version),
         metadata32,
         constrained_fp: fp_mode == llvm::emit::FloatingPointMode::Constrained,
+        target,
+        strict_fp,
     })
 }
 
+/// Keeps one module-level definition per name, like a PTX linker: the first
+/// definition that is not `.weak`, or else the first `.weak` one. Extern
+/// declarations of a defined variable and the other definitions are dropped;
+/// the kept variable takes the place of the first declaration, so that it
+/// still precedes its uses. Function declarations without a body are kept.
+fn merge_symbols<'input>(
+    directives: Vec<ast::Directive<'input, ast::ParsedOperand<&'input str>>>,
+) -> Vec<ast::Directive<'input, ast::ParsedOperand<&'input str>>> {
+    fn name<'a>(d: &ast::Directive<'a, ast::ParsedOperand<&'a str>>) -> &'a str {
+        match d {
+            ast::Directive::Variable(_, v) => v.name,
+            ast::Directive::Method(_, f) => f.func_directive.name(),
+        }
+    }
+    fn is_definition(d: &ast::Directive<'_, ast::ParsedOperand<&str>>) -> bool {
+        match d {
+            ast::Directive::Variable(linking, _) => !linking.contains(ast::LinkingDirective::EXTERN),
+            ast::Directive::Method(_, f) => f.body.is_some(),
+        }
+    }
+    fn is_weak(d: &ast::Directive<'_, ast::ParsedOperand<&str>>) -> bool {
+        match d {
+            ast::Directive::Variable(linking, _) | ast::Directive::Method(linking, _) => {
+                linking.contains(ast::LinkingDirective::WEAK)
+            }
+        }
+    }
+    let mut winner = FxHashMap::<&str, usize>::default();
+    let mut first = FxHashMap::<&str, usize>::default();
+    for (i, d) in directives.iter().enumerate() {
+        let n = name(d);
+        first.entry(n).or_insert(i);
+        if !is_definition(d) {
+            continue;
+        }
+        match winner.get(n) {
+            Some(&w) if !(is_weak(&directives[w]) && !is_weak(d)) => {}
+            _ => {
+                winner.insert(n, i);
+            }
+        }
+    }
+    let duplicated = |n: &str| directives.iter().filter(|d| name(d) == n).count() > 1;
+    let duplicated = winner
+        .keys()
+        .copied()
+        .filter(|n| duplicated(n))
+        .collect::<Vec<_>>();
+    if duplicated.is_empty() {
+        return directives;
+    }
+    let mut slots = directives.into_iter().map(Some).collect::<Vec<_>>();
+    for n in duplicated {
+        let w = winner[n];
+        let is_variable = matches!(slots[w], Some(ast::Directive::Variable(..)));
+        for i in 0..slots.len() {
+            let drop = match &slots[i] {
+                Some(d) if i != w && name(d) == n => is_variable || is_definition(d),
+                _ => false,
+            };
+            if drop {
+                slots[i] = None;
+            }
+        }
+        let f = first[n];
+        if is_variable && f != w {
+            slots.swap(f, w);
+        }
+    }
+    slots.into_iter().flatten().collect()
+}
+
 fn get_fp_mode(
+    target: Target,
     directives: &[Directive2<ast::Instruction<SpirvWord>, SpirvWord>],
 ) -> llvm::emit::FloatingPointMode {
     for d in directives {
         if let Directive2::Method(method) = d {
+            // AMDGPU applies a kernel's initial rounding mode to every
+            // instruction through the hardware mode register. On AGX only
+            // constrained instructions read the emulated mode register.
+            if target.is_air() {
+                if let Some(attrs) = &method.kernel_attributes {
+                    if attrs.rounding_mode_f32 != ast::RoundingMode::NearestEven
+                        || attrs.rounding_mode_f16f64 != ast::RoundingMode::NearestEven
+                    {
+                        return llvm::emit::FloatingPointMode::Constrained;
+                    }
+                }
+            }
             for s in method.body.iter().flatten() {
                 if let Statement::SetMode(_) = s {
                     return llvm::emit::FloatingPointMode::Constrained;
@@ -157,11 +358,19 @@ pub struct Module {
     pub metadata: kernel_metadata::ModuleMetadataV1,
     pub metadata32: Option<kernel_metadata::ModuleMetadata32Bit>,
     pub constrained_fp: bool,
+    pub target: Target,
+    /// The code must be compiled with the strict floating point features of
+    /// the AGX backend (see `Options::strict_fp`).
+    pub strict_fp: bool,
 }
 
 impl Module {
+    /// The module of helper functions to link with: bitcode for AMDGPU,
+    /// textual IR for AGX.
     pub fn linked_bitcode(&self) -> &'static [u8] {
-        if self.constrained_fp {
+        if self.target == Target::Air {
+            ZLUDA_PTX_IMPL_AIR
+        } else if self.constrained_fp {
             ZLUDA_PTX_IMPL_CONSTRAINED
         } else {
             ZLUDA_PTX_IMPL
@@ -176,308 +385,203 @@ enum PtxSpecialRegister {
     Ctaid,
     Nctaid,
     Clock,
+    Clock64,
+    Globaltimer,
     LanemaskLe,
     LanemaskLt,
     LanemaskGe,
+    LanemaskEq,
+    LanemaskGt,
     Laneid,
-    ClusterCtarank,
-    ClusterNctarank,
+    Warpid,
+    Nwarpid,
+    Smid,
+    Nsmid,
+    Warpsize,
     Clusterid,
     Nclusterid,
     ClusterCtaid,
     ClusterNctaid,
+    ClusterCtarank,
+    ClusterNctarank,
     IsExplicitCluster,
-    LanemaskEq,
-    LanemaskGt,
-    Clock64,
-    Globaltimer,
-    GlobaltimerLo,
-    GlobaltimerHi,
-    Warpid,
-    Nwarpid,
-    Warpsize,
-    Smid,
-    Nsmid,
-    Gridid,
     DynamicSmemSize,
     TotalSmemSize,
     AggrSmemSize,
     ReservedSmemOffsetBegin,
     ReservedSmemOffsetEnd,
     ReservedSmemOffsetCap,
+    PerctamemoryOffset,
+    PerctamemorySize,
+    // (the Metal route's helpers, ptx/lib/metal_impl/sreg.inc and devrt.inc)
+    GlobaltimerLo,
+    GlobaltimerHi,
+    Gridid,
     ReservedSmemOffset0,
     ReservedSmemOffset1,
-    Perctamemoryoffset,
-    Perctamemorysize,
     CurrentGraphExec,
-    Envreg0,
-    Envreg1,
-    Envreg2,
-    Envreg3,
-    Envreg4,
-    Envreg5,
-    Envreg6,
-    Envreg7,
-    Envreg8,
-    Envreg9,
-    Envreg10,
-    Envreg11,
-    Envreg12,
-    Envreg13,
-    Envreg14,
-    Envreg15,
-    Envreg16,
-    Envreg17,
-    Envreg18,
-    Envreg19,
-    Envreg20,
-    Envreg21,
-    Envreg22,
-    Envreg23,
-    Envreg24,
-    Envreg25,
-    Envreg26,
-    Envreg27,
-    Envreg28,
-    Envreg29,
-    Envreg30,
-    Envreg31,
-    Pm0,
-    Pm1,
-    Pm2,
-    Pm3,
-    Pm4,
-    Pm5,
-    Pm6,
-    Pm7,
-    Pm0_64,
-    Pm1_64,
-    Pm2_64,
-    Pm3_64,
-    Pm4_64,
-    Pm5_64,
-    Pm6_64,
-    Pm7_64,
+    /// %pm<n>_64
+    #[strum(disabled)]
+    Pm64(u8),
+    #[strum(disabled)]
+    Envreg(u8),
+    #[strum(disabled)]
+    Pm(u8),
 }
 
 impl PtxSpecialRegister {
-    fn as_str(self) -> &'static str {
-        match self {
+    fn all() -> impl Iterator<Item = Self> {
+        Self::iter()
+            .chain((0..32).map(Self::Envreg))
+            .chain((0..8).map(Self::Pm))
+            .chain((0..8).map(Self::Pm64))
+    }
+
+    fn name(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::Tid => "%tid",
             Self::Ntid => "%ntid",
             Self::Ctaid => "%ctaid",
             Self::Nctaid => "%nctaid",
             Self::Clock => "%clock",
+            Self::Clock64 => "%clock64",
+            Self::Globaltimer => "%globaltimer",
             Self::LanemaskLe => "%lanemask_le",
             Self::LanemaskLt => "%lanemask_lt",
             Self::LanemaskGe => "%lanemask_ge",
+            Self::LanemaskEq => "%lanemask_eq",
+            Self::LanemaskGt => "%lanemask_gt",
             Self::Laneid => "%laneid",
-            Self::ClusterCtarank => "%cluster_ctarank",
-            Self::ClusterNctarank => "%cluster_nctarank",
+            Self::Warpid => "%warpid",
+            Self::Nwarpid => "%nwarpid",
+            Self::Smid => "%smid",
+            Self::Nsmid => "%nsmid",
+            Self::Warpsize => "%warpsize",
             Self::Clusterid => "%clusterid",
             Self::Nclusterid => "%nclusterid",
             Self::ClusterCtaid => "%cluster_ctaid",
             Self::ClusterNctaid => "%cluster_nctaid",
+            Self::ClusterCtarank => "%cluster_ctarank",
+            Self::ClusterNctarank => "%cluster_nctarank",
             Self::IsExplicitCluster => "%is_explicit_cluster",
-            Self::LanemaskEq => "%lanemask_eq",
-            Self::LanemaskGt => "%lanemask_gt",
-            Self::Clock64 => "%clock64",
-            Self::Globaltimer => "%globaltimer",
-            Self::GlobaltimerLo => "%globaltimer_lo",
-            Self::GlobaltimerHi => "%globaltimer_hi",
-            Self::Warpid => "%warpid",
-            Self::Nwarpid => "%nwarpid",
-            Self::Warpsize => "%warpsize",
-            Self::Smid => "%smid",
-            Self::Nsmid => "%nsmid",
-            Self::Gridid => "%gridid",
             Self::DynamicSmemSize => "%dynamic_smem_size",
             Self::TotalSmemSize => "%total_smem_size",
             Self::AggrSmemSize => "%aggr_smem_size",
             Self::ReservedSmemOffsetBegin => "%reserved_smem_offset_begin",
             Self::ReservedSmemOffsetEnd => "%reserved_smem_offset_end",
             Self::ReservedSmemOffsetCap => "%reserved_smem_offset_cap",
+            Self::PerctamemoryOffset => "%perctamemoryoffset",
+            Self::PerctamemorySize => "%perctamemorysize",
+            Self::Envreg(n) => return Cow::Owned(format!("%envreg{}", n)),
+            Self::GlobaltimerLo => "%globaltimer_lo",
+            Self::GlobaltimerHi => "%globaltimer_hi",
+            Self::Gridid => "%gridid",
             Self::ReservedSmemOffset0 => "%reserved_smem_offset_0",
             Self::ReservedSmemOffset1 => "%reserved_smem_offset_1",
-            Self::Perctamemoryoffset => "%perctamemoryoffset",
-            Self::Perctamemorysize => "%perctamemorysize",
             Self::CurrentGraphExec => "%current_graph_exec",
-            Self::Envreg0 => "%envreg0",
-            Self::Envreg1 => "%envreg1",
-            Self::Envreg2 => "%envreg2",
-            Self::Envreg3 => "%envreg3",
-            Self::Envreg4 => "%envreg4",
-            Self::Envreg5 => "%envreg5",
-            Self::Envreg6 => "%envreg6",
-            Self::Envreg7 => "%envreg7",
-            Self::Envreg8 => "%envreg8",
-            Self::Envreg9 => "%envreg9",
-            Self::Envreg10 => "%envreg10",
-            Self::Envreg11 => "%envreg11",
-            Self::Envreg12 => "%envreg12",
-            Self::Envreg13 => "%envreg13",
-            Self::Envreg14 => "%envreg14",
-            Self::Envreg15 => "%envreg15",
-            Self::Envreg16 => "%envreg16",
-            Self::Envreg17 => "%envreg17",
-            Self::Envreg18 => "%envreg18",
-            Self::Envreg19 => "%envreg19",
-            Self::Envreg20 => "%envreg20",
-            Self::Envreg21 => "%envreg21",
-            Self::Envreg22 => "%envreg22",
-            Self::Envreg23 => "%envreg23",
-            Self::Envreg24 => "%envreg24",
-            Self::Envreg25 => "%envreg25",
-            Self::Envreg26 => "%envreg26",
-            Self::Envreg27 => "%envreg27",
-            Self::Envreg28 => "%envreg28",
-            Self::Envreg29 => "%envreg29",
-            Self::Envreg30 => "%envreg30",
-            Self::Envreg31 => "%envreg31",
-            Self::Pm0 => "%pm0",
-            Self::Pm1 => "%pm1",
-            Self::Pm2 => "%pm2",
-            Self::Pm3 => "%pm3",
-            Self::Pm4 => "%pm4",
-            Self::Pm5 => "%pm5",
-            Self::Pm6 => "%pm6",
-            Self::Pm7 => "%pm7",
-            Self::Pm0_64 => "%pm0_64",
-            Self::Pm1_64 => "%pm1_64",
-            Self::Pm2_64 => "%pm2_64",
-            Self::Pm3_64 => "%pm3_64",
-            Self::Pm4_64 => "%pm4_64",
-            Self::Pm5_64 => "%pm5_64",
-            Self::Pm6_64 => "%pm6_64",
-            Self::Pm7_64 => "%pm7_64",
-        }
+            Self::Pm(n) => return Cow::Owned(format!("%pm{}", n)),
+            Self::Pm64(n) => return Cow::Owned(format!("%pm{}_64", n)),
+        })
+    }
+
+    fn is_vector(self) -> bool {
+        matches!(
+            self,
+            Self::Tid
+                | Self::Ntid
+                | Self::Ctaid
+                | Self::Nctaid
+                | Self::Clusterid
+                | Self::Nclusterid
+                | Self::ClusterCtaid
+                | Self::ClusterNctaid
+        )
     }
 
     fn get_type(self) -> ast::Type {
-        match self {
-            PtxSpecialRegister::Tid
-            | PtxSpecialRegister::Ntid
-            | PtxSpecialRegister::Ctaid
-            | PtxSpecialRegister::Nctaid
-            | PtxSpecialRegister::Clusterid
-            | PtxSpecialRegister::Nclusterid
-            | PtxSpecialRegister::ClusterCtaid
-            | PtxSpecialRegister::ClusterNctaid => ast::Type::Vector(4, self.get_function_return_type()),
-            _ => ast::Type::Scalar(self.get_function_return_type()),
+        if self.is_vector() {
+            ast::Type::Vector(4, self.get_function_return_type())
+        } else {
+            ast::Type::Scalar(self.get_function_return_type())
         }
+    }
+
+    fn is_cluster(self) -> bool {
+        matches!(
+            self,
+            Self::Clusterid
+                | Self::Nclusterid
+                | Self::ClusterCtaid
+                | Self::ClusterNctaid
+                | Self::ClusterCtarank
+                | Self::ClusterNctarank
+                | Self::IsExplicitCluster
+        )
+    }
+
+    /// The register that this one reads, if it is the same. On AMD GPUs a
+    /// cluster is a single CTA; AGX runs a cluster as one threadgroup and
+    /// reads the cluster registers with functions.
+    fn canonical(self, target: Target) -> Self {
+        match self {
+            Self::Clusterid if !target.is_air() && !ptx_parser::helper_lowering() => Self::Ctaid,
+            Self::Nclusterid if !target.is_air() && !ptx_parser::helper_lowering() => Self::Nctaid,
+            other => other,
+        }
+    }
+
+    /// The value of registers that are constant (outside of a cluster
+    /// launch on AMD GPUs), for the vector member if any.
+    fn constant(self, member: Option<u8>, target: Target) -> Option<u64> {
+        // the Metal route reads the cluster registers from its helpers (the launch's cluster)
+        if (target.is_air() || ptx_parser::helper_lowering()) && self.is_cluster() {
+            return None;
+        }
+        match self {
+            Self::Warpsize => Some(32),
+            // An upper bound of %smid: the number of cores is not known when
+            // compiling.
+            Self::Nsmid => Some(128),
+            Self::ClusterCtaid | Self::ClusterCtarank | Self::IsExplicitCluster => Some(0),
+            Self::ClusterNctaid => Some((member.unwrap_or(0) < 3) as u64),
+            Self::ClusterNctarank => Some(1),
+            // Apple GPUs read %envreg<n> from a table the driver writes (the grid-sync workspace of cooperative
+            // launches is %envreg1:%envreg2)
+            Self::Envreg(_) if target.is_air() => None,
+            Self::Envreg(_) | Self::Pm(_) | Self::Pm64(_) => Some(0),
+            // a single grid, outside graphs
+            Self::Gridid | Self::CurrentGraphExec => Some(0),
+            // without per-CTA global memory (only AGX allocates it): "0 on Driver that doesn't support allocation
+            // of per CTA global memory" (PTX ISA 10.35)
+            Self::PerctamemorySize | Self::PerctamemoryOffset if !target.is_air() && !ptx_parser::helper_lowering() => Some(0),
+            _ => None,
+        }
+    }
+
+    fn needs_function(self, target: Target) -> bool {
+        self.canonical(target) == self && self.constant(None, target).is_none()
     }
 
     fn get_function_return_type(self) -> ast::ScalarType {
         match self {
-            PtxSpecialRegister::Tid => ast::ScalarType::U32,
-            PtxSpecialRegister::Ntid => ast::ScalarType::U32,
-            PtxSpecialRegister::Ctaid => ast::ScalarType::U32,
-            PtxSpecialRegister::Nctaid => ast::ScalarType::U32,
-            PtxSpecialRegister::Clock => ast::ScalarType::U32,
-            PtxSpecialRegister::LanemaskLe => ast::ScalarType::U32,
-            PtxSpecialRegister::LanemaskLt => ast::ScalarType::U32,
-            PtxSpecialRegister::LanemaskGe => ast::ScalarType::U32,
-            PtxSpecialRegister::Laneid => ast::ScalarType::U32,
+            PtxSpecialRegister::Clock64
+            | PtxSpecialRegister::Globaltimer
+            | PtxSpecialRegister::PerctamemoryOffset
+            | PtxSpecialRegister::Gridid
+            | PtxSpecialRegister::CurrentGraphExec
+            | PtxSpecialRegister::Pm64(_) => {
+                ast::ScalarType::U64
+            }
             PtxSpecialRegister::IsExplicitCluster => ast::ScalarType::Pred,
-            PtxSpecialRegister::LanemaskEq => ast::ScalarType::U32,
-            PtxSpecialRegister::LanemaskGt => ast::ScalarType::U32,
-            PtxSpecialRegister::Clock64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Globaltimer => ast::ScalarType::U64,
-            PtxSpecialRegister::GlobaltimerLo => ast::ScalarType::U32,
-            PtxSpecialRegister::GlobaltimerHi => ast::ScalarType::U32,
-            PtxSpecialRegister::Warpid => ast::ScalarType::U32,
-            PtxSpecialRegister::Nwarpid => ast::ScalarType::U32,
-            PtxSpecialRegister::Warpsize => ast::ScalarType::U32,
-            PtxSpecialRegister::Smid => ast::ScalarType::U32,
-            PtxSpecialRegister::Nsmid => ast::ScalarType::U32,
-            PtxSpecialRegister::Gridid => ast::ScalarType::U64,
-            PtxSpecialRegister::DynamicSmemSize => ast::ScalarType::U32,
-            PtxSpecialRegister::TotalSmemSize => ast::ScalarType::U32,
-            PtxSpecialRegister::AggrSmemSize => ast::ScalarType::U32,
-            PtxSpecialRegister::ReservedSmemOffsetBegin => ast::ScalarType::U32,
-            PtxSpecialRegister::ReservedSmemOffsetEnd => ast::ScalarType::U32,
-            PtxSpecialRegister::ReservedSmemOffsetCap => ast::ScalarType::U32,
-            PtxSpecialRegister::ReservedSmemOffset0 => ast::ScalarType::U32,
-            PtxSpecialRegister::ReservedSmemOffset1 => ast::ScalarType::U32,
-            PtxSpecialRegister::Perctamemoryoffset => ast::ScalarType::U64,
-            PtxSpecialRegister::Perctamemorysize => ast::ScalarType::U32,
-            PtxSpecialRegister::CurrentGraphExec => ast::ScalarType::U64,
-            PtxSpecialRegister::Envreg0 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg1 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg2 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg3 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg4 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg5 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg6 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg7 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg8 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg9 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg10 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg11 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg12 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg13 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg14 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg15 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg16 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg17 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg18 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg19 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg20 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg21 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg22 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg23 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg24 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg25 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg26 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg27 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg28 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg29 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg30 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg31 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm0 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm1 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm2 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm3 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm4 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm5 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm6 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm7 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm0_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm1_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm2_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm3_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm4_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm5_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm6_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm7_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::ClusterCtarank
-            | PtxSpecialRegister::ClusterNctarank
-            | PtxSpecialRegister::Clusterid
-            | PtxSpecialRegister::Nclusterid
-            | PtxSpecialRegister::ClusterCtaid
-            | PtxSpecialRegister::ClusterNctaid => ast::ScalarType::U32,
+            _ => ast::ScalarType::U32,
         }
     }
 
     fn get_function_input_type(self) -> Option<ast::ScalarType> {
-        match self {
-            PtxSpecialRegister::Tid
-            | PtxSpecialRegister::Ntid
-            | PtxSpecialRegister::Ctaid
-            | PtxSpecialRegister::Nctaid
-            | PtxSpecialRegister::Clusterid
-            | PtxSpecialRegister::Nclusterid
-            | PtxSpecialRegister::ClusterCtaid
-            | PtxSpecialRegister::ClusterNctaid => Some(ast::ScalarType::U8),
-            PtxSpecialRegister::ClusterCtarank
-            | PtxSpecialRegister::ClusterNctarank
-            | PtxSpecialRegister::IsExplicitCluster
-            | PtxSpecialRegister::Clock
-            | PtxSpecialRegister::LanemaskLe
-            | PtxSpecialRegister::LanemaskLt
-            | PtxSpecialRegister::LanemaskGe
-            | PtxSpecialRegister::Laneid => None,
-            _ => None,
+        if self.is_vector() || matches!(self, Self::Envreg(_)) {
+            Some(ast::ScalarType::U8)
+        } else {
+            None
         }
     }
 
@@ -488,90 +592,73 @@ impl PtxSpecialRegister {
             PtxSpecialRegister::Ctaid => "sreg_ctaid",
             PtxSpecialRegister::Nctaid => "sreg_nctaid",
             PtxSpecialRegister::Clock => "sreg_clock",
+            PtxSpecialRegister::Clock64 => "sreg_clock64",
+            PtxSpecialRegister::Globaltimer => "sreg_globaltimer",
+            PtxSpecialRegister::Envreg(_) => "sreg_envreg",
             PtxSpecialRegister::LanemaskLt => "sreg_lanemask_lt",
             PtxSpecialRegister::LanemaskLe => "sreg_lanemask_le",
             PtxSpecialRegister::LanemaskGe => "sreg_lanemask_ge",
+            PtxSpecialRegister::LanemaskEq => "sreg_lanemask_eq",
+            PtxSpecialRegister::LanemaskGt => "sreg_lanemask_gt",
             PtxSpecialRegister::Laneid => "sreg_laneid",
-            PtxSpecialRegister::ClusterCtarank => "sreg_cluster_ctarank",
-            PtxSpecialRegister::ClusterNctarank => "sreg_cluster_nctarank",
+            PtxSpecialRegister::Warpid => "sreg_warpid",
+            PtxSpecialRegister::Nwarpid => "sreg_nwarpid",
+            PtxSpecialRegister::Smid => "sreg_smid",
             PtxSpecialRegister::Clusterid => "sreg_clusterid",
             PtxSpecialRegister::Nclusterid => "sreg_nclusterid",
             PtxSpecialRegister::ClusterCtaid => "sreg_cluster_ctaid",
             PtxSpecialRegister::ClusterNctaid => "sreg_cluster_nctaid",
+            PtxSpecialRegister::ClusterCtarank => "sreg_cluster_ctarank",
+            PtxSpecialRegister::ClusterNctarank => "sreg_cluster_nctarank",
             PtxSpecialRegister::IsExplicitCluster => "sreg_is_explicit_cluster",
-            PtxSpecialRegister::LanemaskEq => "sreg_lanemask_eq",
-            PtxSpecialRegister::LanemaskGt => "sreg_lanemask_gt",
-            PtxSpecialRegister::Clock64 => "sreg_clock64",
-            PtxSpecialRegister::Globaltimer => "sreg_globaltimer",
-            PtxSpecialRegister::GlobaltimerLo => "sreg_globaltimer_lo",
-            PtxSpecialRegister::GlobaltimerHi => "sreg_globaltimer_hi",
-            PtxSpecialRegister::Warpid => "sreg_warpid",
-            PtxSpecialRegister::Nwarpid => "sreg_nwarpid",
-            PtxSpecialRegister::Warpsize => "sreg_warpsize",
-            PtxSpecialRegister::Smid => "sreg_smid",
-            PtxSpecialRegister::Nsmid => "sreg_nsmid",
-            PtxSpecialRegister::Gridid => "sreg_gridid",
             PtxSpecialRegister::DynamicSmemSize => "sreg_dynamic_smem_size",
             PtxSpecialRegister::TotalSmemSize => "sreg_total_smem_size",
             PtxSpecialRegister::AggrSmemSize => "sreg_aggr_smem_size",
             PtxSpecialRegister::ReservedSmemOffsetBegin => "sreg_reserved_smem_offset_begin",
             PtxSpecialRegister::ReservedSmemOffsetEnd => "sreg_reserved_smem_offset_end",
             PtxSpecialRegister::ReservedSmemOffsetCap => "sreg_reserved_smem_offset_cap",
+            PtxSpecialRegister::PerctamemoryOffset => "sreg_perctamemoryoffset",
+            PtxSpecialRegister::PerctamemorySize => "sreg_perctamemorysize",
+            PtxSpecialRegister::GlobaltimerLo => "sreg_globaltimer_lo",
+            PtxSpecialRegister::GlobaltimerHi => "sreg_globaltimer_hi",
             PtxSpecialRegister::ReservedSmemOffset0 => "sreg_reserved_smem_offset_0",
             PtxSpecialRegister::ReservedSmemOffset1 => "sreg_reserved_smem_offset_1",
-            PtxSpecialRegister::Perctamemoryoffset => "sreg_perctamemoryoffset",
-            PtxSpecialRegister::Perctamemorysize => "sreg_perctamemorysize",
+            PtxSpecialRegister::Nsmid => "sreg_nsmid",
+            PtxSpecialRegister::Warpsize => "sreg_warpsize",
+            PtxSpecialRegister::Gridid => "sreg_gridid",
             PtxSpecialRegister::CurrentGraphExec => "sreg_current_graph_exec",
-            PtxSpecialRegister::Envreg0 => "sreg_envreg0",
-            PtxSpecialRegister::Envreg1 => "sreg_envreg1",
-            PtxSpecialRegister::Envreg2 => "sreg_envreg2",
-            PtxSpecialRegister::Envreg3 => "sreg_envreg3",
-            PtxSpecialRegister::Envreg4 => "sreg_envreg4",
-            PtxSpecialRegister::Envreg5 => "sreg_envreg5",
-            PtxSpecialRegister::Envreg6 => "sreg_envreg6",
-            PtxSpecialRegister::Envreg7 => "sreg_envreg7",
-            PtxSpecialRegister::Envreg8 => "sreg_envreg8",
-            PtxSpecialRegister::Envreg9 => "sreg_envreg9",
-            PtxSpecialRegister::Envreg10 => "sreg_envreg10",
-            PtxSpecialRegister::Envreg11 => "sreg_envreg11",
-            PtxSpecialRegister::Envreg12 => "sreg_envreg12",
-            PtxSpecialRegister::Envreg13 => "sreg_envreg13",
-            PtxSpecialRegister::Envreg14 => "sreg_envreg14",
-            PtxSpecialRegister::Envreg15 => "sreg_envreg15",
-            PtxSpecialRegister::Envreg16 => "sreg_envreg16",
-            PtxSpecialRegister::Envreg17 => "sreg_envreg17",
-            PtxSpecialRegister::Envreg18 => "sreg_envreg18",
-            PtxSpecialRegister::Envreg19 => "sreg_envreg19",
-            PtxSpecialRegister::Envreg20 => "sreg_envreg20",
-            PtxSpecialRegister::Envreg21 => "sreg_envreg21",
-            PtxSpecialRegister::Envreg22 => "sreg_envreg22",
-            PtxSpecialRegister::Envreg23 => "sreg_envreg23",
-            PtxSpecialRegister::Envreg24 => "sreg_envreg24",
-            PtxSpecialRegister::Envreg25 => "sreg_envreg25",
-            PtxSpecialRegister::Envreg26 => "sreg_envreg26",
-            PtxSpecialRegister::Envreg27 => "sreg_envreg27",
-            PtxSpecialRegister::Envreg28 => "sreg_envreg28",
-            PtxSpecialRegister::Envreg29 => "sreg_envreg29",
-            PtxSpecialRegister::Envreg30 => "sreg_envreg30",
-            PtxSpecialRegister::Envreg31 => "sreg_envreg31",
-            PtxSpecialRegister::Pm0 => "sreg_pm0",
-            PtxSpecialRegister::Pm1 => "sreg_pm1",
-            PtxSpecialRegister::Pm2 => "sreg_pm2",
-            PtxSpecialRegister::Pm3 => "sreg_pm3",
-            PtxSpecialRegister::Pm4 => "sreg_pm4",
-            PtxSpecialRegister::Pm5 => "sreg_pm5",
-            PtxSpecialRegister::Pm6 => "sreg_pm6",
-            PtxSpecialRegister::Pm7 => "sreg_pm7",
-            PtxSpecialRegister::Pm0_64 => "sreg_pm0_64",
-            PtxSpecialRegister::Pm1_64 => "sreg_pm1_64",
-            PtxSpecialRegister::Pm2_64 => "sreg_pm2_64",
-            PtxSpecialRegister::Pm3_64 => "sreg_pm3_64",
-            PtxSpecialRegister::Pm4_64 => "sreg_pm4_64",
-            PtxSpecialRegister::Pm5_64 => "sreg_pm5_64",
-            PtxSpecialRegister::Pm6_64 => "sreg_pm6_64",
-            PtxSpecialRegister::Pm7_64 => "sreg_pm7_64",
+            _ => "",
         }
     }
+}
+
+/// Execution that reaches the end of a function body returns, as if the body
+/// ended with `ret;`.
+fn append_implicit_ret(
+    mut directives: Vec<Directive2<ast::Instruction<SpirvWord>, SpirvWord>>,
+) -> Vec<Directive2<ast::Instruction<SpirvWord>, SpirvWord>> {
+    for directive in directives.iter_mut() {
+        if let Directive2::Method(Function {
+            body: Some(body), ..
+        }) = directive
+        {
+            let falls_through = !matches!(
+                body.last(),
+                Some(Statement::Instruction(
+                    ast::Instruction::Ret { .. }
+                        | ast::Instruction::Exit { .. }
+                        | ast::Instruction::Trap { .. }
+                        | ast::Instruction::Bra { .. }
+                ))
+            );
+            if falls_through {
+                body.push(Statement::Instruction(ast::Instruction::Ret {
+                    data: ast::RetData { uniform: false },
+                }));
+            }
+        }
+    }
+    directives
 }
 
 #[cfg(debug_assertions)]
@@ -655,6 +742,14 @@ enum Statement<I, P: ast::Operand> {
         src: SpirvWord,
         type_: ast::ScalarType,
     },
+    /// Subnormal values become zeros of the same sign (.ftz of the types without a denormal mode, bf16)
+    FpFlush {
+        dst: SpirvWord,
+        src: SpirvWord,
+        type_: ast::ScalarType,
+    },
+    /// `.loc`: the source position of the statements that follow (kept only with `Options::debug_locations`)
+    Loc(ast::DebugLoc),
 }
 
 #[derive(Eq, PartialEq, Clone, Copy)]
@@ -968,6 +1063,22 @@ impl<T: ast::Operand<Ident = SpirvWord>> Statement<ast::Instruction<T>, T> {
                 )?;
                 Statement::FpSaturate { dst, src, type_ }
             }
+            Statement::FpFlush { dst, src, type_ } => {
+                let dst = visitor.visit_ident(
+                    dst,
+                    Some((&type_.into(), ast::StateSpace::Reg)),
+                    true,
+                    false,
+                )?;
+                let src = visitor.visit_ident(
+                    src,
+                    Some((&type_.into(), ast::StateSpace::Reg)),
+                    false,
+                    false,
+                )?;
+                Statement::FpFlush { dst, src, type_ }
+            }
+            Statement::Loc(loc) => Statement::Loc(loc),
             Statement::FpModeRequired {
                 ftz_f32,
                 rnd_f32,
@@ -1236,6 +1347,9 @@ struct IdentEntry<'input> {
 struct ScopedResolver<'input, 'b> {
     flat_resolver: &'b mut GlobalStringIdentResolver2<'input>,
     scopes: Vec<ScopeMarker<'input>>,
+    // The scope of the function being normalized and the registers used in
+    // it without a declaration (see get_or_declare)
+    implicit_registers: Option<(usize, Vec<ast::Variable<SpirvWord>>)>,
 }
 
 impl<'input, 'b> ScopedResolver<'input, 'b> {
@@ -1243,7 +1357,53 @@ impl<'input, 'b> ScopedResolver<'input, 'b> {
         Self {
             flat_resolver,
             scopes: vec![ScopeMarker::new()],
+            implicit_registers: None,
         }
+    }
+
+    // Like get, but a register (%name) that was never declared is declared
+    // in the function with the type of its first use. ptxas rejects such
+    // code; the K semantics of PTX (PTX-formalization) accept it.
+    fn get_or_declare(
+        &mut self,
+        name: &'input str,
+        type_space: Option<(&ast::Type, ast::StateSpace)>,
+    ) -> Result<SpirvWord, TranslateError> {
+        let error = match self.get(name) {
+            Ok(word) => return Ok(word),
+            Err(error) => error,
+        };
+        let (Some((scope, _)), Some((type_ @ ast::Type::Scalar(_), _)), true) =
+            (&self.implicit_registers, type_space, name.starts_with('%'))
+        else {
+            return Err(error);
+        };
+        let scope = *scope;
+        let result = self.flat_resolver.current_id;
+        self.flat_resolver.current_id.0 += 1;
+        let type_space = (type_.clone(), ast::StateSpace::Reg);
+        self.scopes[scope]
+            .name_to_ident
+            .insert(Cow::Borrowed(name), result);
+        self.scopes[scope].ident_map.insert(
+            result,
+            IdentEntry {
+                name: Some(Cow::Borrowed(name)),
+                type_space: Some(type_space),
+            },
+        );
+        if let Some((_, registers)) = &mut self.implicit_registers {
+            registers.push(ast::Variable {
+                info: ast::VariableInfo {
+                    align: None,
+                    v_type: type_.clone(),
+                    state_space: ast::StateSpace::Reg,
+                    array_init: Vec::new(),
+                },
+                name: result,
+            });
+        }
+        Ok(result)
     }
 
     fn start_scope(&mut self) {
@@ -1320,7 +1480,33 @@ impl<'input, 'b> ScopedResolver<'input, 'b> {
             .iter()
             .rev()
             .find_map(|resolver| resolver.name_to_ident.get(name).copied())
-            .ok_or_else(|| error_unknown_symbol(name))
+            // An undeclared identifier is an error in the input, not in the
+            // compiler
+            .ok_or_else(|| TranslateError::UnknownSymbol(name.to_string()))
+    }
+
+    // The innermost variable of this name that is a vector, or else the
+    // innermost variable
+    fn get_vector(&mut self, name: &str) -> Result<SpirvWord, TranslateError> {
+        let vector = self.scopes.iter().rev().find_map(|scope| {
+            let ident = scope.name_to_ident.get(name)?;
+            match scope.ident_map.get(ident)?.type_space {
+                Some((ast::Type::Vector(..), _)) => Some(*ident),
+                _ => None,
+            }
+        });
+        match vector {
+            Some(ident) => Ok(ident),
+            None => self.get(name),
+        }
+    }
+
+    fn get_type(&self, name: &str) -> Option<&ast::Type> {
+        self.scopes.iter().rev().find_map(|scope| {
+            let ident = scope.name_to_ident.get(name)?;
+            let entry = scope.ident_map.get(ident)?;
+            entry.type_space.as_ref().map(|(type_, _)| type_)
+        })
     }
 
     fn get_in_current_scope(&self, label: &'input str) -> Result<SpirvWord, TranslateError> {
@@ -1362,10 +1548,9 @@ impl SpecialRegistersMap {
             reg_to_id: FxHashMap::default(),
             id_to_reg: FxHashMap::default(),
         };
-        for sreg in PtxSpecialRegister::iter() {
-            let text = sreg.as_str();
+        for sreg in PtxSpecialRegister::all() {
             let id = resolver.add(
-                Cow::Borrowed(text),
+                sreg.name(),
                 Some((sreg.get_type(), ast::StateSpace::Reg)),
             )?;
             result.reg_to_id.insert(sreg, id);
@@ -1379,11 +1564,12 @@ impl SpecialRegistersMap {
     }
 
     fn len() -> usize {
-        PtxSpecialRegister::iter().len()
+        PtxSpecialRegister::all().count()
     }
 
     fn foreach_declaration<'a, 'input>(
         resolver: &'a mut GlobalStringIdentResolver2<'input>,
+        target: Target,
         mut fn_: impl FnMut(
             PtxSpecialRegister,
             (
@@ -1393,7 +1579,9 @@ impl SpecialRegistersMap {
             ),
         ),
     ) {
-        for sreg in PtxSpecialRegister::iter() {
+        // the %envreg<n> share one function (of n), declared for %envreg0
+        let declared = |sreg: &PtxSpecialRegister| !matches!(sreg, PtxSpecialRegister::Envreg(n) if *n != 0);
+        for sreg in PtxSpecialRegister::all().filter(|sreg| sreg.needs_function(target) && declared(sreg)) {
             let external_fn_name = [ZLUDA_PTX_PREFIX, sreg.get_unprefixed_function_name()].concat();
             let name = resolver.register_named(Cow::Owned(external_fn_name), None);
             let return_type = sreg.get_function_return_type();
@@ -1464,6 +1652,7 @@ fn scalar_to_ptx_name(this: ast::ScalarType) -> &'static str {
         ast::ScalarType::F64 => "f64",
         ast::ScalarType::BF16 => "bf16",
         ast::ScalarType::BF16x2 => "bf16x2",
+        ast::ScalarType::F32x2 => "f32x2",
         ast::ScalarType::Pred => "pred",
         ast::ScalarType::E4m3x2 => "e4m3x2",
         ast::ScalarType::E5m2x2 => "e5m2x2",

@@ -2,21 +2,34 @@ use cmake::Config;
 use core::panic;
 use std::fs::File;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, io};
 
 const COMPONENTS: &[&'static str] = &[
     "LLVMCore",
     "LLVMBitWriter",
-    "AMDGPU",
     "llvm-libraries",
-    "lldCommon",
-    "lldELF",
     "LLVMBitReader",
     "LLVMAnalysis", // for module verify
     "LLVMDTLTO",    // required by lldELF (Distributed ThinLTO)
 ];
+
+// Only the AMDGPU backend links code objects with LLD.
+const AMDGPU_COMPONENTS: &[&'static str] = &["AMDGPU", "lldCommon", "lldELF"];
+
+// The AGX backend is an experimental LLVM target that is not part of
+// upstream LLVM: building it requires an LLVM source tree that has it (see
+// ZLUDA_LLVM_SOURCE_DIR below and docs/src/agx.md).
+const AGX_COMPONENTS: &[&'static str] = &["LLVMAGXCodeGen", "LLVMAGXAsmParser"];
+
+fn amdgpu_enabled() -> bool {
+    env::var_os("CARGO_FEATURE_AMDGPU").is_some()
+}
+
+fn agx_enabled() -> bool {
+    env::var_os("CARGO_FEATURE_AGX").is_some()
+}
 
 fn main() {
     // Opt-in: build against an already-installed LLVM (for example the
@@ -26,11 +39,53 @@ fn main() {
     if let Ok(llvm_config_path) = env::var("ZLUDA_SYSTEM_LLVM_CONFIG") {
         return system_llvm_main(PathBuf::from(llvm_config_path));
     }
-    let bc_path1 = "src/device-libs/ockl.bc";
-    println!("cargo:rerun-if-changed={}", bc_path1);
-    check_lfs_file(bc_path1);
+    if amdgpu_enabled() {
+        let bc_path1 = "src/device-libs/ockl.bc";
+        println!("cargo:rerun-if-changed={}", bc_path1);
+        check_lfs_file(bc_path1);
+    }
+    println!("cargo::rustc-check-cfg=cfg(zluda_air)");
+    println!("cargo:rerun-if-env-changed=ZLUDA_LLVM_BUILD_DIR");
+    println!("cargo:rerun-if-env-changed=ZLUDA_LLVM_SOURCE_DIR");
 
-    let mut cmake = Config::new(r"../ext/llvm-project/llvm");
+    // An existing LLVM build (the directory with bin/llvm-config) can be used
+    // instead of building the LLVM sources.
+    let llvm_build_path = match env::var_os("ZLUDA_LLVM_BUILD_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => build_llvm(),
+    };
+    println!("cargo:build-path={}", llvm_build_path.display());
+    let (cxxflags, ldflags, libdir, lib_names, system_libs) =
+        llvm_config(&llvm_build_path.join("bin/llvm-config")).unwrap();
+    println!("cargo:rustc-link-arg={ldflags}");
+    println!("cargo:rustc-link-search=native={libdir}");
+    if amdgpu_enabled() {
+        link_lld_components();
+    }
+    // Relink when a prebuilt LLVM library changes (a rebuilt backend), not only when this crate does.
+    if env::var_os("ZLUDA_LLVM_BUILD_DIR").is_some() {
+        for lib in lib_names.split_whitespace() {
+            println!("cargo:rerun-if-changed={}", Path::new(&libdir).join(lib).display());
+        }
+    }
+    link_llvm_components(lib_names);
+    // After the LLVM libraries that use them: a -l passed as a link argument
+    // comes before them and --as-needed drops it (zlib's compress2 undefined).
+    for lib in system_libs.split_ascii_whitespace() {
+        match lib.strip_prefix("-l") {
+            Some(name) => println!("cargo:rustc-link-lib={name}"),
+            None => println!("cargo:rustc-link-arg={lib}"),
+        }
+    }
+    compile_cxx_lib(cxxflags, &llvm_build_path);
+}
+
+// Builds ext/llvm-project, or the LLVM tree in ZLUDA_LLVM_SOURCE_DIR.
+fn build_llvm() -> PathBuf {
+    let source_dir = env::var_os("ZLUDA_LLVM_SOURCE_DIR")
+        .map(|dir| PathBuf::from(dir).join("llvm"))
+        .unwrap_or_else(|| PathBuf::from(r"../ext/llvm-project/llvm"));
+    let mut cmake = Config::new(source_dir);
     try_use_sccache(&mut cmake);
     try_use_ninja(&mut cmake);
     cmake
@@ -51,8 +106,18 @@ fn main() {
         .define("LLVM_BUILD_TOOLS", "OFF")
         .define("LLVM_OPTIMIZED_TABLEGEN", "ON")
         //.define("LLVM_USE_LINKER", "lld")
-        .define("LLVM_TARGETS_TO_BUILD", "AMDGPU")
-        .define("LLVM_ENABLE_PROJECTS", "llvm;lld");
+        .define(
+            "LLVM_TARGETS_TO_BUILD",
+            if amdgpu_enabled() { "AMDGPU" } else { "" },
+        )
+        .define(
+            "LLVM_EXPERIMENTAL_TARGETS_TO_BUILD",
+            if agx_enabled() { "AGX;AIR" } else { "" },
+        )
+        .define(
+            "LLVM_ENABLE_PROJECTS",
+            if amdgpu_enabled() { "llvm;lld" } else { "llvm" },
+        );
     // Debug build is so slow that no debugging of ZLUDA is possible.
     // If you want to build with debug symbols, use dev-llvm profile.
     if try_get_build_profile_name() == "debug" {
@@ -60,23 +125,19 @@ fn main() {
     }
     cmake.build_target("llvm-config");
     let llvm_dir = cmake.build();
-    for c in COMPONENTS {
+    let mut components = COMPONENTS.to_vec();
+    if amdgpu_enabled() {
+        components.extend_from_slice(AMDGPU_COMPONENTS);
+    }
+    if agx_enabled() {
+        components.extend_from_slice(AGX_COMPONENTS);
+    }
+    for c in components {
         cmake.build_target(c);
         cmake.build();
     }
     let cmake_profile = cmake.get_profile();
-    let llvm_build_path = get_llvm_build_path(&llvm_dir, cmake_profile);
-    println!("cargo:build-path={}", llvm_build_path.display());
-    let (cxxflags, ldflags, libdir, lib_names, system_libs) =
-        llvm_config(&llvm_build_path.join("bin/llvm-config")).unwrap();
-    println!("cargo:rustc-link-arg={ldflags}");
-    println!("cargo:rustc-link-search=native={libdir}");
-    for lib in system_libs.split_ascii_whitespace() {
-        println!("cargo:rustc-link-arg={lib}");
-    }
-    link_lld_components();
-    link_llvm_components(lib_names);
-    compile_cxx_lib(cxxflags, &llvm_build_path);
+    get_llvm_build_path(&llvm_dir, cmake_profile)
 }
 
 fn check_lfs_file(bc_path: &str) {
@@ -148,6 +209,13 @@ fn get_llvm_build_path(llvm_build_dir: &PathBuf, cmake_profile: &str) -> PathBuf
     return llvm_build_path;
 }
 
+fn has_component(llvm_config_path: &PathBuf, name: &str) -> bool {
+    Command::new(llvm_config_path)
+        .arg("--components")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().any(|c| c == name))
+}
+
 fn llvm_config(llvm_config_path: &PathBuf) -> io::Result<(String, String, String, String, String)> {
     let mut cmd = Command::new(llvm_config_path);
     cmd.args([
@@ -160,7 +228,17 @@ fn llvm_config(llvm_config_path: &PathBuf) -> io::Result<(String, String, String
     ]);
     cmd.arg("core");
     cmd.arg("bitwriter");
-    cmd.arg("amdgpu");
+    if amdgpu_enabled() {
+        cmd.arg("amdgpu");
+    }
+    if agx_enabled() {
+        cmd.arg("agx");
+        // The AIR target, for the PTX -> AIR path (zoc --target air), when the LLVM build has it
+        if has_component(llvm_config_path, "air") {
+            cmd.arg("air");
+            println!("cargo:rustc-cfg=zluda_air");
+        }
+    }
     cmd.arg("option");
     cmd.arg("codegen");
     cmd.arg("passes");
@@ -200,10 +278,15 @@ fn compile_cxx_lib(cxxflags: String, llvm_build_path: &PathBuf) {
         cc.flag(flag);
     }
 
-    let lld_include = PathBuf::from("../ext/llvm-project/lld/include");
-    cc.include(&lld_include);
-    let lld_build_include = llvm_build_path.join("tools/lld/include");
-    cc.include(&lld_build_include);
+    if amdgpu_enabled() {
+        let lld_include = env::var_os("ZLUDA_LLVM_SOURCE_DIR")
+            .map(|dir| PathBuf::from(dir).join("lld/include"))
+            .unwrap_or_else(|| PathBuf::from("../ext/llvm-project/lld/include"));
+        cc.include(&lld_include);
+        let lld_build_include = llvm_build_path.join("tools/lld/include");
+        cc.include(&lld_build_include);
+        cc.define("ZLUDA_WITH_LLD", None);
+    }
 
     cc.cpp(true).file("src/lib.cpp").compile("llvm_zluda_cpp");
     println!("cargo:rerun-if-changed=../ext/llvm-project");
@@ -269,6 +352,6 @@ fn system_llvm_main(llvm_config_path: PathBuf) {
     }
     cc.flag("-std=c++17");
     cc.define("ZLUDA_NO_LLD", None);
-    cc.cpp(true).file("src/lib.cpp").compile("llvm_zluda_cpp");
-    println!("cargo:rerun-if-changed=src/lib.cpp");
+    cc.cpp(true).file("src/lib_system.cpp").compile("llvm_zluda_cpp");
+    println!("cargo:rerun-if-changed=src/lib_system.cpp");
 }

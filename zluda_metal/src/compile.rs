@@ -122,6 +122,8 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
             eprintln!("zluda-compile-time {what} {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
         }
     };
+    // the Metal route's parse: the helper library (ptx/lib/metal_impl) implements instructions as helper calls
+    ptx_parser::set_helper_lowering(true);
     let ptx = ptx_parser::preprocess(ptx);
     let ast = ptx_parser::parse_module_checked(&ptx).map_err(|errs| {
         errs.iter()

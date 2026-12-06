@@ -16,6 +16,8 @@ that and the user's layout. src/fft.rs launches them.
   with w[e] = exp(-2 pi i e / n) (the host's table, conjugated by sgn = -1 for the inverse transform): the twiddle
   of input q and the radix-r DFT in one factor. One thread per output; r is a runtime value (any radix), r = 1 with
   Ns = n is a copy.
+* {p}fft_bfly{2,4,8}: the same pass for radix 2, 4 or 8, one thread per butterfly (each input loaded once, the
+  radix-r DFT in registers).
 * {p}fft_gather: the user's layout (cufftPlanMany's embed / stride / dist, up to three dimensions) -> contiguous
   complex. mode 0 complex input, 1 real input (imaginary 0), 2 a half spectrum (C2R input: the last axis holds
   n / 2 + 1 elements, the others are the conjugates of their mirror elements).
@@ -115,6 +117,150 @@ def stage(p, t):
       gpu.return
     }}
 """.format(p=p, t=t, gid=gid())
+
+
+def bfly(p, t, r):
+    """{p}fft_bfly{r}: the pass of {p}fft_stage for radix r = 2, 4 or 8, one thread per butterfly: the r inputs
+    x[j + q n / r] (j = blk Ns + k) loaded once, twiddled by w[q k n / (Ns r)] (below n: no reduction), a radix-r DFT
+    in registers (roots exp(-i sgn 2 pi / r): +-1, +-i, (+-1 +-i) / sqrt 2) and the r outputs stored at
+    blk Ns r + t Ns + k. `total` counts elements (total / r butterflies)."""
+    w = []
+    cnt = [0]
+
+    def v(prefix="v"):
+        cnt[0] += 1
+        return "%%%s%d" % (prefix, cnt[0])
+
+    def op(o, a, b):
+        x = v()
+        w.append("        %s = arith.%s %s, %s : %s" % (x, o, a, b, t))
+        return x
+
+    def cadd(a, b):
+        return (op("addf", a[0], b[0]), op("addf", a[1], b[1]))
+
+    def csub(a, b):
+        return (op("subf", a[0], b[0]), op("subf", a[1], b[1]))
+
+    def cmul(a, b):
+        # (ar br - ai bi, ar bi + ai br)
+        p0 = op("mulf", a[1], b[1])
+        re = v()
+        w.append("        %s = math.fma %s, %s, %s : %s" % (re, a[0], b[0], "%%n%d" % cnt[0], t))
+        w.insert(len(w) - 1, "        %%n%d = arith.negf %s : %s" % (cnt[0], p0, t))
+        p1 = op("mulf", a[1], b[0])
+        im = v()
+        w.append("        %s = math.fma %s, %s, %s : %s" % (im, a[0], b[1], p1, t))
+        return (re, im)
+
+    def mul_mi(a):
+        """a (-i sgn): (sgn a_im, -sgn a_re)"""
+        re = op("mulf", "%sgn", a[1])
+        im = op("mulf", "%nsgn", a[0])
+        return (re, im)
+
+    def mul_w8(a, third):
+        """a exp(-i sgn pi / 4) = c (a_re + sgn a_im, a_im - sgn a_re); the cube: c (sgn a_im - a_re, -(a_im + sgn a_re))"""
+        si = op("mulf", "%sgn", a[1])
+        sr = op("mulf", "%sgn", a[0])
+        if not third:
+            return (op("mulf", "%rt", op("addf", a[0], si)), op("mulf", "%rt", op("subf", a[1], sr)))
+        return (op("mulf", "%rt", op("subf", si, a[0])), op("mulf", "%nrt", op("addf", a[1], sr)))
+
+    def dft(ys):
+        if len(ys) == 1:
+            return ys
+        if len(ys) == 2:
+            return [cadd(ys[0], ys[1]), csub(ys[0], ys[1])]
+        if len(ys) == 4:
+            a, b = cadd(ys[0], ys[2]), csub(ys[0], ys[2])
+            c, d = cadd(ys[1], ys[3]), mul_mi(csub(ys[1], ys[3]))
+            return [cadd(a, c), cadd(b, d), csub(a, c), csub(b, d)]
+        e = dft(ys[0::2])
+        o = dft(ys[1::2])
+        tw = [o[0], mul_w8(o[1], False), mul_mi(o[2]), mul_w8(o[3], True)]
+        return [cadd(e[q], tw[q]) for q in range(4)] + [csub(e[q], tw[q]) for q in range(4)]
+
+    def cload(mem, pos):
+        a0 = v("a")
+        w.append("        %s = arith.addi %s, %s : i32" % (a0, pos, pos))
+        a1 = v("a")
+        w.append("        %s = arith.addi %s, %%c1 : i32" % (a1, a0))
+        x0, x1 = v("ix"), v("ix")
+        w.append("        %s = arith.index_cast %s : i32 to index\n        %s = arith.index_cast %s : i32 to index" % (x0, a0, x1, a1))
+        re, im = v(), v()
+        w.append("        %s = memref.load %%%s[%s] : memref<?x%s, 1>\n        %s = memref.load %%%s[%s] : memref<?x%s, 1>" % (re, mem, x0, t, im, mem, x1, t))
+        return (re, im)
+
+    def cstore(val, pos):
+        a0 = v("a")
+        w.append("        %s = arith.addi %s, %s : i32" % (a0, pos, pos))
+        a1 = v("a")
+        w.append("        %s = arith.addi %s, %%c1 : i32" % (a1, a0))
+        x0, x1 = v("ix"), v("ix")
+        w.append("        %s = arith.index_cast %s : i32 to index\n        %s = arith.index_cast %s : i32 to index" % (x0, a0, x1, a1))
+        w.append("        memref.store %s, %%y[%s] : memref<?x%s, 1>\n        memref.store %s, %%y[%s] : memref<?x%s, 1>" % (val[0], x0, t, val[1], x1, t))
+
+    # inputs
+    xs = []
+    for q in range(r):
+        if q == 0:
+            idx = "%j"
+        else:
+            idx = v("i")
+            w.append("        %s = arith.addi %%j, %%np%d : i32" % (idx, q))
+        ps = v("p")
+        w.append("        %s = arith.muli %s, %%s : i32" % (ps, idx))
+        pos = v("p")
+        w.append("        %s = arith.addi %%base, %s : i32" % (pos, ps))
+        xs.append(cload("x", pos))
+    ys = [xs[0]]
+    for q in range(1, r):
+        e = v("e")
+        w.append("        %s = arith.muli %%km, %%c%d : i32" % (e, q))
+        wr, wi0 = cload("w", e)
+        wi = op("mulf", wi0, "%sgn")
+        ys.append(cmul(xs[q], (wr, wi)))
+    outs = dft(ys)
+    for tt in range(r):
+        o = v("o")
+        w.append("        %s = arith.addi %%ob, %%nso%d : i32" % (o, tt) if tt else "        %s = arith.addi %%ob, %%c0 : i32" % o)
+        os_ = v("p")
+        w.append("        %s = arith.muli %s, %%s : i32" % (os_, o))
+        pos = v("p")
+        w.append("        %s = arith.addi %%base, %s : i32" % (pos, os_))
+        cstore(outs[tt], pos)
+    consts = "".join("      %%c%d = arith.constant %d : i32\n" % (q, q) for q in range(2, r + 1) if q != 1)
+    npq = "".join("      %%np%d = arith.muli %%np, %%c%d : i32\n" % (q, q) for q in range(1, r) if q > 1) + "      %np1 = arith.addi %np, %c0 : i32\n"
+    nso = "".join("      %%nso%d = arith.muli %%ns, %%c%d : i32\n" % (q, q) for q in range(2, r)) + "      %nso1 = arith.addi %ns, %c0 : i32\n"
+    return """    gpu.func @{p}fft_bfly{r}(%total: i32, %n: i32, %rr: i32, %ns: i32, %s: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}) kernel {{
+{gid}      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+{consts}      %nsgn = arith.negf %sgn : {t}
+      %rt = arith.constant 0.70710678118654752440 : {t}
+      %nrt = arith.constant -0.70710678118654752440 : {t}
+      %np = arith.divui %n, %c{r} : i32
+{npq}{nso}      %nsr = arith.muli %ns, %c{r} : i32
+      %m = arith.divui %n, %nsr : i32
+      %nsv = arith.muli %n, %s : i32
+      %nb = arith.divui %total, %c{r} : i32
+      scf.for %g = %i to %nb step %stride : i32 {{
+        %b = arith.divui %g, %np : i32
+        %j = arith.remui %g, %np : i32
+        %bo = arith.divui %b, %s : i32
+        %bi = arith.remui %b, %s : i32
+        %base0 = arith.muli %bo, %nsv : i32
+        %base = arith.addi %base0, %bi : i32
+        %k = arith.remui %j, %ns : i32
+        %blk = arith.divui %j, %ns : i32
+        %km = arith.muli %k, %m : i32
+        %ob = arith.muli %blk, %nsr : i32
+        %ob1 = arith.addi %ob, %k : i32
+{body}
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, r=r, gid=gid(), consts=consts, npq=npq, nso=nso, body="\n".join(w).replace("%%ob,", "%%ob1,").replace("%ob,", "%ob1,"))
 
 
 def coords():
@@ -236,6 +382,8 @@ def main():
     for p, t in TYPES.items():
         for f in (stage, gather, scatter):
             out.append(f(p, t))
+        for r in (2, 4, 8):
+            out.append(bfly(p, t, r))
     out.append(ftr())
     print("".join(out))
 

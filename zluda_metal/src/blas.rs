@@ -427,9 +427,9 @@ fn round_up(v: i32, t: i32) -> i32 {
 
 /// The SIMD-group matrix kernel (air.simdgroup_matrix_*: one SIMD group per 16 x 16 or 32 x 32 tile of an f32 C,
 /// k in steps of 8; alpha and beta as products with alpha I / beta I). Tiles past the matrix's edge are shifted
-/// back inside it (blas/gen_kernels.py gemm_mma), so op(A) and op(B) are read in place unless k is not a multiple
-/// of 8 (then copies padded with zeros along k). C is written in place, or through an f32 copy for an f16 / bf16
-/// C; beta C is read from a separate copy where tiles overlap (m or n not a multiple of the tile).
+/// back inside it and a k that is not a multiple of 8 masks its first block (blas/gen_kernels.py gemm_mma), so
+/// op(A), op(B) and C (in its own type, f16 / bf16 converted in the kernel) are used in place; beta C is read
+/// from a separate copy where tiles overlap (m or n not a multiple of the tile).
 unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8], beta: &[u8]) -> R {
     let batch = g.batch;
     // 32 x 32 tiles (twice the reuse of each loaded block) where they still give at least 256 SIMD groups
@@ -445,24 +445,32 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
     // pointer arrays: tiles that do not overlap (C in place, no copies); a tile within the matrix (the kernel shifts
     // the last tiles back inside it)
     let tile = if (g.parr.is_some() && (m % tile != 0 || n % tile != 0)) || m < tile || n < tile { 16 } else { tile };
-    let kp = round_up(k, 8);
     let overlap = m % tile != 0 || n % tile != 0;
+    // the edge kernels: tiles past the matrix shifted back inside it, and any k (its first block masked)
+    let edge = overlap || k % 8 != 0;
     let esz = if at == "f32" { 4 } else { 2 };
     let (ars, acs) = strides(g.ta, g.lda);
     let (brs, bcs) = strides(g.tb, g.ldb);
-    // op(A), op(B): as they are, or copies padded with zeros along k (column-major, batch after batch)
-    let operand = |p: u64, rows: i32, cols: i32, rp: i32, cp: i32, rs: i32, cs: i32, st: i64| -> Result<(u64, i32, i32, i64, Option<Tmp>), cublasStatus_t> {
-        if rows == rp && cols == cp {
-            return Ok((p, rs, cs, st, None));
+    // op(A), op(B): read in place
+    let (pa, pars, pacs, psa) = (g.a, ars, acs, g.sa);
+    let (pb, pbrs, pbcs, psb) = (g.b, brs, bcs, g.sb);
+    // the edge kernels' mask of the first k block: A's columns below k mod 8 (all 8 when it is 0), 1 in A's type
+    let km = Tmp::new(64 * esz)?;
+    {
+        let kst = if k % 8 == 0 { 8 } else { k % 8 } as usize;
+        let one: &[u8] = match at {
+            "f32" => &[0, 0, 0x80, 0x3f],
+            "f16" => &[0, 0x3c],
+            _ => &[0x80, 0x3f],
+        };
+        let (p, _) = agx::host_pointer(km.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        std::ptr::write_bytes(p, 0, 64 * esz as usize);
+        for row in 0..8 {
+            for col in 0..kst {
+                std::ptr::copy_nonoverlapping(one.as_ptr(), p.add((row * 8 + col) * esz as usize), esz as usize);
+            }
         }
-        let per = elems(rp, cp)?;
-        elems(per, batch)?;
-        let t = Tmp::new(per as u64 * batch as u64 * esz)?;
-        pad_launch(&format!("pad_{at}"), rp, cp, rows, cols, p, rs, cs, st as i32, t.0, rp, per, batch)?;
-        Ok((t.0, 1, rp, per as i64, Some(t)))
-    };
-    let (pa, pars, pacs, psa, _ka) = operand(g.a, m, k, m, kp, ars, acs, g.sa)?;
-    let (pb, pbrs, pbcs, psb, _kb) = operand(g.b, k, n, kp, n, brs, bcs, g.sb)?;
+    }
     let (al, be) = (f32::from_le_bytes(alpha[..4].try_into().unwrap()), f32::from_le_bytes(beta[..4].try_into().unwrap()));
     let per = elems(m, n)?;
     elems(per, batch)?;
@@ -494,7 +502,7 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
     // (tiles past the edge: the kernels that shift them back; aligned shapes keep the plain ones, two GPRs fewer:
     // 1024^3 237.7 us against 246.9)
     let mk = match mk.strip_suffix(at) {
-        Some(base) if overlap => format!("{base}edge_{at}"),
+        Some(base) if edge => format!("{base}edge_{at}"),
         _ => mk,
     };
     let mk = match half {
@@ -503,10 +511,10 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
     };
     let [x0, x1, x2, x3] = g.parr_args();
     launch(&mk, [(round_up(m, tile) / tile) as u32, (round_up(n, tile) / tile) as u32, batch as u32], [32, 1, 1], &[
-        i32v(m), i32v(n), i32v(kp), Arg::Addr(d.0), Arg::Addr(pa), i32v(0), i32v(pars), i32v(pacs), i32v(psa as i32),
+        i32v(m), i32v(n), i32v(k), Arg::Addr(d.0), Arg::Addr(pa), i32v(0), i32v(pars), i32v(pacs), i32v(psa as i32),
         Arg::Addr(pb), i32v(0), i32v(pbrs), i32v(pbcs), i32v(psb as i32), i32v((be != 0.0) as i32), Arg::Addr(pc),
         i32v(0), i32v(pldc), i32v(psc as i32), x0, x1, x2, x3, Arg::Addr(pci), i32v(0), i32v(if sep { m } else { pldc }),
-        i32v(if sep { per } else { psc as i32 }), i32v(sepc),
+        i32v(if sep { per } else { psc as i32 }), i32v(sepc), Arg::Addr(km.0),
     ])?;
     Ok(())
 }

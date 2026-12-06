@@ -1414,11 +1414,50 @@ unsafe fn cgemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c
     }
     let (ars, acs) = strides(ta, lda);
     let (brs, bcs) = strides(tb, ldb);
+    let (ca, cb) = ((ta == OP_C) as i32, (tb == OP_C) as i32);
+    // split-K for long-k products with few output tiles: k-slices as a batch into scratch, then their sum
+    // C = alpha sum_s P_s + beta C as a batch (over columns) of m x 1 x s products with a ones vector
+    // (ZLUDA_BLAS_SPLITK=0 disables)
+    let blocks = ((m as u32).div_ceil(32) * (n as u32).div_ceil(32)) as i64;
+    if batch == 1 && blocks < 64 && k >= 256 && std::env::var("ZLUDA_BLAS_SPLITK").as_deref() != Ok("0") {
+        let s = (256 / blocks as i32).clamp(2, k / 64);
+        let ks = k / s;
+        let rem = k - s * ks;
+        let ns = s + (rem > 0) as i32;
+        let mn = elems(m, n)?;
+        elems(mn, ns)?;
+        if !big(mn as i64 * ns as i64) {
+            let esz = std::mem::size_of::<Cx<T>>() as u64;
+            let p = Tmp::new(mn as u64 * ns as u64 * esz)?;
+            let one: Cx<T> = [T::from_f64(1.0), T::from_f64(0.0)];
+            let zero: Cx<T> = [T::from_f64(0.0), T::from_f64(0.0)];
+            cgemm_k(m, n, ks, one, a, 0, ars, acs, ks as i64 * acs as i64, ca, b, 0, brs, bcs, ks as i64 * brs as i64, cb, zero,
+                    p.0, 0, m, mn as i64, s)?;
+            if rem > 0 {
+                let off = s * ks;
+                cgemm_k(m, n, rem, one, a, off * acs, ars, acs, 0, ca, b, off * brs, brs, bcs, 0, cb, zero, p.0, s * mn, m, 0, 1)?;
+            }
+            let ones = Tmp::new(ns as u64 * esz)?;
+            let (op, _) = agx::host_pointer(ones.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+            for i in 0..ns as usize {
+                std::ptr::copy_nonoverlapping(&one as *const Cx<T> as *const u8, op.add(i * esz as usize), esz as usize);
+            }
+            return cgemm_k(m, 1, ns, al, p.0, 0, 1, mn, m as i64, 0, ones.0, 0, 1, 0, 0, 0, be, c, 0, ldc, ldc as i64, n);
+        }
+    }
+    cgemm_k(m, n, k, al, a, 0, ars, acs, sa, ca, b, 0, brs, bcs, sb, cb, be, c, 0, ldc, sc, batch)
+}
+
+/// One launch of the complex GEMM kernel (offsets and strides in complex elements)
+#[allow(clippy::too_many_arguments)]
+unsafe fn cgemm_k<T: Elem>(m: i32, n: i32, k: i32, al: Cx<T>, a: u64, ao: i32, ars: i32, acs: i32, sa: i64, ca: i32, b: u64,
+                           bo: i32, brs: i32, bcs: i32, sb: i64, cb: i32, be: Cx<T>, c: u64, co: i32, ldc: i32, sc: i64,
+                           batch: i32) -> R {
     let tile = if T::P == "s" { 32 } else { 16 };
     let ([ar, ai], [br, bi]) = (cbytes(al), cbytes(be));
     launch(&format!("{}gemm", cp::<T>()), [(m as u32).div_ceil(tile), (n as u32).div_ceil(tile), batch as u32], [16, 16, 1], &[
-        i32v(m), i32v(n), i32v(k), ar, ai, Arg::Addr(a), i32v(0), i32v(ars), i32v(acs), i32v(sa as i32), i32v((ta == OP_C) as i32),
-        Arg::Addr(b), i32v(0), i32v(brs), i32v(bcs), i32v(sb as i32), i32v((tb == OP_C) as i32), br, bi, Arg::Addr(c), i32v(0),
+        i32v(m), i32v(n), i32v(k), ar, ai, Arg::Addr(a), i32v(ao), i32v(ars), i32v(acs), i32v(sa as i32), i32v(ca),
+        Arg::Addr(b), i32v(bo), i32v(brs), i32v(bcs), i32v(sb as i32), i32v(cb), br, bi, Arg::Addr(c), i32v(co),
         i32v(ldc), i32v(sc as i32),
     ])
 }

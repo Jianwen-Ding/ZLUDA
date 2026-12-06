@@ -139,6 +139,28 @@ def csrmm(p, t):
 """.format(p=p, t=t, gid=gid(), sum=row_sum(t, xv))
 
 
+def dcopy(p, t):
+    """y[r, c] = x[r, c] over a rows x cols dense matrix with arbitrary strides; thread g -> (g % rows, g / rows),
+    so the column-major side is the coalesced one (SpMM layout changes)"""
+    return """    gpu.func @{p}dcopy(%rows: i32, %cols: i32, %x: memref<?x{t}, 1>, %xrs: i32, %xcs: i32, %y: memref<?x{t}, 1>, %yrs: i32, %ycs: i32) kernel {{
+{gid}      %total = arith.muli %rows, %cols : i32
+      scf.for %g = %i to %total step %stride : i32 {{
+        %r = arith.remui %g, %rows : i32
+        %c = arith.divui %g, %rows : i32
+        %x0 = arith.muli %r, %xrs : i32
+        %x1 = arith.muli %c, %xcs : i32
+        %xa = arith.addi %x0, %x1 : i32
+        %y0 = arith.muli %r, %yrs : i32
+        %y1 = arith.muli %c, %ycs : i32
+        %ya = arith.addi %y0, %y1 : i32
+{xv}        %yx = arith.index_cast %ya : i32 to index
+        memref.store %xv, %y[%yx] : memref<?x{t}, 1>
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, gid=gid(), xv=ld("xv", "x", "%xa", t))
+
+
 def csrmv_vec(p, t, L):
     """{p}csrmv_l{L}: csrmv with a cluster of L lanes (a power of two, 2 .. 32) per row: lane q takes the row's
     entries q, q + L, ... (adjacent lanes, adjacent entries), the partial sums reduced over the cluster (a fixed
@@ -203,6 +225,7 @@ def main():
     for p, t in TYPES.items():
         out.append(csrmv(p, t))
         out.append(csrmm(p, t))
+        out.append(dcopy(p, t))
         for L in (2, 4, 8, 16, 32):
             out.append(csrmv_vec(p, t, L))
     out.append(ftr())

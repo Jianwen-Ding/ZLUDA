@@ -232,6 +232,24 @@ results. `tests/sparse/test_sparse.py` checks it against numpy (266 cases).
 * not implemented: complex and mixed-precision data, SpGEMM, SpSV / SpSM, SDDMM, the format conversions
   (`SparseToDense`, `DenseToSparse`, `Csr2cscEx2`), the legacy (pre-12) API
 
+### cuRAND (`src/rand.rs`)
+
+cuRAND's host API (through a `libcurand.so.10` link): MLIR device code (`rand/gen_kernels.py`, `rand/build.sh`,
+checked-in `rand/zluda_rand.agx.o`). Every pseudo-random generator type is Philox4x32-10, the published
+counter-based generator (Salmon et al., SC 2011; checked against Random123's known answer): value v of a stream is
+a word of block v / 4 (v / 2 for doubles) under the seed as key, so any offset is reached directly, and each call
+continues the stream as cuRAND's. The sequences are this library's own (cuRAND's API and distributions, not
+NVIDIA's bit patterns). Host generators run the same algorithm on the CPU with the same results.
+`tests/rand/test_rand.py`: device words bit-exact against a Python Philox, uniform values bit-exact against the host
+generator, moment and Kolmogorov-Smirnov checks of the distributions (21 cases).
+
+* `curandCreateGenerator CreateGeneratorHost DestroyGenerator SetPseudoRandomGeneratorSeed SetGeneratorOffset
+  SetGeneratorOrdering SetStream GenerateSeeds GetVersion GetProperty`
+* `Generate GenerateUniform GenerateUniformDouble GenerateNormal GenerateNormalDouble GenerateLogNormal
+  GenerateLogNormalDouble` (uniform values in (0, 1]; normal values in pairs, Box-Muller)
+* not implemented: quasi-random generators (Sobol, scrambled Sobol: `CURAND_STATUS_TYPE_ERROR`),
+  `GeneratePoisson`, `GenerateLongLong`, the device API (curand_kernel.h)
+
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
 dimensions, short leading dimensions, zero increments, in-place geam other than C = A / B). How the routines map
 onto the kernels:

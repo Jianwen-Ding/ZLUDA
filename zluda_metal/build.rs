@@ -121,6 +121,8 @@ fn main() {
     build_mlir_kernels(&out, "fft", "zluda_fft.agx.o");
     // 5. cuSPARSE's (src/sparse.rs)
     build_mlir_kernels(&out, "sparse", "zluda_sparse.agx.o");
+    // 6. cuRAND's (src/rand.rs)
+    build_mlir_kernels(&out, "rand", "zluda_rand.agx.o");
 }
 
 fn build_mlir_kernels(out: &std::path::Path, dir: &str, obj: &str) {

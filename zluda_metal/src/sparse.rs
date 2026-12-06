@@ -384,8 +384,10 @@ unsafe fn spmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void
     if v.rows == 0 || cn == 0 {
         return Ok(());
     }
-    // column-major B (and C) go through row-major work copies: the kernel's adjacent threads walk a row of C and
-    // read a row of B, so dense transposes (coalesced on the column-major side) beat strided gathers
+    // column-major B goes through a row-major work copy: the kernel's adjacent threads walk a row of C and read a
+    // row of B, so one dense transpose beats the strided gathers (4000 x 4000 ~16/row x 64: 100.1 -> 59.0 us).
+    // C is written in place whatever its layout (a work copy of column-major C measured 70.2, the strided stores
+    // cost nothing extra)
     let tr = std::env::var("ZLUDA_SPMM_TRANSPOSE").map(|v| v != "0").unwrap_or(true) && cn > 1;
     let copy = |rows: i64, cols: i64, x: u64, xrs: i64, xcs: i64, y: u64, yrs: i64, ycs: i64| {
         launch(&format!("{p}dcopy"), (rows * cols) as u64, &[i32v(rows), i32v(cols), Arg::Addr(x), i32v(xrs),
@@ -399,27 +401,13 @@ unsafe fn spmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void
         None
     };
     let (bv, brs, bcs) = tb.as_ref().map_or((b.values, brs, bcs), |t| (t.0, bn, 1));
-    let tc = if tr && ccs != 1 {
-        let t = Tmp::new((cm * cn) as u64 * e)?;
-        if be.iter().any(|&x| x != 0) {
-            copy(cm, cn, c.values, crs, ccs, t.0, cn, 1)?;
-        }
-        Some(t)
-    } else {
-        None
-    };
-    let (cv, crs2, ccs2) = tc.as_ref().map_or((c.values, crs, ccs), |t| (t.0, cn, 1));
     launch(&format!("{p}csrmm"), (v.rows * cn) as u64, &[
-        i32v(v.rows), i32v(cn), Arg::Value(al), Arg::Value(be.clone()), Arg::Addr(v.rowptr), Arg::Addr(v.colind),
+        i32v(v.rows), i32v(cn), Arg::Value(al), Arg::Value(be), Arg::Addr(v.rowptr), Arg::Addr(v.colind),
         Arg::Addr(a.vals), Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(bv), i32v(brs),
-        i32v(bcs), Arg::Addr(cv), i32v(crs2), i32v(ccs2), // adjacent threads along a row of C (sharing the row of A; simulated 4000 x 4000 ~16/row times 64
+        i32v(bcs), Arg::Addr(c.values), i32v(crs), i32v(ccs), // adjacent threads along a row of C (sharing the row of A; simulated 4000 x 4000 ~16/row times 64
         // columns: 272 -> 47 us with B row-major, 282 -> 100 column-major); ZLUDA_SPMM_CF=0 the other way
         i32v(std::env::var("ZLUDA_SPMM_CF").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1)),
-    ])?;
-    if let Some(t) = tc {
-        copy(cm, cn, t.0, cn, 1, c.values, crs, ccs)?;
-    }
-    Ok(())
+    ])
 }
 
 unsafe fn new_mat(out: *mut cusparseSpMatDescr_t, m: SpMat) -> R {

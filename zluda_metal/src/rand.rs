@@ -165,16 +165,17 @@ unsafe fn generate(g: curandGenerator_t, out: *mut c_void, n: usize, kind: Out, 
         let blocks = (start + n as u64).div_ceil(per) - start / per;
         let mut args = vec![u32v(n as u32), u32v(start as u32), u32v((start >> 32) as u32), u32v(g.seed as u32),
                             u32v((g.seed >> 32) as u32)];
-        let name = match kind {
-            Out::U32 => "rand_u32",
+        let suf = ["u", "n", "ln"][(mode as usize).min(2)];
+        let name = &*match kind {
+            Out::U32 => "rand_u32".to_string(),
             Out::F32 => {
                 args.extend([u32v(mode), Arg::Value((mean as f32).to_le_bytes().to_vec()),
                              Arg::Value((sd as f32).to_le_bytes().to_vec())]);
-                "rand_f32"
+                format!("rand_f32_{suf}")
             }
             Out::F64 => {
                 args.extend([u32v(mode), Arg::Value(mean.to_le_bytes().to_vec()), Arg::Value(sd.to_le_bytes().to_vec())]);
-                "rand_f64"
+                format!("rand_f64_{suf}")
             }
         };
         args.push(Arg::Addr(out as u64));

@@ -12,7 +12,7 @@ curandSetGeneratorOffset, advanced by each call) is the first value; one thread 
 values in [start, start + n).
 
 * rand_u32: the words (curandGenerate)
-* rand_f32 / rand_f64: mode 0 uniform in (0, 1] (cuRAND's range), 1 normal (Box-Muller on the block's pairs of
+* rand_f32_{u,n,ln} / rand_f64_{u,n,ln}: one kernel per mode (uniform pays for no transcendentals): uniform in (0, 1] (cuRAND's range), 1 normal (Box-Muller on the block's pairs of
   uniforms, mean + stddev z), 2 log-normal (exp of the normal)
 
   gen_kernels.py > kernels.mlir   (build.sh runs it)
@@ -173,56 +173,61 @@ def box_muller(t, u, v, a, b):
 """.format(t=t, u=u, v=v, a=a, b=b)
 
 
-def dist(t, names):
+def dist(t, names, mode):
     """%name_o = mode 0: the uniform, 1: mean + std z, 2: exp of it (z: the normals %name_z)"""
     w = []
     for nm, un in names:
-        w.append("""        %{n}_sz = math.fma %{n}_z, %sd, %mean : {t}
-        %{n}_ln = math.exp %{n}_sz : {t}
-        %{n}_nl = arith.select %islog, %{n}_ln, %{n}_sz : {t}
-        %{n}_o = arith.select %isuni, %{u}, %{n}_nl : {t}
-""".format(n=nm, u=un, t=t))
+        if mode == 0:
+            w.append("        %{n}_o = arith.addf %{u}, %zero : {t}\n".format(n=nm, u=un, t=t))
+            continue
+        w.append("        %{n}_sz = math.fma %{n}_z, %sd, %mean : {t}\n".format(n=nm, t=t))
+        w.append(("        %{n}_o = math.exp %{n}_sz : {t}\n" if mode == 2 else
+                  "        %{n}_o = arith.addf %{n}_sz, %zero : {t}\n").format(n=nm, t=t))
     return "".join(w)
 
 
-def rand_f32():
+# one kernel per mode (uniform with no transcendentals): rand_{f32,f64}_{u,n,ln}
+MODES = ((0, "u"), (1, "n"), (2, "ln"))
+
+
+def rand_f32(mode, suf):
     body = philox("        ")
     body += "".join(uniform32("x%d" % k, "u%d" % k) for k in range(4))
-    body += box_muller("f32", "u0", "u1", "a", "b") + box_muller("f32", "u2", "u3", "c", "d")
-    body += dist("f32", [("a", "u0"), ("b", "u1"), ("c", "u2"), ("d", "u3")])
+    if mode:
+        body += box_muller("f32", "u0", "u1", "a", "b") + box_muller("f32", "u2", "u3", "c", "d")
+    body += dist("f32", [("a", "u0"), ("b", "u1"), ("c", "u2"), ("d", "u3")], mode)
     body += store("f32", "out", ["%a_o", "%b_o", "%c_o", "%d_o"], 4)
-    return """    gpu.func @rand_f32(%n: i32, %slo: i32, %shi: i32, %k0: i32, %k1: i32, %mode: i32, %mean: f32, %sd: f32, %out: memref<?xf32, 1>) kernel {{
+    return """    gpu.func @rand_f32_{suf}(%n: i32, %slo: i32, %shi: i32, %k0: i32, %k1: i32, %mode: i32, %mean: f32, %sd: f32, %out: memref<?xf32, 1>) kernel {{
 {gid}{consts}      %c8 = arith.constant 8 : i32
       %p24 = arith.constant 5.9604644775390625e-08 : f32
       %m2 = arith.constant -2.0 : f32
       %tau = arith.constant 6.283185307179586 : f32
-      %isuni = arith.cmpi eq, %mode, %c0 : i32
-      %islog = arith.cmpi eq, %mode, %c2 : i32
+      %zero = arith.constant -0.0 : f32
 {loop}      gpu.return
     }}
-""".format(gid=gid(), consts=consts(), loop=block_loop(4, body))
+""".format(gid=gid(), consts=consts(), loop=block_loop(4, body), suf=suf)
 
 
-def rand_f64():
+def rand_f64(mode, suf):
     body = philox("        ")
     body += uniform64("x0", "x1", "u0") + uniform64("x2", "x3", "u1")
-    body += box_muller("f64", "u0", "u1", "a", "b")
-    body += dist("f64", [("a", "u0"), ("b", "u1")])
+    if mode:
+        body += box_muller("f64", "u0", "u1", "a", "b")
+    body += dist("f64", [("a", "u0"), ("b", "u1")], mode)
     body += store("f64", "out", ["%a_o", "%b_o"], 2)
-    return """    gpu.func @rand_f64(%n: i32, %slo: i32, %shi: i32, %k0: i32, %k1: i32, %mode: i32, %mean: f64, %sd: f64, %out: memref<?xf64, 1>) kernel {{
+    return """    gpu.func @rand_f64_{suf}(%n: i32, %slo: i32, %shi: i32, %k0: i32, %k1: i32, %mode: i32, %mean: f64, %sd: f64, %out: memref<?xf64, 1>) kernel {{
 {gid}{consts}      %c11 = arith.constant 11 : i64
       %p53 = arith.constant 1.1102230246251565e-16 : f64
       %m2 = arith.constant -2.0 : f64
       %tau = arith.constant 6.283185307179586 : f64
-      %isuni = arith.cmpi eq, %mode, %c0 : i32
-      %islog = arith.cmpi eq, %mode, %c2 : i32
+      %zero = arith.constant -0.0 : f64
 {loop}      gpu.return
     }}
-""".format(gid=gid(), consts=consts(), loop=block_loop(2, body))
+""".format(gid=gid(), consts=consts(), loop=block_loop(2, body), suf=suf)
 
 
 def main():
-    print(hdr() + rand_u32() + rand_f32() + rand_f64() + ftr())
+    print(hdr() + rand_u32() + "".join(rand_f32(m, x) + rand_f64(m, x) for m, x in MODES) + ftr())
 
 
 main()

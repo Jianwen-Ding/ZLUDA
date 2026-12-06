@@ -426,10 +426,12 @@ fn air2agx_flags() -> String {
     // PTX's NaN results are the canonical 0x7fffffff (AGXUsage.rst, canonical-nan)
     // (strict floating point mode only; fast keeps the hardware's NaN bits).
     // Wide constants go in uniform registers, which the launcher fills from the
-    // kernel record's extension 6 (`constants`): fewer GPRs, faster kernels.
+    // kernel record's extension 6 (`constants`): fewer GPRs, faster kernels. A 32-bit division by a kernel
+    // parameter (in uniforms since the parameter buffer is passed by reference) multiplies by a reciprocal the
+    // launcher computes (extension 7, `launch_values`).
     std::env::var("ZLUDA_AGX_FLAGS").unwrap_or_else(|_| match crate::compile::FpMode::from_env() {
-        crate::compile::FpMode::Strict => "-mattr=+canonical-nan -agx-uniform-constants".into(),
-        _ => "-agx-uniform-constants".into(),
+        crate::compile::FpMode::Strict => "-mattr=+canonical-nan -agx-uniform-constants -agx-launch-divisors".into(),
+        _ => "-agx-uniform-constants -agx-launch-divisors".into(),
     })
 }
 

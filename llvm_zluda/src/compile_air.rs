@@ -771,6 +771,23 @@ fn finish_air(ctx: &Context, module: &Module, strict_fp: bool, compare_functions
             llvm_sys::core::LLVMValueAsMetadata(one),
         );
     }
+    // PTX orders threads' shared memory accesses with explicit barriers (bar.sync, barrier.cta, the fences around
+    // them): the module has every barrier its program needs (air.explicit-barriers), so the AIR target's Metal
+    // pipeline does not insert threadgroup barriers by its heuristics (air-tg-barrier-insert), which only cost
+    // time on the device and in AGX code read back from the device's AIR. ZLUDA_AIR_INSERT_BARRIERS=1: as before.
+    if !std::env::var("ZLUDA_AIR_INSERT_BARRIERS").is_ok_and(|v| v == "1") {
+        unsafe {
+            let one = llvm_sys::core::LLVMConstInt(llvm_sys::core::LLVMInt32TypeInContext(ctx.get()), 1, 0);
+            let key = "air.explicit-barriers";
+            llvm_sys::core::LLVMAddModuleFlag(
+                module.get(),
+                llvm_sys::LLVMModuleFlagBehavior::LLVMModuleFlagBehaviorOverride,
+                key.as_ptr().cast(),
+                key.len(),
+                llvm_sys::core::LLVMValueAsMetadata(one),
+            );
+        }
+    }
     // strict floating point: PTX's canonical NaNs (after the last O3, which could fold the bit tests of
     // operations whose results it proves are not NaNs, never the other way)
     if strict_fp {

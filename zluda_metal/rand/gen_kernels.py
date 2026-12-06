@@ -18,6 +18,8 @@ values in [start, start + n).
   gen_kernels.py > kernels.mlir   (build.sh runs it)
 """
 
+import math
+
 M0, M1, W0, W1 = 0xD2511F53, 0xCD9E8D57, 0x9E3779B9, 0xBB67AE85
 
 
@@ -173,6 +175,63 @@ def box_muller(t, u, v, a, b):
 """.format(t=t, u=u, v=v, a=a, b=b)
 
 
+S_K = (-1.66666666666666324348e-01, 8.33333333332248946124e-03, -1.98412698298579493134e-04,
+       2.75573137070700676789e-06, -2.50507602534068634195e-08, 1.58969099521155010221e-10)
+C_K = (4.16666666666666019037e-02, -1.38888888888741095749e-03, 2.48015872894767294178e-05,
+       -2.75573143513906633035e-07, 2.08757232129817482790e-09, -1.13596475577881948265e-11)
+
+
+def box_muller64(u, vs, a, b):
+    """%a, %b = two f64 normals of %u (in (0, 1]) and the uniform (vs + 1) 2^-53 (vs: its 53-bit integer): the angle
+    2 pi (vs + 1) 2^-53 reduced exactly in integers to quadrant q and |theta| <= pi / 4, then fdlibm's kernel sin and
+    cos polynomials (__kernel_sin / __kernel_cos, |error| < 1 ulp there): no general range reduction"""
+    w = ["""        %{a}_l = math.log %{u} : f64
+        %{a}_l2 = arith.mulf %{a}_l, %m2 : f64
+        %{a}_r = math.sqrt %{a}_l2 : f64
+        %{a}_m = arith.addi %{vs}, %one64 : i64
+        %{a}_q0 = arith.shrui %{a}_m, %c51 : i64
+        %{a}_rm = arith.andi %{a}_m, %mask51 : i64
+        %{a}_up = arith.cmpi uge, %{a}_rm, %half51 : i64
+        %{a}_q1 = arith.addi %{a}_q0, %one64 : i64
+        %{a}_q = arith.select %{a}_up, %{a}_q1, %{a}_q0 : i64
+        %{a}_rs = arith.subi %{a}_rm, %full51 : i64
+        %{a}_ri = arith.select %{a}_up, %{a}_rs, %{a}_rm : i64
+        %{a}_rf = arith.sitofp %{a}_ri : i64 to f64
+        %{a}_x = arith.mulf %{a}_rf, %pi52 : f64
+        %{a}_t2 = arith.mulf %{a}_x, %{a}_x : f64
+""".format(a=a, u=u, vs=vs)]
+    # sin: x + x z (S1 + z (S2 + ... + z S6)); cos: 1 - z / 2 + z^2 (C1 + z (C2 + ... + z C6))
+    w.append("        %{a}_sp5 = arith.constant {c:.20e} : f64\n".format(a=a, c=S_K[5]))
+    for k in range(4, -1, -1):
+        w.append("        %{a}_sk{k} = arith.constant {c:.20e} : f64\n        %{a}_sp{k} = math.fma %{a}_t2, %{a}_sp{k1}, %{a}_sk{k} : f64\n".format(a=a, k=k, k1=k + 1, c=S_K[k]))
+    w.append("        %{a}_cp5 = arith.constant {c:.20e} : f64\n".format(a=a, c=C_K[5]))
+    for k in range(4, -1, -1):
+        w.append("        %{a}_ck{k} = arith.constant {c:.20e} : f64\n        %{a}_cp{k} = math.fma %{a}_t2, %{a}_cp{k1}, %{a}_ck{k} : f64\n".format(a=a, k=k, k1=k + 1, c=C_K[k]))
+    w.append("""        %{a}_xz = arith.mulf %{a}_x, %{a}_t2 : f64
+        %{a}_sn = math.fma %{a}_xz, %{a}_sp0, %{a}_x : f64
+        %{a}_hz = arith.mulf %{a}_t2, %halfd : f64
+        %{a}_w = arith.subf %oned, %{a}_hz : f64
+        %{a}_zz = arith.mulf %{a}_t2, %{a}_t2 : f64
+        %{a}_cs = math.fma %{a}_zz, %{a}_cp0, %{a}_w : f64
+        %{a}_q3 = arith.andi %{a}_q, %three64 : i64
+        %{a}_odd0 = arith.andi %{a}_q3, %one64 : i64
+        %{a}_odd = arith.cmpi ne, %{a}_odd0, %zero64 : i64
+        %{a}_cneg = arith.cmpi eq, %{a}_q3, %one64 : i64
+        %{a}_cneg2 = arith.cmpi eq, %{a}_q3, %two64 : i64
+        %{a}_cn = arith.ori %{a}_cneg, %{a}_cneg2 : i1
+        %{a}_sneg = arith.cmpi uge, %{a}_q3, %two64 : i64
+        %{a}_c0 = arith.select %{a}_odd, %{a}_sn, %{a}_cs : f64
+        %{a}_s0 = arith.select %{a}_odd, %{a}_cs, %{a}_sn : f64
+        %{a}_c0n = arith.negf %{a}_c0 : f64
+        %{a}_s0n = arith.negf %{a}_s0 : f64
+        %{a}_c = arith.select %{a}_cn, %{a}_c0n, %{a}_c0 : f64
+        %{a}_s = arith.select %{a}_sneg, %{a}_s0n, %{a}_s0 : f64
+        %{a}_z = arith.mulf %{a}_r, %{a}_c : f64
+        %{b}_z = arith.mulf %{a}_r, %{a}_s : f64
+""".format(a=a, b=b))
+    return "".join(w)
+
+
 def dist(t, names, mode):
     """%name_o = mode 0: the uniform, 1: mean + std z, 2: exp of it (z: the normals %name_z)"""
     w = []
@@ -212,7 +271,7 @@ def rand_f64(mode, suf):
     body = philox("        ")
     body += uniform64("x0", "x1", "u0") + uniform64("x2", "x3", "u1")
     if mode:
-        body += box_muller("f64", "u0", "u1", "a", "b")
+        body += box_muller64("u0", "u1_s", "a", "b")
     body += dist("f64", [("a", "u0"), ("b", "u1")], mode)
     body += store("f64", "out", ["%a_o", "%b_o"], 2)
     return """    gpu.func @rand_f64_{suf}(%n: i32, %slo: i32, %shi: i32, %k0: i32, %k1: i32, %mode: i32, %mean: f64, %sd: f64, %out: memref<?xf64, 1>) kernel {{
@@ -221,9 +280,19 @@ def rand_f64(mode, suf):
       %m2 = arith.constant -2.0 : f64
       %tau = arith.constant 6.283185307179586 : f64
       %zero = arith.constant -0.0 : f64
+      %c51 = arith.constant 51 : i64
+      %mask51 = arith.constant 2251799813685247 : i64
+      %half51 = arith.constant 1125899906842624 : i64
+      %full51 = arith.constant 2251799813685248 : i64
+      %zero64 = arith.constant 0 : i64
+      %two64 = arith.constant 2 : i64
+      %three64 = arith.constant 3 : i64
+      %pi52 = arith.constant {pi52!r} : f64
+      %halfd = arith.constant 0.5 : f64
+      %oned = arith.constant 1.0 : f64
 {loop}      gpu.return
     }}
-""".format(gid=gid(), consts=consts(), loop=block_loop(2, body), suf=suf)
+""".format(gid=gid(), consts=consts(), loop=block_loop(2, body), suf=suf, pi52=math.pi * 2.0 ** -52)
 
 
 def main():

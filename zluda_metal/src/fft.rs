@@ -265,10 +265,16 @@ fn largest_prime(mut n: i64) -> i64 {
     if n > 1 { n } else { best }
 }
 
-/// Contiguous axes whose largest prime factor is at least this use Bluestein's algorithm (simulated crossover:
-/// 193 x 32 37.5 us Bluestein vs 35.6 us one generic pass; 97 x 64 35.2 vs 18.9; 1031 x 8 52.6 vs 207.7)
+/// Contiguous axes whose largest prime factor is at least this use Bluestein's algorithm (simulated crossover
+/// against {pre}fft_dftp: 293 x 32 40.5 us Bluestein vs 39.8; 271 x 32 40.3 vs 37.4; 211 x 32 37.5 vs 29.1;
+/// 1031 x 8 52.6 vs 207.7 for the per-output stage)
+/// The same for a composite length (its large prime's pass reads at a stride: 514 x 16 44.7 us Bluestein vs 48.7)
+fn blue_min_p_composite() -> i64 {
+    env_i64("ZLUDA_FFT_BLUE_MIN_PC", 200)
+}
+
 fn blue_min_p() -> i64 {
-    env_i64("ZLUDA_FFT_BLUE_MIN_P", 200)
+    env_i64("ZLUDA_FFT_BLUE_MIN_P", 300)
 }
 
 /// An in-place radix-2 FFT (exp(-2 pi i j k / n)) of a power-of-two length, in f64 on the host
@@ -327,7 +333,7 @@ unsafe fn make_axis(len: i64, s: i64, double: bool) -> Result<Axis, cufftResult>
     } else {
         None
     };
-    let blue = if s == 1 && len >= 8 && largest_prime(len) >= blue_min_p() && 2 * len - 1 <= m * m {
+    let blue = if s == 1 && len >= 8 && largest_prime(len) >= if largest_prime(len) == len { blue_min_p() } else { blue_min_p_composite() } && 2 * len - 1 <= m * m {
         let n = len;
         let bm = ((2 * n - 1) as u64).next_power_of_two() as i64;
         let chirp: Vec<(f64, f64)> = (0..n)
@@ -753,7 +759,12 @@ fn axis_passes(a: &Axis, idx: usize, double: bool, small_ok: bool) -> Vec<Pass> 
         return passes;
     }
     let mut ns = 1;
-    for r in radices(a.n) {
+    // a large prime factor (no butterfly kernel) first: Ns = 1 there, so {pre}fft_dftp's conjugate pairs apply
+    let mut rs = radices(a.n);
+    if rs.len() > 1 && *rs.last().unwrap() > 16 && std::env::var_os("ZLUDA_FFT_NO_PRIME_FIRST").is_none() {
+        rs.rotate_right(1);
+    }
+    for r in rs {
         passes.push((a.n, r, ns, a.s, a.tw.0, 0));
         ns *= r;
     }
@@ -1167,9 +1178,9 @@ mod tests {
 
     #[test]
     fn factors() {
-        assert_eq!(radices(1024), vec![4, 4, 4, 4, 4]);
-        assert_eq!(radices(2048), vec![4, 4, 4, 4, 4, 2]);
-        assert_eq!(radices(360), vec![4, 2, 3, 3, 5]);
+        assert_eq!(radices(1024), vec![16, 16, 4]);
+        assert_eq!(radices(2048), vec![16, 16, 8]);
+        assert_eq!(radices(360), vec![8, 3, 3, 5]);
         assert_eq!(radices(1009), vec![1009]);
         assert_eq!(radices(1), Vec::<i64>::new());
     }

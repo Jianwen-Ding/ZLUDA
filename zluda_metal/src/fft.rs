@@ -455,33 +455,95 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
     };
     let inl = p.inl.unwrap_or_else(|| default_layout(dims, in_mode == 2, in_mode == 1 && in_place));
     let outl = p.outl.unwrap_or_else(|| default_layout(dims, out_mode == 2, out_mode == 1 && in_place));
-    // a 1D R2C / D2Z of a power-of-two length in threadgroup memory: one launch reading the real input and
-    // storing the half spectrum in the user's layouts ({pre}fft_small_r*), no gather / scatter
-    // (C2R / Z2D likewise: the half spectrum in, the conjugates mirrored, real parts out: {pre}fft_small_i*)
-    if in_mode != 0 && p.axes.len() == 1 && std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none() {
+    // R2C / D2Z whose last axis is a power of two that fits threadgroup memory: that axis in one launch reading the
+    // real input and storing the half spectrum ({pre}fft_small_r*), the other axes as complex passes over the
+    // n / 2 + 1 columns only, in the default half layout (no gather / scatter). C2R / Z2D the other way round: the
+    // other axes over the half spectrum, then the last one with the conjugates mirrored and the real parts out
+    // ({pre}fft_small_i*). With one axis the user's strides and distances are used directly; with more, rows at a
+    // fixed pitch (the default and padded layouts).
+    if in_mode != 0 && !p.axes.is_empty() && std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none() {
         let a = &p.axes[0];
         let n = a.n;
-        if a.s == 1 && n >= 16 && n & (n - 1) == 0 && n <= contig_max(e == 8) {
+        let h = n / 2 + 1;
+        // (real side, half side): (row pitch, element stride)
+        let (rl, hl) = if in_mode == 1 { (&inl, &outl) } else { (&outl, &inl) };
+        let rows_ok = |l: &Layout| l.stride == 1 && l.e1 == dims[1] && l.dist == dims[0] * dims[1] * l.e2;
+        let lay = if p.axes.len() == 1 {
+            Some(((rl.dist, rl.stride), (hl.dist, hl.stride)))
+        } else if rows_ok(rl) && rows_ok(hl) && hl.e2 == h && a.n == dims[2] {
+            Some(((rl.e2, 1), (h, 1)))
+        } else {
+            None
+        };
+        if let (true, Some(((rd, rs), (hd, hs)))) = (a.s == 1 && n >= 16 && n & (n - 1) == 0 && n <= contig_max(e == 8), lay) {
             let sg: f64 = if in_mode == 2 { -1.0 } else { 1.0 };
             let sgn: Vec<u8> = if e == 8 { sg.to_le_bytes().to_vec() } else { (sg as f32).to_le_bytes().to_vec() };
-            let v = if in_mode == 2 { "i" } else { "r" };
-            let nt = total / n;
-            let c = pow2_floor((small_max(e == 8) / n).min(nt & -nt).min((tile_points() / n).max(1)));
-            let bfl = c * n / 4;
-            let (block, kk) = if c == 1 && bfl > 512 {
-                (bfl as u32, "_1")
-            } else if bfl > 512 {
-                ((bfl / 2) as u32, "_k2")
-            } else {
-                (bfl as u32, "")
+            let rows = total / n;
+            let htotal = rows * h;
+            // the other axes over the half spectrum: (length, radix, Ns, stride)
+            let mut hp: Vec<(i64, i64, i64, i64, u64)> = Vec::new();
+            for b in &p.axes[1..] {
+                let mut ns = 1;
+                for r in radices(b.n) {
+                    hp.push((b.n, r, ns, b.s / n * h, b.tw.0));
+                    ns *= r;
+                }
+            }
+            let last_axis = |x: u64, y: u64| -> R {
+                let v = if in_mode == 2 { "i" } else { "r" };
+                let c = pow2_floor((small_max(e == 8) / n).min(rows & -rows).min((tile_points() / n).max(1)));
+                let bfl = c * n / 4;
+                let (block, kk) = if c == 1 && bfl > 512 {
+                    (bfl as u32, "_1")
+                } else if bfl > 512 {
+                    ((bfl / 2) as u32, "_k2")
+                } else {
+                    (bfl as u32, "")
+                };
+                let lg = n.trailing_zeros() as i64;
+                let grid = ((rows / c) as u64).clamp(1, 1 << 16) as u32;
+                let ((d, e1), (t2, e2)) = if in_mode == 1 { ((rd, rs), (hd, hs)) } else { ((hd, hs), (rd, rs)) };
+                launch_block(&format!("{pre}fft_small_{v}{kk}"), grid, block, &[
+                    i32v(total), i32v(n), i32v(lg / 2), i32v(lg % 2), Arg::Addr(x), Arg::Addr(y), Arg::Addr(a.tw.0),
+                    Arg::Value(sgn.clone()), i32v(1), i32v(d), i32v(0), i32v(e1), i32v(t2), i32v(e2), Arg::Addr(a.tw.0),
+                    i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(0),
+                ])
             };
-            let lg = n.trailing_zeros() as i64;
-            let grid = ((nt / c) as u64).clamp(1, 1 << 16) as u32;
-            return launch_block(&format!("{pre}fft_small_{v}{kk}"), grid, block, &[
-                i32v(total), i32v(n), i32v(lg / 2), i32v(lg % 2), Arg::Addr(idata), Arg::Addr(odata), Arg::Addr(a.tw.0),
-                Arg::Value(sgn), i32v(1), i32v(inl.dist), i32v(0), i32v(inl.stride), i32v(outl.dist),
-                i32v(outl.stride), Arg::Addr(a.tw.0), i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(0),
-            ]);
+            let half_pass = |&(len, r, ns, st, tw): &(i64, i64, i64, i64, u64), x: u64, y: u64| -> R {
+                let (name, threads) = match r {
+                    2 | 3 | 4 | 5 | 7 | 8 | 16 => (format!("{pre}fft_bfly{r}"), htotal / r),
+                    _ => (format!("{pre}fft_stage"), htotal),
+                };
+                launch(&name, threads as u64, &[
+                    i32v(htotal), i32v(len), i32v(r), i32v(ns), i32v(st), Arg::Addr(x), Arg::Addr(y), Arg::Addr(tw),
+                    Arg::Value(sgn.clone()),
+                ])
+            };
+            let hbytes = (htotal * 2 * e as i64) as u64;
+            if in_mode == 1 {
+                // passes alternate the output and one work buffer, ending in the output
+                let t0 = Tmp::new(if hp.is_empty() { 16 } else { hbytes })?;
+                let mut cur = if hp.len() % 2 == 0 { odata } else { t0.0 };
+                last_axis(idata, cur)?;
+                for q in &hp {
+                    let dst = if cur == odata { t0.0 } else { odata };
+                    half_pass(q, cur, dst)?;
+                    cur = dst;
+                }
+                return Ok(());
+            }
+            // C2R: the half spectrum's passes into work buffers (the input is left as it is), then the last axis
+            if hp.is_empty() {
+                return last_axis(idata, odata);
+            }
+            let ts = [Tmp::new(hbytes)?, Tmp::new(hbytes)?];
+            let mut cur = idata;
+            for q in &hp {
+                let dst = if cur == ts[0].0 { ts[1].0 } else { ts[0].0 };
+                half_pass(q, cur, dst)?;
+                cur = dst;
+            }
+            return last_axis(cur, odata);
         }
     }
     let cbytes = total as u64 * 2 * e;

@@ -66,10 +66,10 @@ def stage(p, t):
       %m = arith.divui %n, %nsr : i32
       %nsv = arith.muli %n, %s : i32
       scf.for %g = %i to %total step %stride : i32 {{
-        %b = arith.divui %g, %n : i32
-        %o = arith.remui %g, %n : i32
-        %bo = arith.divui %b, %s : i32
-        %bi = arith.remui %b, %s : i32
+        %bi = arith.remui %g, %s : i32
+        %gs = arith.divui %g, %s : i32
+        %o = arith.remui %gs, %n : i32
+        %bo = arith.divui %gs, %n : i32
         %base0 = arith.muli %bo, %nsv : i32
         %base = arith.addi %base0, %bi : i32
         %blk = arith.divui %o, %nsr : i32
@@ -130,7 +130,8 @@ def bfly(p, t, r, tag=None, shared=False):
     """{p}fft_bfly{r}: the pass of {p}fft_stage for radix r = 2, 4 or 8, one thread per butterfly: the r inputs
     x[j + q n / r] (j = blk Ns + k) loaded once, twiddled by w[q k n / (Ns r)] (below n: no reduction), a radix-r DFT
     in registers (roots exp(-i sgn 2 pi / r): +-1, +-i, (+-1 +-i) / sqrt 2) and the r outputs stored at
-    blk Ns r + t Ns + k. `total` counts elements (total / r butterflies)."""
+    blk Ns r + t Ns + k. `total` counts elements (total / r butterflies). Thread g takes the column g % s first
+    (adjacent threads, adjacent addresses on a strided axis), then j and the outer index."""
     w = []
     cnt = [0]
     sfx = "" if tag is None else "_" + tag
@@ -340,10 +341,10 @@ def bfly(p, t, r, tag=None, shared=False):
       %nsv = arith.muli %n, %s : i32
       %nb = arith.divui %total, %c{r} : i32
       scf.for %g = %i to %nb step %stride : i32 {{
-        %b = arith.divui %g, %np : i32
-        %j = arith.remui %g, %np : i32
-        %bo = arith.divui %b, %s : i32
-        %bi = arith.remui %b, %s : i32
+        %bi = arith.remui %g, %s : i32
+        %gs = arith.divui %g, %s : i32
+        %j = arith.remui %gs, %np : i32
+        %bo = arith.divui %gs, %np : i32
         %base0 = arith.muli %bo, %nsv : i32
         %base = arith.addi %base0, %bi : i32
         %k = arith.remui %j, %ns : i32

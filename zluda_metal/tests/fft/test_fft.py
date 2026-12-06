@@ -216,6 +216,30 @@ for double in (False, True):
         f.destroy(h)
         return e, tol(double, n)
 
+    for shape in ((16, 64), (5, 6, 32)):
+        @case
+        def r2c_in_place_nd(f, shape=shape, double=double, rk=rk, ik=ik,
+                            name="%s_r2c_c2r_in_place_%s" % (tag, "x".join(map(str, shape)))):
+            # cuFFT's padded layout in every row of the last axis, 2 batches
+            n = shape[-1]
+            h = n // 2 + 1
+            x = real((2,) + shape, double)
+            pad = np.zeros((2,) + shape[:-1] + (2 * h,), x.dtype)
+            pad[..., :n] = x
+            cdt = np.complex128 if double else np.complex64
+            hf = f.plan_many(list(shape), rk, 2)
+            hi = f.plan_many(list(shape), ik, 2)
+            p = f.dev(pad)
+            f.exec(hf, rk, p, p)
+            X = f.get(p, pad.size, x.dtype).view(cdt).reshape((2,) + shape[:-1] + (h,))
+            e = rel(X, np.fft.rfftn(x, axes=tuple(range(1, len(shape) + 1))))
+            f.exec(hi, ik, p, p)
+            back = f.get(p, pad.size, x.dtype).reshape(pad.shape)[..., :n]
+            e = max(e, rel(back, x * np.prod(shape)))
+            f.destroy(hf)
+            f.destroy(hi)
+            return e, tol(double, np.prod(shape))
+
     @case
     def advanced_r2c(f, double=double, rk=rk, name="%s_advanced_r2c_stride_dist" % tag):
         # 4 real transforms of 64, interleaved (stride 4, dist 1); the half spectra to stride 2, dist 70

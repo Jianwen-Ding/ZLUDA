@@ -680,6 +680,86 @@ def smix(p, t):
            consts="".join("      %%c%d = arith.constant %d : i32\n" % (q, q) for q in range(0, 9)))
 
 
+def bluestein(p, t):
+    """Bluestein's algorithm for a contiguous axis of length n (src/fft.rs), with c[j] = exp(-i pi j^2 / n) (its
+    conjugate when sgn = -1) and a power-of-two M >= 2 n - 1:
+    * {p}fft_bs_pre: y[b M + j] = x[b n + j] c[j] for j < n, 0 up to M (total = rows M);
+    * {p}fft_bs_mul: y[g] *= B[g % M] (the kernel's spectrum, divided by M);
+    * {p}fft_bs_post: y[b n + k] = x[b M + k] c[k] (total = rows n)."""
+    def cmul(a, b, c, d, o):
+        # (a + i b)(c + i d) -> o_re, o_im
+        return """          %{o}q0 = arith.mulf {b}, {d} : {t}
+          %{o}n0 = arith.negf %{o}q0 : {t}
+          %{o}re = math.fma {a}, {c}, %{o}n0 : {t}
+          %{o}q1 = arith.mulf {b}, {c} : {t}
+          %{o}im = math.fma {a}, {d}, %{o}q1 : {t}
+""".format(a=a, b=b, c=c, d=d, o=o, t=t)
+
+    def ld(mem, pos, o):
+        return """          %{o}a0 = arith.addi {pos}, {pos} : i32
+          %{o}a1 = arith.addi %{o}a0, %c1 : i32
+          %{o}i0 = arith.index_cast %{o}a0 : i32 to index
+          %{o}i1 = arith.index_cast %{o}a1 : i32 to index
+          %{o}r = memref.load %{mem}[%{o}i0] : memref<?x{t}, 1>
+          %{o}i = memref.load %{mem}[%{o}i1] : memref<?x{t}, 1>
+""".format(mem=mem, pos=pos, o=o, t=t)
+
+    def chirp(pos):
+        return ld("c", pos, "c") + """          %cs = arith.mulf %ci, %sgn : {t}
+""".format(t=t)
+
+    def st(re, im, pos):
+        return """          %sa0 = arith.addi {pos}, {pos} : i32
+          %sa1 = arith.addi %sa0, %c1 : i32
+          %si0 = arith.index_cast %sa0 : i32 to index
+          %si1 = arith.index_cast %sa1 : i32 to index
+          memref.store {re}, %y[%si0] : memref<?x{t}, 1>
+          memref.store {im}, %y[%si1] : memref<?x{t}, 1>
+""".format(re=re, im=im, pos=pos, t=t)
+
+    head = gid() + """      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %zf = arith.constant 0.0 : {t}
+""".format(t=t)
+    pre = """    gpu.func @{p}fft_bs_pre(%total: i32, %n: i32, %M: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %c: memref<?x{t}, 1>, %sgn: {t}) kernel {{
+{head}      scf.for %g = %i to %total step %stride : i32 {{
+        %b = arith.divui %g, %M : i32
+        %j = arith.remui %g, %M : i32
+        %in = arith.cmpi ult, %j, %n : i32
+        %vr, %vi = scf.if %in -> ({t}, {t}) {{
+          %bn = arith.muli %b, %n : i32
+          %px = arith.addi %bn, %j : i32
+{lx}{lc}{mul}          scf.yield %vre, %vim : {t}, {t}
+        }} else {{
+          scf.yield %zf, %zf : {t}, {t}
+        }}
+{st}      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, head=head, lx=ld("x", "%px", "x"), lc=chirp("%j"), mul=cmul("%xr", "%xi", "%cr", "%cs", "v"),
+           st=st("%vr", "%vi", "%g").replace("          ", "        "))
+    mul = """    gpu.func @{p}fft_bs_mul(%total: i32, %M: i32, %y: memref<?x{t}, 1>, %B: memref<?x{t}, 1>) kernel {{
+{head}      scf.for %g = %i to %total step %stride : i32 {{
+        %j = arith.remui %g, %M : i32
+{ly}{lb}{mul}{st}      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, head=head, ly=ld("y", "%g", "y"), lb=ld("B", "%j", "w"), mul=cmul("%yr", "%yi", "%wr", "%wi", "v"),
+           st=st("%vre", "%vim", "%g"))
+    post = """    gpu.func @{p}fft_bs_post(%total: i32, %n: i32, %M: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %c: memref<?x{t}, 1>, %sgn: {t}) kernel {{
+{head}      scf.for %g = %i to %total step %stride : i32 {{
+        %b = arith.divui %g, %n : i32
+        %k = arith.remui %g, %n : i32
+        %bm = arith.muli %b, %M : i32
+        %px = arith.addi %bm, %k : i32
+{lx}{lc}{mul}{st}      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, head=head, lx=ld("x", "%px", "x"), lc=chirp("%k"), mul=cmul("%xr", "%xi", "%cr", "%cs", "v"),
+           st=st("%vre", "%vim", "%g"))
+    return pre + mul + post
+
+
 def coords():
     """(b, i0, i1, i2) of contiguous element g of a batch of n0 x n1 x n2 arrays"""
     return """        %b = arith.divui %g, %vol : i32
@@ -808,6 +888,7 @@ def main():
         out.append(small(p, t, "_r", 1, True))
         out.append(small(p, t, "_i", 1, True))
         out.append(smix(p, t))
+        out.append(bluestein(p, t))
     out.append(ftr())
     print("".join(out))
 

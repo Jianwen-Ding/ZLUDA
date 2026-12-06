@@ -560,6 +560,38 @@ for dt in (np.float32, np.float64):
                         e = max(e, rel(b.get(pb, b0).astype(np.float64)[:n, :m].T, Bm))
                         return e, tol(dt, k) * 4
 
+    for side, uplo, trans, diag in ((LEFT, LOWER, N, 0), (LEFT, UPPER, T, 1), (RIGHT, UPPER, N, 0), (RIGHT, LOWER, T, 1)):
+        @case
+        def trsm_batched(b, dt=dt, side=side, uplo=uplo, trans=trans, diag=diag):
+            """trsmBatched with the systems in one buffer: in order and reversed (one launch over the batch),
+            shuffled (trsm per batch)"""
+            m, n, batch = 20, 12, 5
+            k = m if side == LEFT else n
+            lda, ldb = k + 2, m + 3
+            A = rng.standard_normal((batch, k, lda)).astype(dt) * dt(2.0 / k)
+            for q in range(batch):
+                for i in range(k):
+                    A[q, i, i] += 1
+            Bst = rng.standard_normal((batch, n, ldb)).astype(dt)
+            pa, _ = b.dev(A)
+            sz = np.dtype(dt).itemsize
+            e = 0.0
+            for order in (range(batch), range(batch)[::-1], (3, 0, 4, 1, 2)):
+                pb, b0 = b.dev(Bst)
+                arr = lambda base, stride: b.dev(np.array([base + q * stride * sz for q in order], np.uint64))[0]
+                b.call("cublas%strsmBatched" % P(dt), b.h, side, uplo, trans, diag, m, n, ptr(0.5, ctype(dt))[0],
+                       c_void_p(arr(pa, k * lda)), lda, c_void_p(arr(pb, n * ldb)), ldb, batch)
+                got = b.get(pb, b0).astype(np.float64)
+                for q in range(batch):
+                    Tm = tri_of(A[q].astype(np.float64)[:, :k].T, uplo, diag)
+                    op = Tm if trans == N else Tm.T
+                    X = got[q, :, :m].T
+                    Bm = b0[q].astype(np.float64)[:, :m].T
+                    res = (op @ X if side == LEFT else X @ op) - 0.5 * Bm
+                    e = max(e, np.abs(res).max() / np.abs(Bm).max())
+                    e = max(e, rel(got[q, :, m:], b0[q].astype(np.float64)[:, m:]))
+            return e, tol(dt, k) * 4
+
     for uplo in (LOWER, UPPER):
         for trans in (N, T):
             @case

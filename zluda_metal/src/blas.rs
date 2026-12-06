@@ -1163,7 +1163,7 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     let blocked = n >= 2 * NB && nvec >= 1 && (T::P != "d" || nvec <= 16) && (xi == 1 || xb == 1) && (rs == 1 || cs == 1)
         && std::env::var("ZLUDA_BLAS_TRSM_BLOCK").as_deref() != Ok("0");
     if !blocked {
-        return trsv_kernel(n, a, rs, cs, lower, unit, alpha, x, xo, xi, xb, nvec);
+        return trsv_kernel(n, a, rs, cs, lower, unit, alpha, x, xo, xi, xb, nvec, 1, 0, 0);
     }
     let esz = std::mem::size_of::<T>() as u64;
     let el = |base: u64, off: i64| base.wrapping_add((off * esz as i64) as u64);
@@ -1176,7 +1176,7 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
         let first = q == 0;
         let al = if first { alpha } else { T::from_f64(1.0) };
         let mrs = b0 as i64 * rs as i64 + b0 as i64 * cs as i64;
-        trsv_kernel(b1 - b0, el(a, mrs), rs, cs, lower, unit, al, el(x, b0 as i64 * xi as i64), 0, xi, xb, nvec)?;
+        trsv_kernel(b1 - b0, el(a, mrs), rs, cs, lower, unit, al, el(x, b0 as i64 * xi as i64), 0, xi, xb, nvec, 1, 0, 0)?;
         let (r0, r1) = if lower { (b1, n) } else { (0, b0) };
         if r1 <= r0 {
             continue;
@@ -1200,15 +1200,53 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
 }
 
 /// The triangular solve kernel: nvec vectors (x + xo + v xb, increment xi) of n elements, M(i, j) = a[i rs + j cs]
+/// (batched over grid y: batch systems, A sa and x sx elements apart)
+#[allow(clippy::too_many_arguments)]
 unsafe fn trsv_kernel<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, unit: bool, alpha: T, x: u64, xo: i32, xi: i32,
-                               xb: i32, nvec: i32) -> R {
-    if n <= 0 || nvec <= 0 {
+                               xb: i32, nvec: i32, batch: i32, sa: i64, sx: i64) -> R {
+    if n <= 0 || nvec <= 0 || batch <= 0 {
         return Ok(());
     }
-    launch(&format!("{}trsv", T::P), [nvec as u32, 1, 1], [32, 1, 1], &[
+    launch(&format!("{}trsv", T::P), [nvec as u32, batch as u32, 1], [32, 1, 1], &[
         i32v(n), Arg::Addr(a), i32v(0), i32v(rs), i32v(cs), i32v(lower as i32), i32v(unit as i32), Arg::Value(alpha.bytes()),
-        Arg::Addr(x), i32v(xo), i32v(xi), i32v(xb),
+        Arg::Addr(x), i32v(xo), i32v(xi), i32v(xb), i32v(sa as i32), i32v(sx as i32),
     ])
+}
+
+/// trsmBatched: evenly spaced pointer arrays (no overlapping B) and short solves (the unblocked kernel) as one launch
+/// batched over grid y, else trsm per batch (ZLUDA_BLAS_UNIFORM=0 disables)
+#[allow(clippy::too_many_arguments)]
+unsafe fn trsm_batched<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int,
+                                alpha: *const T, a: *const *const T, lda: c_int, b: *const *mut T, ldb: c_int, batch: c_int) -> R {
+    if batch < 0 {
+        return Err(CUBLAS_STATUS_INVALID_VALUE);
+    }
+    let k = if side == SIDE_LEFT { m } else { n };
+    let esz = std::mem::size_of::<T>() as u64;
+    if batch > 1 && k < 128 && m > 0 && n > 0 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") {
+        if let (Some((ap, sa)), Some((bp, sb))) = (uniform(a as _, batch, esz, 0)?, uniform(b as _, batch, esz, ldb as i64 * n as i64)?) {
+            let big = |v: i64| v > i32::MAX as i64 / 2 || v < i32::MIN as i64 / 2;
+            if !big(sa * batch as i64) && !big(sb * batch as i64) {
+                check(h)?;
+                if !side_ok(side) || !uplo_ok(uplo) || !op_ok(trans) || !diag_ok(diag) || lda < k.max(1) || ldb < m.max(1) {
+                    return Err(CUBLAS_STATUS_INVALID_VALUE);
+                }
+                let al = scalar(h, alpha)?;
+                let unit = diag == DIAG_UNIT;
+                return if side == SIDE_LEFT {
+                    let (rs, cs) = strides(trans, lda);
+                    trsv_kernel(m, ap, rs, cs, (uplo == FILL_LOWER) != (trans != OP_N), unit, al, bp, 0, 1, ldb, n, batch, sa, sb)
+                } else {
+                    let (rs, cs) = strides(if trans == OP_N { OP_T } else { OP_N }, lda);
+                    trsv_kernel(n, ap, rs, cs, (uplo == FILL_LOWER) != (trans == OP_N), unit, al, bp, 0, ldb, 1, m, batch, sa, sb)
+                };
+            }
+        }
+    }
+    for i in 0..batch {
+        trsm(h, side, uplo, trans, diag, m, n, alpha, ptrs(a as _, i)? as *const T, lda, ptrs(b as _, i)? as *mut T, ldb)?;
+    }
+    Ok(())
 }
 
 /// trsv / tbsv / tpsv: solves op(A) x = b
@@ -1818,7 +1856,7 @@ entry! {
     fn cublasSsyrkx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, beta: *const f32, c: *mut f32, ldc: c_int) { syrk(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc, false) }
     fn cublasStrmm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, c: *mut f32, ldc: c_int) { trmm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc) }
     fn cublasStrsm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *mut f32, ldb: c_int) { trsm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb) }
-    fn cublasStrsmBatched(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const *const f32, lda: c_int, b: *const *mut f32, ldb: c_int, batch: c_int) { if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } for i in 0..batch { trsm(h, side, uplo, t, diag, m, n, alpha, ptrs(a as _, i)? as *const f32, lda, ptrs(b as _, i)? as *mut f32, ldb)?; } Ok(()) }
+    fn cublasStrsmBatched(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const *const f32, lda: c_int, b: *const *mut f32, ldb: c_int, batch: c_int) { trsm_batched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch) }
     fn cublasSgeam(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, beta: *const f32, b: *const f32, ldb: c_int, c: *mut f32, ldc: c_int) { geam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc) }
     fn cublasSdgmm(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: *const f32, lda: c_int, x: *const f32, incx: c_int, c: *mut f32, ldc: c_int) { dgmm(h, side, m, n, a, lda, x, incx, c, ldc) }
     fn cublasDrot_v2(h: cublasHandle_t, n: c_int, x: *mut f64, incx: c_int, y: *mut f64, incy: c_int, c: *const f64, s: *const f64) { check(h)?; let (c, s) = (scalar(h, c)?, scalar(h, s)?); rot(h, n, x, incx, y, incy, [c, -s, s, c]) }
@@ -1846,7 +1884,7 @@ entry! {
     fn cublasDsyrkx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, beta: *const f64, c: *mut f64, ldc: c_int) { syrk(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc, false) }
     fn cublasDtrmm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, c: *mut f64, ldc: c_int) { trmm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc) }
     fn cublasDtrsm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *mut f64, ldb: c_int) { trsm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb) }
-    fn cublasDtrsmBatched(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const *const f64, lda: c_int, b: *const *mut f64, ldb: c_int, batch: c_int) { if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } for i in 0..batch { trsm(h, side, uplo, t, diag, m, n, alpha, ptrs(a as _, i)? as *const f64, lda, ptrs(b as _, i)? as *mut f64, ldb)?; } Ok(()) }
+    fn cublasDtrsmBatched(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const *const f64, lda: c_int, b: *const *mut f64, ldb: c_int, batch: c_int) { trsm_batched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch) }
     fn cublasDgeam(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, beta: *const f64, b: *const f64, ldb: c_int, c: *mut f64, ldc: c_int) { geam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc) }
     fn cublasDdgmm(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: *const f64, lda: c_int, x: *const f64, incx: c_int, c: *mut f64, ldc: c_int) { dgmm(h, side, m, n, a, lda, x, incx, c, ldc) }
 }

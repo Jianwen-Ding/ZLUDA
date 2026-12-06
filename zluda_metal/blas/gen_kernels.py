@@ -724,11 +724,16 @@ def geam(p, t):
 
 def trsv(p, t):
     """solves M x = alpha b in place (x holds b), M(i, j) = a[ao + i ars + j acs] lower (lower != 0) or upper
-    triangular, unit diagonal (unit != 0) or not; one SIMD group per vector (block x: vector x + vb * block, the
+    triangular, unit diagonal (unit != 0) or not, batched over block y (A sa, x sx elements apart); one SIMD group per vector (block x: vector x + vb * block, the
     columns or rows of trsm's B). Lane l owns the elements i = l mod 32: each step the owner of the next unknown
     solves it and broadcasts it (a shuffle), every lane updates its remaining elements: no memory is shared."""
-    return """    gpu.func @{p}trsv(%n: i32, %a: memref<?x{t}, 1>, %ao: i32, %ars: i32, %acs: i32, %lower: i32, %unit: i32, %alpha: {t}, %x: memref<?x{t}, 1>, %xo: i32, %xi: i32, %xb: i32) kernel {{
+    return """    gpu.func @{p}trsv(%n: i32, %a: memref<?x{t}, 1>, %ao: i32, %ars: i32, %acs: i32, %lower: i32, %unit: i32, %alpha: {t}, %x: memref<?x{t}, 1>, %xo: i32, %xi: i32, %xb: i32, %sa: i32, %sx: i32) kernel {{
       %bid = gpu.block_id x
+      %byd = gpu.block_id y
+      %byi = arith.index_cast %byd : index to i32
+      %bsa = arith.muli %byi, %sa : i32
+      %aoz = arith.addi %ao, %bsa : i32
+      %bsx = arith.muli %byi, %sx : i32
       %tid = gpu.thread_id x
       %bi = arith.index_cast %bid : index to i32
       %lane = arith.index_cast %tid : index to i32
@@ -738,7 +743,8 @@ def trsv(p, t):
       %c32 = arith.constant 32 : i32
       %zero = arith.constant 0.0 : {t}
       %vb = arith.muli %bi, %xb : i32
-      %base = arith.addi %xo, %vb : i32
+      %base0 = arith.addi %xo, %vb : i32
+      %base = arith.addi %base0, %bsx : i32
       %lw = arith.cmpi ne, %lower, %c0 : i32
       %un = arith.cmpi ne, %unit, %c0 : i32
       scf.for %r = %lane to %n step %c32 : i32 {{
@@ -766,7 +772,7 @@ def trsv(p, t):
             scf.yield %xv : {t}
           }} else {{
             %d0 = arith.addi %jr, %jc : i32
-            %d1 = arith.addi %ao, %d0 : i32
+            %d1 = arith.addi %aoz, %d0 : i32
             %dx = arith.index_cast %d1 : i32 to index
             %dv = memref.load %a[%dx] : memref<?x{t}, 1>
             %q = arith.divf %xv, %dv : {t}
@@ -784,7 +790,7 @@ def trsv(p, t):
         %ls = arith.subi %lane, %st : i32
         %lm = arith.andi %ls, %c31 : i32
         %i0 = arith.addi %st, %lm : i32
-        %acol = arith.addi %ao, %jc : i32
+        %acol = arith.addi %aoz, %jc : i32
         scf.for %i = %i0 to %en step %c32 : i32 {{
           %y0 = arith.muli %i, %xi : i32
           %y1 = arith.addi %base, %y0 : i32

@@ -703,7 +703,7 @@ MIX = (2, 3, 4, 5, 7, 8)
 
 
 def smix(p, t, mix=MIX, suf=""):
-    """{p}fft_smix: one transform (C = 1) of any length n whose radices are all in MIX (the host's radices(), at most 6, packed
+    """{p}fft_smix: C transforms (contiguous: S = 1; strided C = 1) of any length n whose radices are all in MIX (the host's radices(), at most 6, packed
     5 bits each in `rad`, first pass lowest), C n <= SMALL[t] / 2, per workgroup: loaded into one of two
     threadgroup buffers, each Stockham pass reading one and writing the other (threads loop over the C n / r
     butterflies; one barrier per pass), stored from the last."""
@@ -712,9 +712,9 @@ def smix(p, t, mix=MIX, suf=""):
     for r in mix:
         g = "x%d" % r
         comp, store = bfly(p, t, r, tag=g, shared=True)
-        setup = """              %j_{g} = arith.addi %u, %c0 : i32
-              %off_{g} = arith.addi %soff, %c0 : i32
-              %offo_{g} = arith.addi %doff, %c0 : i32
+        setup = """              %j_{g} = arith.addi %uu, %c0 : i32
+              %off_{g} = arith.addi %soff, %cofs : i32
+              %offo_{g} = arith.addi %doff, %cofs : i32
               %km_{g} = arith.muli %k, %m : i32
               %ob1_{g} = arith.addi %ob, %k : i32
 """.format(g=g) + "".join("              %%nso%d_%s = arith.muli %%ns, %%c%d : i32\n" % (q, g, q) for q in range(1, r)) + "".join("              %%np%d_%s = arith.muli %%npt, %%c%d : i32\n" % (q, g, q) for q in range(1, r))
@@ -741,8 +741,9 @@ def smix(p, t, mix=MIX, suf=""):
       %nt0 = arith.divui %total, %n : i32
       %nt = arith.divui %nt0, %C : i32
       scf.for %tile = %bid to %nt step %gd : i32 {{
-        %bo = arith.divui %tile, %S : i32
-        %bi = arith.remui %tile, %S : i32
+        %tbC = arith.muli %tile, %C : i32
+        %bo = arith.divui %tbC, %S : i32
+        %bi = arith.remui %tbC, %S : i32
         %bod = arith.muli %bo, %D : i32
         %tb0 = arith.addi %bod, %bi : i32
         scf.for %l = %tid0 to %cn step %bd : i32 {{
@@ -768,9 +769,14 @@ def smix(p, t, mix=MIX, suf=""):
           %nsr0 = arith.muli %ns, %r : i32
           %m = arith.divui %n, %nsr0 : i32
           %ri = arith.index_cast %r : i32 to index
-          scf.for %u = %tid0 to %npt step %bd : i32 {{
-            %k = arith.remui %u, %ns : i32
-            %blk = arith.divui %u, %ns : i32
+          %cnpt = arith.muli %npt, %C : i32
+          scf.for %u = %tid0 to %cnpt step %bd : i32 {{
+            %cc = arith.divui %u, %npt : i32
+            %ccn = arith.muli %cc, %npt : i32
+            %uu = arith.subi %u, %ccn : i32
+            %cofs = arith.muli %cc, %n : i32
+            %k = arith.remui %uu, %ns : i32
+            %blk = arith.divui %uu, %ns : i32
             %ob = arith.muli %blk, %nsr0 : i32
             scf.index_switch %ri
 {cases}

@@ -817,7 +817,13 @@ unsafe fn run_pass(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst:
     let sgn = sgn.to_vec();
     if r == -3 {
         let nt = total / n;
-        let c = 1;
+        // contiguous short transforms: C per workgroup (a power of two dividing the count; C n within the buffer
+        // about ZLUDA_FFT_MIX_CT (128) threads): 75 x 256 22.3 -> 11.0 us, 12 x 1024 37.5 -> 8.4)
+        let rmin0 = (0..(ns >> 32)).map(|i| (ns >> (5 * i)) & 31).min().unwrap_or(2);
+        let ct = env_i64("ZLUDA_FFT_MIX_CT", 128);
+        let cap = if s == 1 { ((small_max(double) / 2) / n).min(ct * rmin0 / n).max(1) } else { 1 };
+        let cap = env_i64("ZLUDA_FFT_MIX_C", cap).max(1);
+        let c = pow2_floor(cap.min(nt & -nt));
         // threads: about the largest pass's butterflies (n / smallest radix), at most mix_block()
         let rmin = (0..(ns >> 32)).map(|i| (ns >> (5 * i)) & 31).min().unwrap_or(2);
         let block = ((c * n / rmin + 31) / 32 * 32).clamp(32, mix_block()) as u32;

@@ -390,6 +390,43 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     if let Some((mk, at, half)) = mma.filter(|_| use_mma) {
         return gemm_mma(mk, at, half, &g, m, n, k, &alpha, &beta);
     }
+    // split K for dgemm (the register-tiled kernel: 32 x 32 of C per 256 threads): few blocks of C and a long k run
+    // as a batch of S k-slices into a scratch P (a last slice for the remaining k), then C = P ones + beta C as a
+    // GEMV (C contiguous) or a GEMV into a vector and geam (ZLUDA_BLAS_SPLITK=0 disables)
+    let blocks = ((m as u32).div_ceil(32) * (n as u32).div_ceil(32)) as i64;
+    if name == "dgemm" && batch == 1 && parr.is_none() && blocks < 64 && k >= 256
+        && std::env::var("ZLUDA_BLAS_SPLITK").as_deref() != Ok("0")
+    {
+        let s = (256 / blocks as i32).clamp(2, k / 64);
+        let ks = k / s;
+        let rem = k - s * ks;
+        let ns = s + (rem > 0) as i32;
+        let mn = elems(m, n)?;
+        elems(mn, ns)?;
+        let p = Tmp::new(mn as u64 * ns as u64 * 8)?;
+        let (_, acs) = strides(ta, lda);
+        let (brs, _) = strides(tb, ldb);
+        let zero = 0f64.to_le_bytes().to_vec();
+        let gs = Gemm { sa: ks as i64 * acs as i64, sb: ks as i64 * brs as i64, c: p.0, ldc: m, sc: mn as i64, batch: s, ..g };
+        gemm_generic(name, &gs, m, n, ks, &alpha, &zero, 0, 0, 0)?;
+        if rem > 0 {
+            let off = s * ks;
+            let gr = Gemm { c: p.0 + s as u64 * mn as u64 * 8, batch: 1, ..gs };
+            gemm_generic(name, &gr, m, n, rem, &alpha, &zero, off * acs, off * brs, 0)?;
+        }
+        let ones = Tmp::new(ns as u64 * 8)?;
+        let (op, _) = agx::host_pointer(ones.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        for i in 0..ns as usize {
+            std::ptr::copy_nonoverlapping(1f64.to_le_bytes().as_ptr(), op.add(i * 8), 8);
+        }
+        let be = f64::from_le_bytes(beta[..8].try_into().unwrap());
+        if ldc == m {
+            return gemv_launch(mn, ns, 1f64, p.0, 1, mn, 0, ones.0, 1, 0, be, c, 1, 0, 1);
+        }
+        let y = Tmp::new(mn as u64 * 8)?;
+        gemv_launch(mn, ns, 1f64, p.0, 1, mn, 0, ones.0, 1, 0, 0f64, y.0, 1, 0, 1)?;
+        return geam_launch(m, n, 0, 1f64, y.0, 0, 1, m, 0, 0, be, c, 0, 1, ldc, c, 0, 1, ldc);
+    }
     gemm_generic(name, &g, m, n, k, &alpha, &beta, 0, 0, 0)
 }
 

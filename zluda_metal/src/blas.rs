@@ -361,6 +361,29 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
         return Ok(());
     }
     let big = |v: i64| v > i32::MAX as i64 || v < i32::MIN as i64;
+    // evenly spaced pointer arrays (C blocks not overlapping): the strided-batched paths, one launch
+    // (ZLUDA_BLAS_UNIFORM=0 disables)
+    // (only where the pointer-array paths lose: one GEMM per batch for unaligned matrix-kernel shapes with beta, or
+    // gemm_tiny's shapes; aligned ones stay on the pointer-array matrix kernel: 48^3 x64 10.1 against 22.6 us)
+    let beta_nz0 = beta.iter().any(|&x| x != 0) && !(beta.len() == 4 && f32::from_le_bytes(beta[..4].try_into().unwrap()) == 0.0);
+    let mma_name = matches!(name, "sgemm" | "gemm_f16_f32" | "gemm_bf16_f32" | "gemm_f16_f16" | "gemm_bf16_bf16");
+    let loops = mma_name && m >= 16 && n >= 16 && k >= 8 && (m % 16 != 0 || n % 16 != 0) && beta_nz0;
+    let tiny = matches!(name, "sgemm" | "dgemm") && (m < 16 || n < 16) && m as i64 * n as i64 * k as i64 <= TINY_WORK;
+    if let Some([pa, pb, pc]) = parr.filter(|_| batch > 1 && (loops || tiny) && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0")) {
+        let (ab, cb): (u64, u64) = match name {
+            "sgemm" => (4, 4),
+            "dgemm" => (8, 8),
+            "gemm_f16_f32" | "gemm_bf16_f32" => (2, 4),
+            _ => (2, 2),
+        };
+        if let (Some((a0, ua)), Some((b0, ub)), Some((c0, uc))) = (uniform(pa as _, batch, ab, 0)?, uniform(pb as _, batch, ab, 0)?,
+                                                                   uniform(pc as _, batch, cb, ldc as i64 * n as i64)?) {
+            let fits = |v: i64| !big(v.saturating_mul(batch as i64)) && v.unsigned_abs() <= (i32::MAX / 2) as u64;
+            if fits(ua) && fits(ub) && fits(uc) {
+                return gemm_launch_p(name, ta, tb, m, n, k, alpha, a0, lda, ua, b0, ldb, ub, beta, c0, ldc, uc, batch, None);
+            }
+        }
+    }
     if big(sa) || big(sb) || big(sc) || big(sc * batch as i64) || big(ldc as i64 * n as i64) {
         return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
     }

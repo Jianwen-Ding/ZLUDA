@@ -982,6 +982,39 @@ for name, dt, m, n, k in (("S", np.float32, 32, 48, 16), ("S", np.float32, 13, 7
         return e, (2e-3 if dt == np.float16 else tol(dt, k))
 
 
+for name, dt, m, n, k in (("S", np.float32, 20, 9, 11), ("D", np.float64, 33, 40, 17), ("Ex", np.float16, 33, 40, 24),
+                          ("S", np.float32, 48, 32, 16)):
+    @case
+    def gemm_batched_uniform(b, name=name, dt=dt, m=m, n=n, k=k):
+        """gemmBatched with the matrices in one buffer: in order and reversed (the strided-batched paths, one
+        launch), shuffled (pointer arrays); beta 0.5"""
+        batch, lda, ldc = 4, m + 1, m + 2
+        A = rng.standard_normal((batch, k, lda)).astype(dt)
+        B = rng.standard_normal((batch, n, k)).astype(dt)
+        C = rng.standard_normal((batch, n, ldc)).astype(dt)
+        pa, _ = b.dev(A)
+        pb, _ = b.dev(B)
+        sz = np.dtype(dt).itemsize
+        e = 0.0
+        for order in (range(batch), range(batch)[::-1], (2, 0, 3, 1)):
+            pc, c0 = b.dev(C)
+            arr = lambda base, stride: b.dev(np.array([base + q * stride * sz for q in order], np.uint64))[0]
+            xa, xb, xc = arr(pa, k * lda), arr(pb, n * k), arr(pc, n * ldc)
+            if name == "Ex":
+                al, be = ptr(1.0, ctypes.c_float), ptr(0.5, ctypes.c_float)
+                b.call("cublasGemmBatchedEx", b.h, N, N, m, n, k, al[0], c_void_p(xa), 2, lda, c_void_p(xb), 2, k, be[0],
+                       c_void_p(xc), 2, ldc, batch, 68, 0)
+            else:
+                al, be = ptr(1.0, ctype(dt)), ptr(0.5, ctype(dt))
+                b.call("cublas%sgemmBatched" % name, b.h, N, N, m, n, k, al[0], c_void_p(xa), lda, c_void_p(xb), k, be[0],
+                       c_void_p(xc), ldc, batch)
+            want = c0.astype(np.float64).copy()
+            for q in range(batch):
+                want[q, :, :m] = (A[q].astype(np.float64)[:, :m].T @ B[q].astype(np.float64).T + 0.5 * want[q, :, :m].T).T
+            e = max(e, rel(b.get(pc, c0), want))
+        return e, (2e-3 if dt == np.float16 else tol(dt, k))
+
+
 @case
 def hgemm(b):
     m, n, k = 50, 30, 64

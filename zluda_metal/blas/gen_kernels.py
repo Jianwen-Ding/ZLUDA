@@ -344,7 +344,7 @@ def gemm(name, ta, tb, tc, tacc, T=4):
 BIG = "1073741824"  # static size of the pointer arguments a reinterpret_cast reads (bare pointers: the size is not used)
 
 
-def gemm_mma(name, ta, rb=2, qb=2, edge=False):
+def gemm_mma(name, ta, rb=2, qb=2, edge=False, ct="f32"):
     """The SIMD-group matrix GEMM (air.simdgroup_matrix_*, AGX's 8 x 8 matrix multiply): C (f32) = alpha op(A)
     op(B) + beta C for m a multiple of 8 rb, n of 8 qb and k of 8 (src/blas.rs chooses it). One SIMD group (the
     threadgroup) computes an 8 rb x 8 qb tile of C as rb x qb 8 x 8 accumulators over k in steps of 8. Matrices
@@ -355,13 +355,14 @@ def gemm_mma(name, ta, rb=2, qb=2, edge=False):
     overlap: with %sepc != 0 beta C is read from a separate C_in (%ci_in, %cio, %ldcin, %scin), which no block
     writes (src/blas.rs copies C there when beta != 0 and tiles overlap)."""
     mt = "memref<?x?x{t}, strided<[?, ?], offset: ?>, 1>"
-    am, cm = mt.format(t=ta), mt.format(t="f32")
+    am, cm = mt.format(t=ta), mt.format(t=ct)
+    cv = "vector<64x%s>" % ct
     dm = "memref<16x8xf32, strided<[8, 1]>, 1>"
     v = "vector<64x%s>" % ta
     mmt = v + ", vector<64xf32>" if ta != "f32" else "vector<64xf32>"
     f = "vector<64xf32>"
     w = []
-    w.append("""    gpu.func @{n}(%m: i32, %n: i32, %k: i32, %diag: memref<128xf32, 1>, %a_in: memref<{big}x{ta}, 1>, %ao: i32, %ars: i32, %acs: i32, %sa: i32, %b_in: memref<{big}x{ta}, 1>, %bo: i32, %brs: i32, %bcs: i32, %sb: i32, %bnz: i32, %c_in: memref<{big}xf32, 1>, %co: i32, %ldc: i32, %sc: i32, %pa: memref<?xi64, 1>, %pb: memref<?xi64, 1>, %pc: memref<?xi64, 1>, %parr: i32, %ci_in: memref<{big}xf32, 1>, %cio: i32, %ldcin: i32, %scin: i32, %sepc: i32) kernel {{
+    w.append("""    gpu.func @{n}(%m: i32, %n: i32, %k: i32, %diag: memref<128xf32, 1>, %a_in: memref<{big}x{ta}, 1>, %ao: i32, %ars: i32, %acs: i32, %sa: i32, %b_in: memref<{big}x{ta}, 1>, %bo: i32, %brs: i32, %bcs: i32, %sb: i32, %bnz: i32, %c_in: memref<{big}x{ct}, 1>, %co: i32, %ldc: i32, %sc: i32, %pa: memref<?xi64, 1>, %pb: memref<?xi64, 1>, %pc: memref<?xi64, 1>, %parr: i32, %ci_in: memref<{big}x{ct}, 1>, %cio: i32, %ldcin: i32, %scin: i32, %sepc: i32) kernel {{
 {parr}
       %bx = gpu.block_id x
       %by = gpu.block_id y
@@ -393,14 +394,14 @@ def gemm_mma(name, ta, rb=2, qb=2, edge=False):
       %ldci = arith.index_cast %ldc : i32 to index
       %A = memref.reinterpret_cast %a to offset: [%abi], sizes: [%mi, %ki], strides: [%arsi, %acsi] : memref<{big}x{ta}, 1> to {am}
       %B = memref.reinterpret_cast %b to offset: [%bbi], sizes: [%ki, %ni], strides: [%brsi, %bcsi] : memref<{big}x{ta}, 1> to {am}
-      %C = memref.reinterpret_cast %c to offset: [%cbi], sizes: [%mi, %ni], strides: [%c1, %ldci] : memref<{big}xf32, 1> to {cm}
+      %C = memref.reinterpret_cast %c to offset: [%cbi], sizes: [%mi, %ni], strides: [%c1, %ldci] : memref<{big}x{ct}, 1> to {cm}
       %mt = arith.subi %mi, %th : index
       %nt = arith.subi %ni, %tw : index
       %D = memref.reinterpret_cast %diag to offset: [0], sizes: [16, 8], strides: [8, 1] : memref<128xf32, 1> to {dm}
       %zf = arith.constant 0.0 : f32
       %z = air.simdgroup_matrix_fill %zf : {f}""".format(n=name, ta=ta, big=BIG, am=am, cm=cm, dm=dm, f=f,
-                                                         parr=parr([("a", "memref<%sx%s, 1>" % (BIG, ta)), ("b", "memref<%sx%s, 1>" % (BIG, ta)), ("c", "memref<%sxf32, 1>" % BIG)]),
-                                                         th=8 * rb, tw=8 * qb))
+                                                         parr=parr([("a", "memref<%sx%s, 1>" % (BIG, ta)), ("b", "memref<%sx%s, 1>" % (BIG, ta)), ("c", "memref<%sx%s, 1>" % (BIG, ct))]),
+                                                         th=8 * rb, tw=8 * qb, ct=ct))
     for r in range(rb):
         w.append("      %%ro%d = arith.constant %d : index\n      %%i%d = arith.addi %%i1, %%ro%d : index" % (r, 8 * r, r + 1, r) if r else ("      %i1 = arith.minui %i0, %mt : index" if edge else "      %i1 = arith.addi %i0, %c0 : index"))
     for q in range(qb):
@@ -419,12 +420,20 @@ def gemm_mma(name, ta, rb=2, qb=2, edge=False):
       %db = air.simdgroup_matrix_load %D[%c8, %c0] : {dm} -> {f}
       %c0i = arith.constant 0 : i32
       %withc = arith.cmpi ne, %bnz, %c0i : i32""".format(dm=dm, f=f))
+    def store(v, r, q):
+        """the f32 accumulator v stored at block (r, q) of C, rounded to C's type"""
+        if ct == "f32":
+            return "        air.simdgroup_matrix_store %s, %%C[%%i%d, %%j%d] : %s -> %s" % (v, r + 1, q + 1, f, cm)
+        h = v.replace("%", "%h_")
+        return ("        %s = arith.truncf %s : %s to %s\n" % (h, v, f, cv) +
+                "        air.simdgroup_matrix_store %s, %%C[%%i%d, %%j%d] : %s -> %s" % (h, r + 1, q + 1, cv, cm))
+
     for withc in (True, False):
         w.append(("      scf.if %withc {" + ("\n" + """      %zsci = arith.muli %bzi, %scin : i32
       %cib = arith.addi %cio, %zsci : i32
       %cibi = arith.index_cast %cib : i32 to index
       %ldcini = arith.index_cast %ldcin : i32 to index
-      %CI = memref.reinterpret_cast %ci_in to offset: [%cibi], sizes: [%mi, %ni], strides: [%c1, %ldcini] : memref<{big}xf32, 1> to {cm}
+      %CI = memref.reinterpret_cast %ci_in to offset: [%cibi], sizes: [%mi, %ni], strides: [%c1, %ldcini] : memref<{big}x{ct}, 1> to {cm}
       %c0s = arith.constant 0 : i32
       %sep = arith.cmpi ne, %sepc, %c0s : i32
       %CL = scf.if %sep -> ({cm}) {{
@@ -432,17 +441,19 @@ def gemm_mma(name, ta, rb=2, qb=2, edge=False):
       }} else {{
         scf.yield %C : {cm}
       }}
-""".format(big=BIG, cm=cm).replace("      ", "        ").rstrip("\n") if edge else "")) if withc else "      } else {")
+""".format(big=BIG, cm=cm, ct=ct).replace("      ", "        ").rstrip("\n") if edge else "")) if withc else "      } else {")
         for idx, (r, q) in enumerate(tiles):
             t = "%d_%d" % (r, q)
             sfx = "c" if withc else "n"
             w.append("        %%x%s%s = air.simdgroup_matrix_multiply_accumulate %%r#%d, %%da, %%z : %s" % (t, sfx, idx, f))
             if withc:
-                w.append("        %%o%s = air.simdgroup_matrix_load %%%s[%%i%d, %%j%d] : %s -> %s" % (t, "CL" if edge else "C", r + 1, q + 1, cm, f))
+                w.append("        %%o%s%s = air.simdgroup_matrix_load %%%s[%%i%d, %%j%d] : %s -> %s" % (t, "h" if ct != "f32" else "", "CL" if edge else "C", r + 1, q + 1, cm, cv))
+                if ct != "f32":
+                    w.append("        %%o%s = arith.extf %%o%sh : %s to %s" % (t, t, cv, f))
                 w.append("        %%y%s = air.simdgroup_matrix_multiply_accumulate %%o%s, %%db, %%x%sc : %s" % (t, t, t, f))
-                w.append("        air.simdgroup_matrix_store %%y%s, %%C[%%i%d, %%j%d] : %s -> %s" % (t, r + 1, q + 1, f, cm))
+                w.append(store("%%y%s" % t, r, q))
             else:
-                w.append("        air.simdgroup_matrix_store %%x%sn, %%C[%%i%d, %%j%d] : %s -> %s" % (t, r + 1, q + 1, f, cm))
+                w.append(store("%%x%sn" % t, r, q))
     w.append("      }\n      gpu.return\n    }\n")
     return "\n".join(w)
 
@@ -1468,6 +1479,11 @@ def main():
         out.append(gemm_mma("gemm_mma32_%s" % a, a, 4, 4))
         out.append(gemm_mma("gemm_mma_edge_%s" % a, a, edge=True))
         out.append(gemm_mma("gemm_mma32_edge_%s" % a, a, 4, 4, edge=True))
+        if a != "f32":
+            # C in the operands' type (f16 / bf16): converted in the kernel
+            for e in ("", "edge_"):
+                out.append(gemm_mma("gemm_mma_%s%s_c%s" % (e, a, a), a, edge=bool(e), ct=a))
+                out.append(gemm_mma("gemm_mma32_%s%s_c%s" % (e, a, a), a, 4, 4, edge=bool(e), ct=a))
     for t in ("f32", "f64", "f16", "bf16"):
         out.append(lt_epilogue(t))
     out.append(ftr())

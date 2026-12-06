@@ -466,30 +466,18 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
     let (al, be) = (f32::from_le_bytes(alpha[..4].try_into().unwrap()), f32::from_le_bytes(beta[..4].try_into().unwrap()));
     let per = elems(m, n)?;
     elems(per, batch)?;
-    // C written: in place, or an f32 copy of an f16 / bf16 C (m x n)
-    let ct = match half {
-        Some(_) => Some(Tmp::new(per as u64 * batch as u64 * 4)?),
-        None => None,
-    };
-    let (pc, pldc, psc) = match &ct {
-        Some(t) => (t.0, m, per as i64),
-        None => (g.c, g.ldc, g.sc),
-    };
-    // C read (beta != 0): the written C itself where no tiles overlap (an f16 / bf16 C converted into its f32
-    // copy first), else a copy that no tile writes
+    // C read and written in place, in its own type (an f16 / bf16 C converted in the kernel); where tiles overlap
+    // and beta != 0, beta C is read from a copy that no tile writes
     let sep = be != 0.0 && overlap;
-    let ci = if sep { Some(Tmp::new(per as u64 * batch as u64 * 4)?) } else { None };
-    if be != 0.0 {
-        let (dst, dld, ds) = match &ci {
-            Some(t) => (t.0, m, per),
-            None => (pc, pldc, psc as i32),
-        };
-        match half {
-            Some(h) => cvt_launch(&format!("cvt_{h}_f32"), m, n, g.c, g.ldc, g.sc as i32, dst, dld, ds, batch)?,
-            None if ci.is_some() => pad_launch("pad_f32", m, n, m, n, g.c, 1, g.ldc, g.sc as i32, dst, dld, ds, batch)?,
-            None => {}
-        }
-    }
+    let csz = if half.is_some() { 2 } else { 4 };
+    let ci = if sep {
+        let t = Tmp::new(per as u64 * batch as u64 * csz)?;
+        pad_launch(&format!("pad_{}", half.unwrap_or("f32")), m, n, m, n, g.c, 1, g.ldc, g.sc as i32, t.0, m, per, batch)?;
+        Some(t)
+    } else {
+        None
+    };
+    let (pc, pldc, psc) = (g.c, g.ldc, g.sc);
     let (pci, sepc) = match &ci {
         Some(t) => (t.0, 1),
         None => (pc, 0),
@@ -509,6 +497,10 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
         Some(base) if overlap => format!("{base}edge_{at}"),
         _ => mk,
     };
+    let mk = match half {
+        Some(h) => format!("{mk}_c{h}"),
+        None => mk,
+    };
     let [x0, x1, x2, x3] = g.parr_args();
     launch(&mk, [(round_up(m, tile) / tile) as u32, (round_up(n, tile) / tile) as u32, batch as u32], [32, 1, 1], &[
         i32v(m), i32v(n), i32v(kp), Arg::Addr(d.0), Arg::Addr(pa), i32v(0), i32v(pars), i32v(pacs), i32v(psa as i32),
@@ -516,9 +508,6 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
         i32v(0), i32v(pldc), i32v(psc as i32), x0, x1, x2, x3, Arg::Addr(pci), i32v(0), i32v(if sep { m } else { pldc }),
         i32v(if sep { per } else { psc as i32 }), i32v(sepc),
     ])?;
-    if let (Some(t), Some(h)) = (&ct, half) {
-        cvt_launch(&format!("cvt_f32_{h}"), m, n, t.0, m, per, g.c, g.ldc, g.sc as i32, batch)?;
-    }
     Ok(())
 }
 

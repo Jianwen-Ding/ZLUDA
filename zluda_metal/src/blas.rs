@@ -960,6 +960,33 @@ unsafe fn gemv_launch<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32, cs:
     if big(sa) || big(sx) || big(sy) || big(sa * batch as i64) {
         return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
     }
+    // split the columns: few rows of a long dot product (a SIMD group per row leaves the cores idle) run as a
+    // batch of S column chunks, their partial y the columns of a scratch matrix P (a last one for the remaining
+    // columns), then y = P ones + beta y, itself a small GEMV (ZLUDA_BLAS_GEMV_SPLIT=0 disables)
+    let esz = std::mem::size_of::<T>() as u64;
+    if batch == 1 && incx > 0 && (cs == 1 || rows < 64) && rows < 1024 && cols >= 8192
+        && std::env::var("ZLUDA_BLAS_GEMV_SPLIT").as_deref() != Ok("0")
+    {
+        let s = (2048 / rows).clamp(2, (cols / 1024).min(256));
+        let chunk = cols / s;
+        let rem = cols - s * chunk;
+        let ncol = s + (rem > 0) as i32;
+        let p = Tmp::new(rows as u64 * ncol as u64 * esz)?;
+        gemv_launch(rows, chunk, al, a, rs, cs, chunk as i64 * cs as i64, x, incx, chunk as i64 * incx as i64, T::default(),
+                    p.0, 1, rows as i64, s)?;
+        if rem > 0 {
+            let off = s as u64 * chunk as u64;
+            gemv_launch(rows, rem, al, a + off * cs as u64 * esz, rs, cs, 0, x + off * incx as u64 * esz, incx, 0,
+                        T::default(), p.0 + s as u64 * rows as u64 * esz, 1, 0, 1)?;
+        }
+        let ones = Tmp::new(ncol as u64 * esz)?;
+        let (op, _) = agx::host_pointer(ones.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        let one = T::from_f64(1.0).bytes();
+        for i in 0..ncol as usize {
+            std::ptr::copy_nonoverlapping(one.as_ptr(), op.add(i * one.len()), one.len());
+        }
+        return gemv_launch(rows, ncol, T::from_f64(1.0), p.0, 1, rows, 0, ones.0, 1, 0, be, y, incy, 0, 1);
+    }
     let (xo, xi) = vec_of(cols, incx);
     let (yo, yi) = vec_of(rows, incy);
     // a SIMD group per row where rows are contiguous or few, else 32 rows (lanes) by 8 column groups per block

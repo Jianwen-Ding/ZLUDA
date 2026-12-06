@@ -1156,6 +1156,12 @@ GPU's holds what ran before; this costs every launch, so it is not for applicati
 `ptx/tools/agx_air_roundtrip_zoc.py` stands in for `zoc --target air` in the checks and compiles the AGX code from
 `NAME.portable.air`, failing if the object differs.
 
+`ptx/tools/air_route_perf.py` measures the routes through AIR against the module compiled directly: the time of each
+stage of `zoc --target air` (`ZLUDA_AIR_TIMINGS`) and of writing the device's `.air` (`llc -mtriple=air -filetype=obj
+-air-output=air`), and, for `NAME.portable.air`, `NAME.air` and the device's `.air` read back by `opt -O3` and `llc
+-mtriple=agx`, the time and whether the AGX code is the direct route's (instructions per kernel when not);
+`--summarize` totals a results file.
+
 `agx_bench_kernel MODULE KERNEL --grid ... --block ... ARG...` times one kernel the way an application keeps the GPU
 busy (launches queued back to back between two events) and prints a hash of each buffer afterwards, so that two builds
 of a kernel, for example an edited and reassembled `.asm`, can be checked to compute the same.

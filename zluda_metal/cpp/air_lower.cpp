@@ -2326,6 +2326,12 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         info.dynSmemParamOffset = offset;
         offset += 4;
     }
+    // The buffer's size is its air.arg_type_size (below): llvm-air2agx passes a constant buffer that the kernel only
+    // loads from within that size by reference, its bytes in uniform registers, and the AGX launcher (src/agx.rs)
+    // puts the bytes of a by-reference argument there. A kind-0 argument of 8 bytes there is a buffer's address, so
+    // an 8-byte block is padded to 16.
+    if (offset == 8)
+        offset = 16;
     info.paramsSize = offset;
 
     // Does the kernel use dynamic shared memory?
@@ -2571,9 +2577,9 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     std::vector<Metadata *> argMd;
     argMd.push_back(MDNode::get(
         c, {mdi(c, 0), mds(c, "air.buffer"), mds(c, "air.location_index"), mdi(c, 0), mdi(c, 1), mds(c, "air.read"),
-            mds(c, "air.address_space"), mdi(c, air::Constant), mds(c, "air.arg_type_size"), mdi(c, 1),
-            mds(c, "air.arg_type_align_size"), mdi(c, 1), mds(c, "air.arg_type_name"), mds(c, "uchar"),
-            mds(c, "air.arg_name"), mds(c, "zluda_params")}));
+            mds(c, "air.address_space"), mdi(c, air::Constant), mds(c, "air.arg_type_size"),
+            mdi(c, (uint32_t)std::max<uint64_t>(info.paramsSize, 1)), mds(c, "air.arg_type_align_size"), mdi(c, 1),
+            mds(c, "air.arg_type_name"), mds(c, "zluda_params_t"), mds(c, "air.arg_name"), mds(c, "zluda_params")}));
     const char *builtinMd[] = {"air.thread_position_in_threadgroup", "air.threadgroup_position_in_grid",
                                "air.threads_per_threadgroup", "air.threadgroups_per_grid"};
     for (unsigned i = 0; i < 4; i++)

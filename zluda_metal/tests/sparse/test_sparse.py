@@ -162,7 +162,7 @@ for dt in (np.float32, np.float64):
                         s.l.cusparseDestroySpMat(d)
                         return e, tol(dt)
 
-    for (m, n, dens) in SHAPES[1:4]:
+    for (m, n, dens) in SHAPES[1:4] + ((8, 20000, 0.4),):
         for fmt in ("csr", "csc", "coo"):
             for opa in (0, 1):
                 for opb in (0, 1):

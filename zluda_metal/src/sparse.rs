@@ -443,6 +443,44 @@ unsafe fn spmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void
         None
     };
     let (bv, brs, bcs) = tb.as_ref().map_or((b.values, brs, bcs), |t| (t.0, bn, 1));
+    let cf = std::env::var("ZLUDA_SPMM_CF").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
+    let csrmm = |rows: i64, al: &[u8], be: &[u8], rowptr: u64, colind: u64, vals: u64, perm: u64, usep: bool, base: i64,
+                 bv: u64, brs: i64, bcs: i64, cv: u64, crs: i64, ccs: i64| {
+        launch(&format!("{p}csrmm"), (rows * cn) as u64, &[
+            i32v(rows), i32v(cn), Arg::Value(al.to_vec()), Arg::Value(be.to_vec()), Arg::Addr(rowptr), Arg::Addr(colind),
+            Arg::Addr(vals), Arg::Addr(perm), i32v(usep as i64), i32v(base), Arg::Addr(bv), i32v(brs), i32v(bcs),
+            Arg::Addr(cv), i32v(crs), i32v(ccs), i32v(cf),
+        ])
+    };
+    // few long rows and few columns (a thread per element of C): rows cut into S virtual rows into a row-major
+    // scratch P (beta 0), then C = (P summed by S) + beta C as a CSR of ones over P (ZLUDA_SPMV_SPLIT=0 disables)
+    let avg = a.nnz / v.rows.max(1);
+    if v.rows * cn < 4096 && avg >= 2048 && std::env::var("ZLUDA_SPMV_SPLIT").as_deref() != Ok("0") {
+        let s_ = (8192 / (v.rows * cn)).clamp(2, avg / 256);
+        let ptr = read_idx(v.rowptr, v.rows + 1, INDEX_32I)?;
+        let mut vr = Vec::with_capacity((v.rows * s_ + 1) as usize);
+        for r in 0..v.rows as usize {
+            let (b0, e0) = (ptr[r], ptr[r + 1]);
+            for q in 0..s_ {
+                vr.push((b0 + (e0 - b0) * q / s_) as i32);
+            }
+        }
+        vr.push(ptr[v.rows as usize] as i32);
+        let vrp = Tmp::from_i32(&vr)?;
+        let np = v.rows * s_;
+        let pbuf = Tmp::new((np * cn) as u64 * e)?;
+        let (zero, one) = if e == 4 { (vec![0u8; 4], 1f32.to_le_bytes().to_vec()) } else { (vec![0u8; 8], 1f64.to_le_bytes().to_vec()) };
+        csrmm(np, &al, &zero, vrp.0, v.colind, a.vals, v.perm, v.usep, v.base, bv, brs, bcs, pbuf.0, cn, 1)?;
+        let srp: Vec<i32> = (0..=v.rows).map(|r| (r * s_) as i32).collect();
+        let sci: Vec<i32> = (0..np as i32).collect();
+        let ones: Vec<i32> = if e == 4 {
+            vec![1f32.to_bits() as i32; np as usize]
+        } else {
+            (0..np).flat_map(|_| [0i32, (1f64.to_bits() >> 32) as i32]).collect()
+        };
+        let (srp, sci, ones) = (Tmp::from_i32(&srp)?, Tmp::from_i32(&sci)?, Tmp::from_i32(&ones)?);
+        return csrmm(v.rows, &one, &be, srp.0, sci.0, ones.0, srp.0, false, 0, pbuf.0, cn, 1, c.values, crs, ccs);
+    }
     launch(&format!("{p}csrmm"), (v.rows * cn) as u64, &[
         i32v(v.rows), i32v(cn), Arg::Value(al), Arg::Value(be), Arg::Addr(v.rowptr), Arg::Addr(v.colind),
         Arg::Addr(a.vals), Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(bv), i32v(brs),

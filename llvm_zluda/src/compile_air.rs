@@ -437,17 +437,15 @@ pub fn compile_air(
                                     if let Some(pipeline) = per_kernel_pipeline {
                                         run(&one, pipeline, &agx, &PassBuilderOptions::new())?;
                                     }
-                                    let mut asm = Vec::new();
                                     if want_asm {
-                                        asm = agx
-                                            .emit_to_memory_buffer(&one.clone(), LLVMCodeGenFileType::LLVMAssemblyFile)?
-                                            .to_vec();
+                                        let (object, asm) = assembly_and_object(&agx, one)?;
                                         kdiagnostics.check()?;
+                                        return Ok((object, asm));
                                     }
                                     let object =
                                         agx.emit_to_memory_buffer(&one, LLVMCodeGenFileType::LLVMObjectFile)?.to_vec();
                                     kdiagnostics.check()?;
-                                    Ok((object, asm))
+                                    Ok((object, Vec::new()))
                                 };
                                 let result = one_kernel();
                                 if timings {
@@ -485,16 +483,19 @@ pub fn compile_air(
                 run(&linked, pipeline, &agx, &options)?;
                 stage("the AGX pipeline");
             }
-            if let Some(hook) = text_hook {
+            let object = if let Some(hook) = text_hook {
                 stage("(writing the IR files)");
-                let asm = agx.emit_to_memory_buffer(&linked.clone(), LLVMCodeGenFileType::LLVMAssemblyFile)?.to_vec();
+                let (object, asm) = assembly_and_object(&agx, linked)?;
                 diagnostics.check()?;
                 hook(&asm, String::from("asm"));
-                stage("AGX assembly");
-            }
-            let object = agx.emit_to_memory_buffer(&linked, LLVMCodeGenFileType::LLVMObjectFile)?.to_vec();
-            stage("AGX object");
-            diagnostics.check()?;
+                stage("AGX assembly and object");
+                object
+            } else {
+                let object = agx.emit_to_memory_buffer(&linked, LLVMCodeGenFileType::LLVMObjectFile)?.to_vec();
+                stage("AGX object");
+                diagnostics.check()?;
+                object
+            };
             // (calls left to relocations, -agx-call-relocations: resolved as the per-kernel objects' are)
             let object = if crate::agx_merge::has_call_relocations(&object) {
                 crate::agx_merge::merge(&[object])?
@@ -598,6 +599,33 @@ fn metal_air(
         }
     }
     Ok((metal_air, metal_globals))
+}
+
+/// The AGX assembly listing of `module` and its object, generating the code once: the listing, assembled with the
+/// target's assembler, is the object that emitting it from `module` makes (byte for byte on the PTX-formalization
+/// programs), and it now describes that object (generated from a copy of the module before, its code could differ
+/// from the object's: a copy has another use-list order). When the listing does not assemble (an LLVM whose assembler
+/// does not take an instruction the code generator writes), the object is generated again from a copy taken before
+/// (code generation changes the module it runs on). ZLUDA_AGX_ASSEMBLE_LISTING=0: generated twice, as before.
+fn assembly_and_object(agx: &TargetMachine, module: Module) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if std::env::var("ZLUDA_AGX_ASSEMBLE_LISTING").is_ok_and(|v| v == "0") {
+        let asm = agx.emit_to_memory_buffer(&module.clone(), LLVMCodeGenFileType::LLVMAssemblyFile)?.to_vec();
+        let object = agx.emit_to_memory_buffer(&module, LLVMCodeGenFileType::LLVMObjectFile)?.to_vec();
+        return Ok((object, asm));
+    }
+    let copy = module.clone();
+    let asm = agx.emit_to_memory_buffer(&module, LLVMCodeGenFileType::LLVMAssemblyFile)?.to_vec();
+    drop(module);
+    match agx.assemble(&asm) {
+        Ok(object) => Ok((object.to_vec(), asm)),
+        Err(e) => {
+            if std::env::var_os("ZLUDA_AIR_TIMINGS").is_some() {
+                eprintln!("[zluda air] the AGX listing did not assemble, generating the object again: {e}");
+            }
+            let object = agx.emit_to_memory_buffer(&copy, LLVMCodeGenFileType::LLVMObjectFile)?.to_vec();
+            Ok((object, asm))
+        }
+    }
 }
 
 thread_local! {

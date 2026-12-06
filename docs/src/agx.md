@@ -64,10 +64,18 @@ whole-module O3.
 `agx-g15d` for M3 Ultra; an `agx-` architecture implies `--target air`).
 `zoc` writes the translated LLVM IR (`.ll`), the IR linked with the helper
 functions and optimized (`.linked.ll`, `.opt.ll`), the assembly (`.asm`) and
-an ELF object (`.o`) with each kernel's machine code in `.text`.
-`zoc --object-only` writes the object alone, skipping the IR text and the
-second code generation of the assembly; `zluda_agx` compiles that way (the
-object's `.agx.kernels` records describe its kernels). `zoc --serve` compiles
+an ELF object (`.o`) with each kernel's machine code in `.text`. The code is
+generated once for both: the object is the assembly, assembled by the AGX
+backend's assembler, byte for byte the object that emitting it directly makes
+(on the 695 PTX-formalization programs and simulator probes without
+nvcc-generated PTX: zoc 23% faster in all, and the listing is the object's
+code, where a second code generation from a copy of the module gave 12 of them
+listings with other register choices). If the listing does not assemble (an
+LLVM whose assembler lacks an instruction the code generator writes), the
+object is generated again; `ZLUDA_AGX_ASSEMBLE_LISTING=0` always generates it
+twice, as before. `zoc --object-only` writes the object alone, skipping the IR
+text and the assembly; `zluda_agx` compiles that way (the object's
+`.agx.kernels` records describe its kernels). `zoc --serve` compiles
 requests from stdin in one process (the protocol is in `compiler/src/main.rs`),
 with the same output as one `zoc` per module.
 

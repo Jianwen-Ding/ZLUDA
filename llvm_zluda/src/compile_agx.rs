@@ -3,7 +3,7 @@
 
 use crate::utils::{Context, Message, Module};
 use crate::{
-    LLVMInitializeAGXAsmPrinter, LLVMInitializeAGXTarget, LLVMInitializeAGXTargetInfo,
+    LLVMInitializeAGXAsmParser, LLVMInitializeAGXAsmPrinter, LLVMInitializeAGXTarget, LLVMInitializeAGXTargetInfo,
     LLVMInitializeAGXTargetMC, LLVMZludaParseCommandLineOptions,
 };
 use llvm_sys::core::{
@@ -145,6 +145,8 @@ pub(crate) fn init_globals() -> Result<(), String> {
             unsafe { LLVMInitializeAGXTarget() };
             unsafe { LLVMInitializeAGXTargetMC() };
             unsafe { LLVMInitializeAGXAsmPrinter() };
+            // (the assembler: listings assembled into objects, compile_air::assembly_and_object)
+            unsafe { LLVMInitializeAGXAsmParser() };
             #[cfg(zluda_air)]
             unsafe {
                 crate::ffi::LLVMInitializeAIRTargetInfo();

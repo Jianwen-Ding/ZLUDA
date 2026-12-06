@@ -53,6 +53,23 @@
 #pragma GCC diagnostic pop
 
 #include <mutex>
+#include <llvm/MC/MCAsmBackend.h>
+#include <llvm/MC/MCAsmInfo.h>
+#include <llvm/MC/MCCodeEmitter.h>
+#include <llvm/MC/MCContext.h>
+#include <llvm/MC/MCInstrInfo.h>
+#include <llvm/MC/MCObjectFileInfo.h>
+#include <llvm/MC/MCObjectWriter.h>
+#include <llvm/MC/MCParser/MCAsmParser.h>
+#include <llvm/MC/MCParser/MCTargetAsmParser.h>
+#include <llvm/MC/MCRegisterInfo.h>
+#include <llvm/MC/MCStreamer.h>
+#include <llvm/MC/MCSubtargetInfo.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Target/TargetMachine.h>
+#include <llvm-c/TargetMachine.h>
+#include <cstring>
 
 #ifdef ZLUDA_WITH_LLD
 // Declare that we want to use the ELF driver
@@ -5070,6 +5087,62 @@ int LLVMZludaPromoteDynamicPrivateLoads(LLVMModuleRef M)
         }
     }
     return rewritten;
+}
+
+
+// The object of an assembly listing made by TM (LLVMTargetMachineEmitToMemoryBuffer, LLVMAssemblyFile): code generation
+// once for both, where emitting the object as well generated the code a second time. The assembler takes the listing's
+// directives (the AGX backend's kernel records included), so the object is the one emitting it would have made. 0 on
+// success; otherwise *error holds the assembler's messages (LLVMDisposeMessage).
+int LLVMZludaAssembleObject(LLVMTargetMachineRef TMRef, const char *Asm, size_t Size, LLVMMemoryBufferRef *Out,
+                            char **error)
+{
+    auto *TM = reinterpret_cast<llvm::TargetMachine *>(TMRef);
+    const llvm::Target &T = TM->getTarget();
+    const llvm::Triple &TT = TM->getTargetTriple();
+    std::string Messages;
+    llvm::raw_string_ostream MS(Messages);
+    llvm::SourceMgr SrcMgr;
+    SrcMgr.setDiagHandler([](const llvm::SMDiagnostic &D, void *Ctx)
+                          { D.print(nullptr, *static_cast<llvm::raw_ostream *>(Ctx)); },
+                          &MS);
+    SrcMgr.AddNewSourceBuffer(llvm::MemoryBuffer::getMemBufferCopy(llvm::StringRef(Asm, Size), "agx.s"), llvm::SMLoc());
+    const llvm::MCTargetOptions &MCOptions = TM->Options.MCOptions;
+    std::unique_ptr<llvm::MCSubtargetInfo> STI(
+        T.createMCSubtargetInfo(TT, TM->getTargetCPU(), TM->getTargetFeatureString()));
+    const llvm::MCAsmInfo &MAI = TM->getMCAsmInfo();
+    const llvm::MCRegisterInfo &MRI = TM->getMCRegisterInfo();
+    const llvm::MCInstrInfo &MCII = *TM->getMCInstrInfo();
+    llvm::MCContext Ctx(TT, MAI, MRI, *STI, &SrcMgr, &MCOptions);
+    std::unique_ptr<llvm::MCObjectFileInfo> MOFI(T.createMCObjectFileInfo(Ctx, /*PIC=*/false));
+    Ctx.setObjectFileInfo(MOFI.get());
+    llvm::SmallString<0> Buffer;
+    llvm::raw_svector_ostream OS(Buffer);
+    llvm::MCCodeEmitter *CE = T.createMCCodeEmitter(MCII, Ctx);
+    llvm::MCAsmBackend *MAB = T.createMCAsmBackend(*STI, MRI, MCOptions);
+    if (!CE || !MAB)
+    {
+        *error = strdup("the target cannot write objects from assembly");
+        return 1;
+    }
+    std::unique_ptr<llvm::MCStreamer> Str(T.createMCObjectStreamer(
+        TT, Ctx, std::unique_ptr<llvm::MCAsmBackend>(MAB), MAB->createObjectWriter(OS),
+        std::unique_ptr<llvm::MCCodeEmitter>(CE), *STI));
+    std::unique_ptr<llvm::MCAsmParser> Parser(llvm::createMCAsmParser(SrcMgr, Ctx, *Str, MAI));
+    std::unique_ptr<llvm::MCTargetAsmParser> TAP(T.createMCAsmParser(*STI, *Parser, MCII));
+    if (!TAP)
+    {
+        *error = strdup("the target has no assembler");
+        return 1;
+    }
+    Parser->setTargetParser(*TAP);
+    if (Parser->Run(false) || !Messages.empty())
+    {
+        *error = strdup(Messages.empty() ? "the listing did not assemble" : Messages.c_str());
+        return 1;
+    }
+    *Out = LLVMCreateMemoryBufferWithMemoryRangeCopy(Buffer.data(), Buffer.size(), "agx.o");
+    return 0;
 }
 
 LLVM_C_EXTERN_C_END

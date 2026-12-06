@@ -122,6 +122,15 @@ extern "C" {
 
     pub fn LLVMZludaAgxKeepGlobals(module: LLVMModuleRef);
 
+    /// The object of an assembly listing made by the target machine (see lib.cpp); 0 on success.
+    pub fn LLVMZludaAssembleObject(
+        tm: llvm_sys::target_machine::LLVMTargetMachineRef,
+        asm: *const std::ffi::c_char,
+        size: usize,
+        out: *mut llvm_sys::prelude::LLVMMemoryBufferRef,
+        error: *mut *mut std::ffi::c_char,
+    ) -> i32;
+
     pub fn LLVMZludaAgxLowerClusters(module: LLVMModuleRef, error: *mut *mut std::ffi::c_char) -> i32;
     pub fn LLVMZludaAgxSpillClusterShared(module: LLVMModuleRef, error: *mut *mut std::ffi::c_char) -> i32;
 
@@ -160,6 +169,7 @@ extern "C" {
     pub fn LLVMInitializeAGXTarget();
     pub fn LLVMInitializeAGXTargetMC();
     pub fn LLVMInitializeAGXAsmPrinter();
+    pub fn LLVMInitializeAGXAsmParser();
 }
 
 // The AIR target (not upstream either), for the experimental PTX -> AIR -> AGX path.

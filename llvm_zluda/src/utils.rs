@@ -275,6 +275,21 @@ impl TargetMachine {
         self.0
     }
 
+    /// The object of an assembly listing this target machine made (code generation once for both).
+    pub fn assemble(&self, asm: &[u8]) -> Result<MemoryBuffer, String> {
+        let mut buffer = ptr::null_mut();
+        let mut err = ptr::null_mut();
+        let status = unsafe {
+            crate::ffi::LLVMZludaAssembleObject(self.0, asm.as_ptr().cast(), asm.len(), &mut buffer, &mut err)
+        };
+        if status != 0 {
+            let message = Message(unsafe { CStr::from_ptr(err) });
+            Err(message.to_str().to_string())
+        } else {
+            Ok(MemoryBuffer(buffer))
+        }
+    }
+
     pub fn emit_to_memory_buffer(
         &self,
         module: &Module,

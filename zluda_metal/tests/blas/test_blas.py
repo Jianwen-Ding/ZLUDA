@@ -424,11 +424,10 @@ for dt in (np.float32, np.float64):
                 e = max(e, rel(b.get(py, y0), want))
             return e, tol(dt, n)
 
-        for trans in (N, T):
-            for diag in (0, 1):
+        for trans, diag, n, inc in ((N, 0, 57, -3), (N, 1, 57, -3), (T, 0, 57, -3), (T, 1, 57, -3), (N, 0, 150, 1), (T, 1, 150, 1)):
                 @case
-                def trmv_trsv(b, dt=dt, uplo=uplo, trans=trans, diag=diag):
-                    n, lda, k = 57, 60, 4
+                def trmv_trsv(b, dt=dt, uplo=uplo, trans=trans, diag=diag, n=n, inc=inc):
+                    lda, k = n + 3, 4
                     A, Am = colmajor(n, n, lda, dt)
                     A *= dt(2.0 / n)  # well conditioned, with the unit diagonal too
                     for i in range(n):
@@ -445,12 +444,12 @@ for dt in (np.float32, np.float64):
                         else:
                             store, lda_ = A, lda
                         op = Tm if trans == N else Tm.T
-                        x, ix, xv = vec(n, -3, dt)
+                        x, ix, xv = vec(n, inc, dt)
                         pa, _ = b.dev(store)
                         for nm in ("mv", "sv"):
                             px, x0 = b.dev(x)
                             args = (b.h, uplo, trans, diag, n) + ((k,) if kind == "tb" else ()) + (c_void_p(pa),) + \
-                                (() if kind == "tp" else (lda_,)) + (c_void_p(px), -3)
+                                (() if kind == "tp" else (lda_,)) + (c_void_p(px), inc)
                             b.call("cublas%s%s%s_v2" % (P(dt), kind, nm), *args)
                             want = x0.astype(np.float64).copy()
                             want[ix] = op @ xv if nm == "mv" else np.linalg.solve(op, xv)
@@ -521,11 +520,9 @@ for dt in (np.float32, np.float64):
                 want = 0.5 * (S_ @ Bm if side == LEFT else Bm @ S_) + 2.0 * Cm
                 return rel(b.get(pc, c0).astype(np.float64)[:n, :m].T, want), tol(dt, k)
 
-            for trans in (N, T):
-                for diag in (0, 1):
+            for trans, diag, m, n in ((N, 0, 33, 20), (N, 1, 33, 20), (T, 0, 33, 20), (T, 1, 33, 20), (N, 0, 200, 150), (T, 1, 200, 150)):
                     @case
-                    def trmm_trsm(b, dt=dt, side=side, uplo=uplo, trans=trans, diag=diag):
-                        m, n = 33, 20
+                    def trmm_trsm(b, dt=dt, side=side, uplo=uplo, trans=trans, diag=diag, m=m, n=n):
                         k = m if side == LEFT else n
                         A, Am = colmajor(k, k, k + 3, dt)
                         A *= dt(2.0 / k)

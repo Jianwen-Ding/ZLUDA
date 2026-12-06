@@ -1111,8 +1111,56 @@ unsafe fn trmv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int,
     gemv_launch(n, n, T::from_f64(1.0), t.0, rs, cs, 0, xc.0, 1, 0, T::default(), x as u64, incx, 0, 1)
 }
 
-/// The triangular solve kernel: nvec vectors (x + xo + v xb, increment xi) of n elements, M(i, j) = a[i rs + j cs]
+/// Triangular solves M X = alpha X of nvec vectors (x + xo + v xb, increment xi) of n elements, M(i, j) =
+/// a[i rs + j cs]. Long ones with the vectors' elements or the vectors contiguous are blocked: the kernel on each
+/// NB diagonal block, then a GEMM update of the remaining elements (beta alpha the first time, applying alpha to
+/// them once; ZLUDA_BLAS_TRSM_BLOCK=0 disables)
 unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, unit: bool, alpha: T, x: u64, xo: i32, xi: i32,
+                               xb: i32, nvec: i32) -> R {
+    const NB: i32 = 64;
+    // (f64: the emulated dgemm updates cost more than they save on many vectors: 256 x 256 803 -> 1127 us, 512 x 64
+    // 1933 -> 2025, but 512 x 4 2818 -> 2151)
+    let blocked = n >= 2 * NB && nvec >= 1 && (T::P != "d" || nvec <= 16) && (xi == 1 || xb == 1) && (rs == 1 || cs == 1)
+        && std::env::var("ZLUDA_BLAS_TRSM_BLOCK").as_deref() != Ok("0");
+    if !blocked {
+        return trsv_kernel(n, a, rs, cs, lower, unit, alpha, x, xo, xi, xb, nvec);
+    }
+    let esz = std::mem::size_of::<T>() as u64;
+    let el = |base: u64, off: i64| base.wrapping_add((off * esz as i64) as u64);
+    let name = format!("{}gemm", T::P);
+    let nblk = (n + NB - 1) / NB;
+    let x = el(x, xo as i64);
+    for q in 0..nblk {
+        // the q-th block solved: lower from the top, upper from the bottom
+        let (b0, b1) = if lower { (q * NB, ((q + 1) * NB).min(n)) } else { ((n - (q + 1) * NB).max(0), n - q * NB) };
+        let first = q == 0;
+        let al = if first { alpha } else { T::from_f64(1.0) };
+        let mrs = b0 as i64 * rs as i64 + b0 as i64 * cs as i64;
+        trsv_kernel(b1 - b0, el(a, mrs), rs, cs, lower, unit, al, el(x, b0 as i64 * xi as i64), 0, xi, xb, nvec)?;
+        let (r0, r1) = if lower { (b1, n) } else { (0, b0) };
+        if r1 <= r0 {
+            continue;
+        }
+        let (rl, kl) = (r1 - r0, b1 - b0);
+        let mblk = el(a, r0 as i64 * rs as i64 + b0 as i64 * cs as i64); // M(r0.., b0..)
+        let (xr, xk) = (el(x, r0 as i64 * xi as i64), el(x, b0 as i64 * xi as i64));
+        let (m1, be) = (T::from_f64(-1.0).bytes(), al.bytes());
+        if xi == 1 {
+            // X(r, v) -= M(r, j) X(j, v): C rl x nvec (ldc xb)
+            let (ta, lda) = if rs == 1 { (OP_N, cs) } else { (OP_T, rs) };
+            let ld = if nvec == 1 { n } else { xb }; // (one vector: any leading dimension)
+            gemm_launch(&name, ta, OP_N, rl, nvec, kl, m1, mblk, lda, 0, xk, ld, 0, be, xr, ld, 0, 1)?;
+        } else {
+            // X^T(v, r) -= X^T(v, j) M(r, j)^T: C nvec x rl (ldc xi)
+            let (tb, ldb) = if cs == 1 { (OP_N, rs) } else { (OP_T, cs) };
+            gemm_launch(&name, OP_N, tb, nvec, rl, kl, m1, xk, xi, 0, mblk, ldb, 0, be, xr, xi, 0, 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// The triangular solve kernel: nvec vectors (x + xo + v xb, increment xi) of n elements, M(i, j) = a[i rs + j cs]
+unsafe fn trsv_kernel<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, unit: bool, alpha: T, x: u64, xo: i32, xi: i32,
                                xb: i32, nvec: i32) -> R {
     if n <= 0 || nvec <= 0 {
         return Ok(());

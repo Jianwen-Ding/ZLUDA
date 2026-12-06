@@ -3,7 +3,7 @@
 //!
 //! The device code is MLIR (fft/gen_kernels.py, the GPU dialect) compiled by the LLVM fork's MLIR like cuBLAS's
 //! (src/blas.rs): GPU -> AIR -> an AGX object. A transform is a chain of mixed-radix Stockham passes
-//! (`{s,d}fft_bfly{2,4,8}`, one thread per butterfly, or `{s,d}fft_stage` for other radices; one launch per radix of each axis, axes last to first) over contiguous complex buffers, any
+//! (`{s,d}fft_bfly{2,3,4,5,7,8}`, one thread per butterfly, or `{s,d}fft_stage` for other radices; one launch per radix of each axis, axes last to first) over contiguous complex buffers, any
 //! length (radices 2, 3, 4, 5, 7, ... and any larger prime as one pass). The user's layout (cufftPlanMany's embed,
 //! stride and distance; real input or output; the half spectrum of R2C / C2R) is moved to and from that by
 //! `{s,d}fft_gather` / `{s,d}fft_scatter`, skipped when the data is already contiguous complex. Twiddle tables
@@ -398,9 +398,9 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
         let free = if cur == tmps[0].0 { tmps[1].0 } else { tmps[0].0 };
         let dst = if last && direct_out && odata != cur { odata } else { free };
         let tw = if tw == 0 { one.as_ref().map(|t| t.0).ok_or(CUFFT_INTERNAL_ERROR)? } else { tw };
-        // radix 2, 4 or 8: one thread per butterfly ({pre}fft_bfly{r}); others one thread per output
+        // radix 2, 3, 4, 5, 7 or 8: one thread per butterfly ({pre}fft_bfly{r}); others one thread per output
         let (name, threads) = match r {
-            2 | 4 | 8 => (format!("{pre}fft_bfly{r}"), total / r),
+            2 | 3 | 4 | 5 | 7 | 8 => (format!("{pre}fft_bfly{r}"), total / r),
             _ => (format!("{pre}fft_stage"), total),
         };
         launch(&name, threads as u64, &[

@@ -16,7 +16,7 @@ that and the user's layout. src/fft.rs launches them.
   with w[e] = exp(-2 pi i e / n) (the host's table, conjugated by sgn = -1 for the inverse transform): the twiddle
   of input q and the radix-r DFT in one factor. One thread per output; r is a runtime value (any radix), r = 1 with
   Ns = n is a copy.
-* {p}fft_bfly{2,4,8}: the same pass for radix 2, 4 or 8, one thread per butterfly (each input loaded once, the
+* {p}fft_bfly{2,3,4,5,7,8}: the same pass for those radices, one thread per butterfly (each input loaded once, the
   radix-r DFT in registers).
 * {p}fft_gather: the user's layout (cufftPlanMany's embed / stride / dist, up to three dimensions) -> contiguous
   complex. mode 0 complex input, 1 real input (imaginary 0), 2 a half spectrum (C2R input: the last axis holds
@@ -26,6 +26,8 @@ that and the user's layout. src/fft.rs launches them.
 
   gen_kernels.py > kernels.mlir   (build.sh runs it)
 """
+import math
+
 
 TYPES = {"s": "f32", "d": "f64"}
 
@@ -119,6 +121,9 @@ def stage(p, t):
 """.format(p=p, t=t, gid=gid())
 
 
+BFLY = (2, 3, 4, 5, 7, 8)
+
+
 def bfly(p, t, r):
     """{p}fft_bfly{r}: the pass of {p}fft_stage for radix r = 2, 4 or 8, one thread per butterfly: the r inputs
     x[j + q n / r] (j = blk Ns + k) loaded once, twiddled by w[q k n / (Ns r)] (below n: no reduction), a radix-r DFT
@@ -167,6 +172,42 @@ def bfly(p, t, r):
             return (op("mulf", "%rt", op("addf", a[0], si)), op("mulf", "%rt", op("subf", a[1], sr)))
         return (op("mulf", "%rt", op("subf", si, a[0])), op("mulf", "%nrt", op("addf", a[1], sr)))
 
+    def const(x):
+        c = v("k")
+        w.append("        %s = arith.constant %s : %s" % (c, repr(float(x)), t))
+        return c
+
+    def fma(a, b, c):
+        x = v()
+        w.append("        %s = math.fma %s, %s, %s : %s" % (x, a, b, c, t))
+        return x
+
+    def dft_odd(ys):
+        """odd r: pairs q, r - q, A = y_q + y_(r-q), B = sgn (y_q - y_(r-q)); o_t = y_0 + sum cos(2 pi t q / r) A
+        + sin(2 pi t q / r) (B_im, -B_re)"""
+        r_ = len(ys)
+        h = (r_ - 1) // 2
+        A = [cadd(ys[q], ys[r_ - q]) for q in range(1, h + 1)]
+        B = [csub(ys[q], ys[r_ - q]) for q in range(1, h + 1)]
+        SBi = [op("mulf", "%sgn", b[1]) for b in B]
+        NSBr = [op("mulf", "%nsgn", b[0]) for b in B]
+        outs = []
+        sr, si = ys[0]
+        for a in A:
+            sr, si = op("addf", sr, a[0]), op("addf", si, a[1])
+        outs.append((sr, si))
+        for tt in range(1, r_):
+            re, im = ys[0]
+            for q in range(1, h + 1):
+                ang = 2 * math.pi * ((tt * q) % r_) / r_
+                c, sn = const(math.cos(ang)), const(math.sin(ang))
+                re = fma(c, A[q - 1][0], re)
+                re = fma(sn, SBi[q - 1], re)
+                im = fma(c, A[q - 1][1], im)
+                im = fma(sn, NSBr[q - 1], im)
+            outs.append((re, im))
+        return outs
+
     def dft(ys):
         if len(ys) == 1:
             return ys
@@ -176,6 +217,8 @@ def bfly(p, t, r):
             a, b = cadd(ys[0], ys[2]), csub(ys[0], ys[2])
             c, d = cadd(ys[1], ys[3]), mul_mi(csub(ys[1], ys[3]))
             return [cadd(a, c), cadd(b, d), csub(a, c), csub(b, d)]
+        if len(ys) % 2:
+            return dft_odd(ys)
         e = dft(ys[0::2])
         o = dft(ys[1::2])
         tw = [o[0], mul_w8(o[1], False), mul_mi(o[2]), mul_w8(o[3], True)]
@@ -382,7 +425,7 @@ def main():
     for p, t in TYPES.items():
         for f in (stage, gather, scatter):
             out.append(f(p, t))
-        for r in (2, 4, 8):
+        for r in BFLY:
             out.append(bfly(p, t, r))
     out.append(ftr())
     print("".join(out))

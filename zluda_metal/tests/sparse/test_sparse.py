@@ -122,7 +122,7 @@ def case(f):
     return f
 
 
-SHAPES = ((1, 1, 1.0), (7, 5, 0.5), (64, 48, 0.1), (300, 200, 0.02), (1000, 1000, 0.003))
+SHAPES = ((1, 1, 1.0), (7, 5, 0.5), (64, 48, 0.1), (300, 200, 0.02), (1000, 1000, 0.003), (8, 20000, 0.4))
 for dt in (np.float32, np.float64):
     vt = R32F if dt == np.float32 else R64F
     for (m, n, dens) in SHAPES:

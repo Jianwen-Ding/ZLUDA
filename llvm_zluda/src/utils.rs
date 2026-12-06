@@ -50,6 +50,22 @@ impl Module {
         Self(unsafe { LLVMModuleCreateWithNameInContext(name.as_ptr(), ctx.get()) })
     }
 
+    /// As `try_from_bitcode`, with function bodies read only when materialized.
+    pub fn try_from_bitcode_lazy(ctx: &Context, bitcode: &[u8]) -> Option<Self> {
+        let memory_buffer: LLVMMemoryBufferRef = unsafe {
+            LLVMCreateMemoryBufferWithMemoryRangeCopy(bitcode.as_ptr().cast(), bitcode.len(), c"".as_ptr())
+        };
+        let mut module: LLVMModuleRef = unsafe { mem::zeroed() };
+        // the module owns the buffer from here on, on success
+        let status = unsafe { llvm_sys::bit_reader::LLVMGetBitcodeModuleInContext2(ctx.get(), memory_buffer, &mut module) };
+        if status != 0 {
+            unsafe { llvm_sys::core::LLVMDisposeMemoryBuffer(memory_buffer) };
+            None
+        } else {
+            Some(Self(module))
+        }
+    }
+
     pub fn try_from_bitcode(ctx: &Context, bitcode: &[u8], name: Option<&CStr>) -> Option<Self> {
         let bitcode: Vec<std::ffi::c_char> = bitcode.iter().map(|&v| v as std::ffi::c_char).collect();
         let memory_buffer: LLVMMemoryBufferRef = unsafe {
@@ -68,8 +84,42 @@ impl Module {
         }
     }
 
+    /// Parse a module from textual IR or bitcode.
+    pub fn try_from_ir(ctx: &Context, ir: &[u8], name: &CStr) -> Result<Self, String> {
+        let memory_buffer: LLVMMemoryBufferRef = unsafe {
+            LLVMCreateMemoryBufferWithMemoryRangeCopy(ir.as_ptr().cast(), ir.len(), name.as_ptr())
+        };
+        let mut module: LLVMModuleRef = unsafe { mem::zeroed() };
+        let mut message = ptr::null_mut();
+        // Textual IR with named values cannot be read by a context that discards names (release builds), so names
+        // are kept while parsing.
+        let discards = unsafe { LLVMContextShouldDiscardValueNames(ctx.get()) };
+        unsafe { LLVMContextSetDiscardValueNames(ctx.get(), 0) };
+        // Takes ownership of the memory buffer.
+        let status = unsafe {
+            llvm_sys::ir_reader::LLVMParseIRInContext(
+                ctx.get(),
+                memory_buffer,
+                &mut module,
+                &mut message,
+            )
+        };
+        unsafe { LLVMContextSetDiscardValueNames(ctx.get(), discards) };
+        if status != 0 {
+            let message = Message::new(unsafe { CStr::from_ptr(message) });
+            Err(message.to_str().to_string())
+        } else {
+            Ok(Self(module))
+        }
+    }
+
     pub fn clone(&self) -> Self {
         Self(unsafe { LLVMCloneModule(self.0) })
+    }
+
+    /// Takes ownership of a module LLVM made.
+    pub(crate) fn from_raw(module: LLVMModuleRef) -> Self {
+        Self(module)
     }
 
     pub fn get(&self) -> LLVMModuleRef {
@@ -223,6 +273,21 @@ impl TargetMachine {
 
     pub fn get(&self) -> LLVMTargetMachineRef {
         self.0
+    }
+
+    /// The object of an assembly listing this target machine made (code generation once for both).
+    pub fn assemble(&self, asm: &[u8]) -> Result<MemoryBuffer, String> {
+        let mut buffer = ptr::null_mut();
+        let mut err = ptr::null_mut();
+        let status = unsafe {
+            crate::ffi::LLVMZludaAssembleObject(self.0, asm.as_ptr().cast(), asm.len(), &mut buffer, &mut err)
+        };
+        if status != 0 {
+            let message = Message(unsafe { CStr::from_ptr(err) });
+            Err(message.to_str().to_string())
+        } else {
+            Ok(MemoryBuffer(buffer))
+        }
     }
 
     pub fn emit_to_memory_buffer(

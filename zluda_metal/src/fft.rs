@@ -427,6 +427,32 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
     };
     let inl = p.inl.unwrap_or_else(|| default_layout(dims, in_mode == 2, in_mode == 1 && in_place));
     let outl = p.outl.unwrap_or_else(|| default_layout(dims, out_mode == 2, out_mode == 1 && in_place));
+    // a 1D R2C / D2Z of a power-of-two length in threadgroup memory: one launch reading the real input and
+    // storing the half spectrum in the user's layouts ({pre}fft_small_r*), no gather / scatter
+    if in_mode == 1 && p.axes.len() == 1 && std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none() {
+        let a = &p.axes[0];
+        let n = a.n;
+        if a.s == 1 && n >= 16 && n & (n - 1) == 0 && n <= contig_max(e == 8) {
+            let sgn: Vec<u8> = if e == 8 { 1.0f64.to_le_bytes().to_vec() } else { 1.0f32.to_le_bytes().to_vec() };
+            let nt = total / n;
+            let c = pow2_floor((small_max(e == 8) / n).min(nt & -nt).min((tile_points() / n).max(1)));
+            let bfl = c * n / 4;
+            let (block, kk) = if c == 1 && bfl > 512 {
+                (bfl as u32, "_1")
+            } else if bfl > 512 {
+                ((bfl / 2) as u32, "_k2")
+            } else {
+                (bfl as u32, "")
+            };
+            let lg = n.trailing_zeros() as i64;
+            let grid = ((nt / c) as u64).clamp(1, 1 << 16) as u32;
+            return launch_block(&format!("{pre}fft_small_r{kk}"), grid, block, &[
+                i32v(total), i32v(n), i32v(lg / 2), i32v(lg % 2), Arg::Addr(idata), Arg::Addr(odata), Arg::Addr(a.tw.0),
+                Arg::Value(sgn), i32v(1), i32v(inl.dist), i32v(0), i32v(inl.stride), i32v(outl.dist),
+                i32v(outl.stride), Arg::Addr(a.tw.0), i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(0),
+            ]);
+        }
+    }
     let cbytes = total as u64 * 2 * e;
     let tmps = [Tmp::new(cbytes)?, Tmp::new(cbytes)?];
     let sgn: Vec<u8> = if e == 8 {

@@ -407,7 +407,11 @@ def small(p, t, var="", K=1, one=False):
 
     # variants: "" contiguous transforms; "_c" loads and stores across the tile (the strided half of a split axis);
     # "_t" the twiddles, loads along and stores across (the other half)
-    cfi, cfo, twf = {"": (False, False, False), "_c": (True, True, False), "_t": (False, True, True)}[var]
+    # "_r": a real-to-complex transform: real input at (b / S) D + e E1 (imaginary 0), the half spectrum e <= n / 2
+    # stored at b T2 + e E2 (S = 1)
+    cfi, cfo, twf = {"": (False, False, False), "_c": (True, True, False), "_t": (False, True, True),
+                     "_r": (False, False, False)}[var]
+    real = var == "_r"
 
     def elem(cf):
         """the tile's element l: transform c, point e, b, and its (b / S) D + (b % S) T term"""
@@ -441,6 +445,42 @@ def small(p, t, var="", K=1, one=False):
 """.format(t=t) if twf else """            %xr = arith.addf %xr0, %zf : {t}
             %xi = arith.addf %xi0, %zf : {t}
 """.format(t=t)
+    if real:
+        ld = """          %ir = arith.index_cast %pe : i32 to index
+          %xr0 = memref.load %x[%ir] : memref<?x{t}, 1>
+          %xi0 = arith.constant 0.0 : {t}
+""".format(t=t)
+        st = """          %bo2 = arith.muli %bo_cfo, %T2 : i32
+          %pe2 = arith.addi %bo2, %pe0 : i32
+          %hv = arith.cmpi ule, %e_cfo, %h2 : i32
+          scf.if %hv {{
+            %a0 = arith.addi %pe2, %pe2 : i32
+            %a1 = arith.addi %a0, %c1 : i32
+            %i0 = arith.index_cast %a0 : i32 to index
+            %i1 = arith.index_cast %a1 : i32 to index
+            %xr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
+            %xi = memref.load %sim[%ie] : memref<{sh}x{t}, 3>
+            memref.store %xr, %y[%i0] : memref<?x{t}, 1>
+            memref.store %xi, %y[%i1] : memref<?x{t}, 1>
+          }}
+""".format(t=t, sh=sh)
+    else:
+        ld = """          %a0 = arith.addi %pe, %pe : i32
+          %a1 = arith.addi %a0, %c1 : i32
+          %i0 = arith.index_cast %a0 : i32 to index
+          %i1 = arith.index_cast %a1 : i32 to index
+          %xr0 = memref.load %x[%i0] : memref<?x{t}, 1>
+          %xi0 = memref.load %x[%i1] : memref<?x{t}, 1>
+""".format(t=t)
+        st = """          %a0 = arith.addi %pe, %pe : i32
+          %a1 = arith.addi %a0, %c1 : i32
+          %i0 = arith.index_cast %a0 : i32 to index
+          %i1 = arith.index_cast %a1 : i32 to index
+          %xr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
+          %xi = memref.load %sim[%ie] : memref<{sh}x{t}, 3>
+          memref.store %xr, %y[%i0] : memref<?x{t}, 1>
+          memref.store %xi, %y[%i1] : memref<?x{t}, 1>
+""".format(t=t, sh=sh)
     return """    gpu.func @{p}fft_small{var}{kk}(%total: i32, %n: i32, %np4: i32, %odd: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %S: i32, %D: i32, %T1: i32, %E1: i32, %T2: i32, %E2: i32, %tw: memref<?x{t}, 1>, %C: i32, %lg: i32, %lC: i32, %lS: i32) workgroup(%sre: memref<{sh}x{t}, 3>, %sim: memref<{sh}x{t}, 3>) kernel {{
       %bidx = gpu.block_id x
       %gdx = gpu.grid_dim x
@@ -477,13 +517,7 @@ def small(p, t, var="", K=1, one=False):
           %base = arith.addi %bod_cfi, %bi1 : i32
           %pe0 = arith.muli %e_cfi, %E1 : i32
           %pe = arith.addi %base, %pe0 : i32
-          %a0 = arith.addi %pe, %pe : i32
-          %a1 = arith.addi %a0, %c1 : i32
-          %i0 = arith.index_cast %a0 : i32 to index
-          %i1 = arith.index_cast %a1 : i32 to index
-          %xr0 = memref.load %x[%i0] : memref<?x{t}, 1>
-          %xi0 = memref.load %x[%i1] : memref<?x{t}, 1>
-{twin}          memref.store %xr, %sre[%ie] : memref<{sh}x{t}, 3>
+{ld}{twin}          memref.store %xr, %sre[%ie] : memref<{sh}x{t}, 3>
           memref.store %xi, %sim[%ie] : memref<{sh}x{t}, 3>
         }}
         gpu.barrier
@@ -505,14 +539,7 @@ def small(p, t, var="", K=1, one=False):
           %base2 = arith.addi %bod_cfo, %bi2 : i32
           %pe0 = arith.muli %e_cfo, %E2 : i32
           %pe = arith.addi %base2, %pe0 : i32
-          %a0 = arith.addi %pe, %pe : i32
-          %a1 = arith.addi %a0, %c1 : i32
-          %i0 = arith.index_cast %a0 : i32 to index
-          %i1 = arith.index_cast %a1 : i32 to index
-          %xr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
-          %xi = memref.load %sim[%ie] : memref<{sh}x{t}, 3>
-          memref.store %xr, %y[%i0] : memref<?x{t}, 1>
-          memref.store %xi, %y[%i1] : memref<?x{t}, 1>
+{st}
         }}
         gpu.barrier
       }}
@@ -523,7 +550,7 @@ def small(p, t, var="", K=1, one=False):
            p4s="\n".join(j(b4[k][1]) for k in range(K)),
            p2c="".join(setup("r2_%d" % k, 2, k, "%nsf", "%lnsf") + j(b2[k][0]) + "\n" for k in range(2 * K)),
            p2s="\n".join(j(b2[k][1]) for k in range(2 * K)),
-           kbs="".join("      %%kb%d = arith.muli %%bd, %%c%d : i32\n" % (k, k) for k in range(2 * K)), ein=elem("cfi"), eout=elem("cfo"), var=var, kk=("_k2" if K == 2 else "") + ("_1" if one else ""), twin=tw_in.replace("            ", "          "))
+           kbs="".join("      %%kb%d = arith.muli %%bd, %%c%d : i32\n" % (k, k) for k in range(2 * K)), ein=elem("cfi"), eout=elem("cfo"), ld=ld, st=st, var=var, kk=("_k2" if K == 2 else "") + ("_1" if one else ""), twin=tw_in.replace("            ", "          "))
 
 
 def coords():
@@ -647,10 +674,11 @@ def main():
             out.append(f(p, t))
         for r in BFLY:
             out.append(bfly(p, t, r))
-        for var in ("", "_c", "_t"):
+        for var in ("", "_c", "_t", "_r"):
             for K in (1, 2):
                 out.append(small(p, t, var, K))
         out.append(small(p, t, "", 1, True))
+        out.append(small(p, t, "_r", 1, True))
     out.append(ftr())
     print("".join(out))
 

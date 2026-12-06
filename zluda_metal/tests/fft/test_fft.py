@@ -217,6 +217,21 @@ for double in (False, True):
         return e, tol(double, n)
 
     @case
+    def advanced_r2c(f, double=double, rk=rk, name="%s_advanced_r2c_stride_dist" % tag):
+        # 4 real transforms of 64, interleaved (stride 4, dist 1); the half spectra to stride 2, dist 70
+        n, b = 64, 4
+        x = real((n, b), double)
+        cdt = np.complex128 if double else np.complex64
+        h = f.plan_many([n], rk, b, [n], b, 1, [70], 2, 70)
+        pi = f.dev(x)
+        po = f.dev(np.zeros(b * 70, cdt))
+        f.exec(h, rk, pi, po)
+        got = f.get(po, b * 70 * 2, x.dtype).view(cdt).reshape(b, 70)[:, 0:2 * (n // 2 + 1):2]
+        e = rel(got, np.fft.rfft(x.T, axis=-1))
+        f.destroy(h)
+        return e, tol(double, n)
+
+    @case
     def advanced_2d_embed(f, double=double, ck=ck, name="%s2%s_advanced_2d_embed" % (tag, tag)):
         # 12 x 10 transforms inside 14 x 16 arrays, 2 of them, dist 14 * 16 + 3
         shape, emb, dist = (12, 10), (14, 16), 14 * 16 + 3

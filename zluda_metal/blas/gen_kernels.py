@@ -1237,6 +1237,46 @@ def pad(t):
 """.format(t=t, g2d=g2d(), bz=BZ)
 
 
+def ksum():
+    """split-K GEMM's sum: C(i, j) = alpha sum_s P[s mn + i + j m] + (bf ? beta C(i, j) : 0), C(i, j) = c[i + j ldc],
+    P the S partial products (m x n, leading dimension m, mn = m n apart); one thread per element, grid-stride (C is
+    not read when bf is 0: beta 0 ignores it, NaNs included)"""
+    return """    gpu.func @ksum_f32(%m: i32, %n: i32, %S: i32, %p: memref<?xf32, 1>, %alpha: f32, %beta: f32, %bf: i32, %c: memref<?xf32, 1>, %ldc: i32) kernel {{
+{gid}      %mn = arith.muli %m, %n : i32
+      %zero = arith.constant 0.0 : f32
+      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %rb = arith.cmpi ne, %bf, %c0 : i32
+      scf.for %g = %i to %mn step %stride : i32 {{
+        %acc = scf.for %s = %c0 to %S step %c1 iter_args(%a = %zero) -> (f32) : i32 {{
+          %so = arith.muli %s, %mn : i32
+          %pi = arith.addi %so, %g : i32
+          %px = arith.index_cast %pi : i32 to index
+          %pv = memref.load %p[%px] : memref<?xf32, 1>
+          %a1 = arith.addf %a, %pv : f32
+          scf.yield %a1 : f32
+        }}
+        %r = arith.remui %g, %m : i32
+        %q = arith.divui %g, %m : i32
+        %qo = arith.muli %q, %ldc : i32
+        %ci = arith.addi %qo, %r : i32
+        %cx = arith.index_cast %ci : i32 to index
+        %av = arith.mulf %alpha, %acc : f32
+        %v = scf.if %rb -> (f32) {{
+          %cv = memref.load %c[%cx] : memref<?xf32, 1>
+          %bv = arith.mulf %beta, %cv : f32
+          %w = arith.addf %av, %bv : f32
+          scf.yield %w : f32
+        }} else {{
+          scf.yield %av : f32
+        }}
+        memref.store %v, %c[%cx] : memref<?xf32, 1>
+      }}
+      gpu.return
+    }}
+""".format(gid=gid())
+
+
 def reduce1(p, t):
     """single-pass sums: op 0 x . y, 1 sum of squares (nrm2: its square root), 2 sum of |x| (nrm2 takes the square root); blocks of 256 threads
     (8 SIMD groups, their sums added in threadgroup memory) write a partial sum each; the last block to finish (an
@@ -1496,6 +1536,7 @@ def main():
         out.append(cvt("f32", h))
     for t in ("f32", "f16", "bf16"):
         out.append(pad(t))
+    out.append(ksum())
     for a in ("f32", "f16", "bf16"):
         out.append(gemm_mma("gemm_mma_%s" % a, a))
         out.append(gemm_mma("gemm_mma32_%s" % a, a, 4, 4))

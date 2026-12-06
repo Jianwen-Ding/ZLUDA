@@ -432,6 +432,31 @@ fn round_up(v: i32, t: i32) -> i32 {
 /// from a separate copy where tiles overlap (m or n not a multiple of the tile).
 unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8], beta: &[u8]) -> R {
     let batch = g.batch;
+    // split K: an f32 GEMM of few 16 x 16 tiles and a long k runs as a batch of S k-slices (A and B at the slice's
+    // offset, the partial products into a scratch buffer), then ksum_f32 adds them into C with alpha and beta: S
+    // times the SIMD groups where the tiles alone leave the cores idle (ZLUDA_BLAS_SPLITK=0 disables)
+    let tiles = (round_up(m, 16) as i64 / 16) * (round_up(n, 16) as i64 / 16);
+    if at == "f32" && half.is_none() && batch == 1 && g.parr.is_none() && tiles < 512 && k >= 512
+        && std::env::var("ZLUDA_BLAS_SPLITK").as_deref() != Ok("0")
+    {
+        let s = [32, 16, 8, 4, 2].into_iter().find(|&s| k % (8 * s) == 0 && tiles * s as i64 <= 1024 && k / s >= 128);
+        if let Some(s) = s {
+            let ks = k / s;
+            let mn = elems(m, n)?;
+            elems(mn, s)?;
+            let p = Tmp::new(mn as u64 * s as u64 * 4)?;
+            let (_, acs) = strides(g.ta, g.lda);
+            let (brs, _) = strides(g.tb, g.ldb);
+            let gs = Gemm { a: g.a, sa: ks as i64 * acs as i64, b: g.b, sb: ks as i64 * brs as i64, c: p.0, ldc: m,
+                            sc: mn as i64, batch: s, parr: None, ..*g };
+            gemm_mma(mk, at, half, &gs, m, n, ks, &1f32.to_le_bytes(), &0f32.to_le_bytes())?;
+            let (al, be) = (f32::from_le_bytes(alpha[..4].try_into().unwrap()), f32::from_le_bytes(beta[..4].try_into().unwrap()));
+            return launch("ksum_f32", [(mn as u32).div_ceil(256).clamp(1, 1024), 1, 1], [256, 1, 1], &[
+                i32v(m), i32v(n), i32v(s), Arg::Addr(p.0), Arg::Value(al.to_le_bytes().to_vec()),
+                Arg::Value(be.to_le_bytes().to_vec()), i32v((be != 0.0) as i32), Arg::Addr(g.c), i32v(g.ldc),
+            ]);
+        }
+    }
     // 32 x 32 tiles (twice the reuse of each loaded block) where they still give at least 256 SIMD groups
     // (simulated M2 Max: 256^3 17.3 us with 16 x 16 tiles, 22.3 us with 32 x 32; 512^3 60.1 us / 46.4 us), else
     // 16 x 16; ZLUDA_BLAS_MMA_TILE=16 / 32 overrides

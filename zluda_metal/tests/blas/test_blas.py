@@ -188,7 +188,9 @@ for dt in (np.float32, np.float64):
     # (the shapes with m, n multiples of 16 and k of 8 take the SIMD-group matrix kernel for f32)
     for ta, tb, m, n, k, beta in ((N, N, 64, 64, 64, 0.0), (T, N, 100, 37, 81, 1.0), (N, T, 129, 130, 3, -0.5),
                                   (T, T, 7, 200, 65, 0.25), (N, N, 48, 32, 40, 1.0), (T, N, 32, 64, 16, -1.0),
-                                  (N, T, 16, 16, 8, 0.5), (T, T, 80, 48, 24, 2.0)):
+                                  (N, T, 16, 16, 8, 0.5), (T, T, 80, 48, 24, 2.0),
+                                  # (f32 split K: few tiles and a long k, the slices summed by ksum_f32)
+                                  (N, N, 32, 48, 1024, 0.0), (T, T, 40, 24, 512, 0.75)):
         @case
         def gemm(b, dt=dt, ta=ta, tb=tb, m=m, n=n, k=k, beta=beta):
             lda = (m if ta == N else k) + 3

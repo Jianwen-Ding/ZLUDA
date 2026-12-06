@@ -374,12 +374,12 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
         "gemm_bf16_bf16" => Some(("gemm_mma_bf16", "bf16", Some("bf16"))),
         _ => None,
     };
-    let aligned = m % 16 == 0 && n % 16 == 0 && k % 8 == 0;
-    // padded copies (and f32 staging of a half C) pay for themselves beyond small sizes
-    let worth = (aligned && mma.is_some_and(|x| x.2.is_none())) || m as i64 * n as i64 * k as i64 >= 1 << 17;
-    let use_mma = m >= 16 && n >= 16 && k >= 8 && worth && std::env::var_os("ZLUDA_BLAS_NO_MMA").is_none();
-    if let (Some(arr), Some(_)) = (parr, mma.filter(|x| use_mma && !(aligned && x.2.is_none()))) {
-        // padded copies per batch
+    // (with no copies, the matrix kernel beats the register-tiled one at every size it takes: 24^3 6.1 against
+    // 14.8 us, 64^3 7.4 against 33.9)
+    let use_mma = m >= 16 && n >= 16 && k >= 8 && std::env::var_os("ZLUDA_BLAS_NO_MMA").is_none();
+    // pointer arrays where 16 x 16 tiles overlap and beta C is read: a copy of each batch's C, one GEMM per batch
+    let beta_nz = beta.iter().any(|&x| x != 0) && !(beta.len() == 4 && f32::from_le_bytes(beta[..4].try_into().unwrap()) == 0.0);
+    if let (Some(arr), Some(_)) = (parr, mma.filter(|_| use_mma && (m % 16 != 0 || n % 16 != 0) && beta_nz)) {
         for i in 0..batch {
             let p = |q: u64| dev_read::<u64>(q + 8 * i as u64);
             gemm_launch_p(name, ta, tb, m, n, k, alpha.clone(), p(arr[0])?, lda, 0, p(arr[1])?, ldb, 0, beta.clone(),

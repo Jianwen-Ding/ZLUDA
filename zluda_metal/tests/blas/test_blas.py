@@ -191,7 +191,9 @@ for dt in (np.float32, np.float64):
                                   (T, T, 7, 200, 65, 0.25), (N, N, 48, 32, 40, 1.0), (T, N, 32, 64, 16, -1.0),
                                   (N, T, 16, 16, 8, 0.5), (T, T, 80, 48, 24, 2.0),
                                   # (f32 split K: few tiles and a long k, the slices summed by ksum_f32)
-                                  (N, N, 32, 48, 1024, 0.0), (T, T, 40, 24, 512, 0.75)):
+                                  (N, N, 32, 48, 1024, 0.0), (T, T, 40, 24, 512, 0.75),
+                                  # (gemm_tiny: m or n under 16, m n k at most 16384)
+                                  (T, N, 5, 9, 12, 1.0), (N, T, 12, 3, 40, 0.0)):
         @case
         def gemm(b, dt=dt, ta=ta, tb=tb, m=m, n=n, k=k, beta=beta):
             lda = (m if ta == N else k) + 3
@@ -223,6 +225,10 @@ for dt in (np.float32, np.float64):
     @case
     def gemm_strided_batched_mma(b, dt=dt):
         return batched(b, dt, 32, 48, 24, 4)
+
+    @case
+    def gemm_strided_batched_tiny(b, dt=dt):
+        return batched(b, dt, 4, 6, 5, 300)
 
     def batched(b, dt, m, n, k, batch):
         A = rng.standard_normal((batch, k, m)).astype(dt)

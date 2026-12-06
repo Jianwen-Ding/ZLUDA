@@ -365,6 +365,22 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
         return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
     }
     let g = Gemm { ta, tb, a, lda, sa, b, ldb, sb, c, ldc, sc, batch, parr };
+    // tiny products (m or n under 16, a workgroup each mostly idle): one thread per element of every batch's C
+    // ({p}gemm_tiny; ZLUDA_BLAS_TINY=0 disables)
+    if matches!(name, "sgemm" | "dgemm") && parr.is_none() && (m < 16 || n < 16) && m as i64 * n as i64 * k as i64 <= TINY_WORK
+        && std::env::var("ZLUDA_BLAS_TINY").as_deref() != Ok("0")
+    {
+        let (ars, acs) = strides(ta, lda);
+        let (brs, bcs) = strides(tb, ldb);
+        let tot = m as i64 * n as i64 * batch as i64;
+        if tot <= i32::MAX as i64 {
+            return launch(&format!("{}gemm_tiny", &name[..1]), [grid1(tot as i32, 256), 1, 1], [256, 1, 1], &[
+                i32v(m), i32v(n), i32v(k), Arg::Value(alpha.clone()), Arg::Addr(a), i32v(ars), i32v(acs), i32v(sa as i32),
+                Arg::Addr(b), i32v(brs), i32v(bcs), i32v(sb as i32), Arg::Value(beta.clone()), Arg::Addr(c), i32v(ldc),
+                i32v(sc as i32), i32v(batch),
+            ]);
+        }
+    }
     // the SIMD-group matrix kernel: (kernel, operand type, f16 / bf16 C through f32)
     let mma = match name {
         "sgemm" => Some(("gemm_mma_f32", "f32", None)),
@@ -429,6 +445,10 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     }
     gemm_generic(name, &g, m, n, k, &alpha, &beta, 0, 0, 0)
 }
+
+/// The most m n k gemm_tiny takes per batch (simulated: 8x8x64 x512 33.9 -> 18.1 us, 4x100x32 x64 15.0 -> 10.1, but
+/// 12x40x64 x128 27.5 -> 29.0)
+const TINY_WORK: i64 = 16384;
 
 /// The operands of a GEMM (pointers, leading dimensions, batch strides)
 #[derive(Clone, Copy)]

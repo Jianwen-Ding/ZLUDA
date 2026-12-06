@@ -1237,6 +1237,60 @@ def pad(t):
 """.format(t=t, g2d=g2d(), bz=BZ)
 
 
+def gemm_tiny(p, t):
+    """{p}gemm_tiny: batched GEMMs too small for a workgroup each (m, n < 16): one thread per element of all the
+    batches' C, grid-stride: C_b(i, j) = alpha sum_l A[b sa + i ars + l acs] B[b sb + l brs + j bcs] + beta C_b(i, j),
+    C_b(i, j) = c[b sc + i + j ldc] (beta 0: C not read)"""
+    return """    gpu.func @{p}gemm_tiny(%m: i32, %n: i32, %k: i32, %alpha: {t}, %a: memref<?x{t}, 1>, %ars: i32, %acs: i32, %sa: i32, %b: memref<?x{t}, 1>, %brs: i32, %bcs: i32, %sb: i32, %beta: {t}, %c: memref<?x{t}, 1>, %ldc: i32, %sc: i32, %batch: i32) kernel {{
+{gid}      %zero = arith.constant 0.0 : {t}
+      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %mn = arith.muli %m, %n : i32
+      %tot = arith.muli %mn, %batch : i32
+      %bz = arith.cmpf oeq, %beta, %zero : {t}
+      scf.for %g = %i to %tot step %stride : i32 {{
+        %bb = arith.divui %g, %mn : i32
+        %e = arith.remui %g, %mn : i32
+        %r = arith.remui %e, %m : i32
+        %q = arith.divui %e, %m : i32
+        %ab0 = arith.muli %bb, %sa : i32
+        %ar = arith.muli %r, %ars : i32
+        %abase = arith.addi %ab0, %ar : i32
+        %bb0 = arith.muli %bb, %sb : i32
+        %bq = arith.muli %q, %bcs : i32
+        %bbase = arith.addi %bb0, %bq : i32
+        %acc = scf.for %l = %c0 to %k step %c1 iter_args(%s = %zero) -> ({t}) : i32 {{
+          %al = arith.muli %l, %acs : i32
+          %ai = arith.addi %abase, %al : i32
+          %ax = arith.index_cast %ai : i32 to index
+          %av = memref.load %a[%ax] : memref<?x{t}, 1>
+          %bl = arith.muli %l, %brs : i32
+          %bi = arith.addi %bbase, %bl : i32
+          %bx = arith.index_cast %bi : i32 to index
+          %bv = memref.load %b[%bx] : memref<?x{t}, 1>
+          %s1 = math.fma %av, %bv, %s : {t}
+          scf.yield %s1 : {t}
+        }}
+        %cb0 = arith.muli %bb, %sc : i32
+        %cq = arith.muli %q, %ldc : i32
+        %cb1 = arith.addi %cb0, %cq : i32
+        %ci = arith.addi %cb1, %r : i32
+        %cx = arith.index_cast %ci : i32 to index
+        %v0 = arith.mulf %alpha, %acc : {t}
+        %v = scf.if %bz -> ({t}) {{
+          scf.yield %v0 : {t}
+        }} else {{
+          %cv = memref.load %c[%cx] : memref<?x{t}, 1>
+          %v1 = math.fma %beta, %cv, %v0 : {t}
+          scf.yield %v1 : {t}
+        }}
+        memref.store %v, %c[%cx] : memref<?x{t}, 1>
+      }}
+      gpu.return
+    }}
+""".format(gid=gid(), p=p, t=t)
+
+
 def ksum(t):
     """split-K GEMM's sum: C(i, j) = alpha sum_s P[s mn + i + j m] + (bf ? beta C(i, j) : 0), C(i, j) = c[i + j ldc]
     in t (f32, or f16 / bf16 converted from the f32 result, as the matrix kernel's _c variants), P the S f32 partial
@@ -1541,6 +1595,8 @@ def main():
         out.append(pad(t))
     for t in ("f32", "f16", "bf16"):
         out.append(ksum(t))
+    for p, t in (("s", "f32"), ("d", "f64")):
+        out.append(gemm_tiny(p, t))
     for a in ("f32", "f16", "bf16"):
         out.append(gemm_mma("gemm_mma_%s" % a, a))
         out.append(gemm_mma("gemm_mma32_%s" % a, a, 4, 4))

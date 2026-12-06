@@ -53,7 +53,7 @@ pub struct Handle {
 }
 pub type cublasHandle_t = *mut Handle;
 
-type R = Result<(), cublasStatus_t>;
+pub(crate) type R = Result<(), cublasStatus_t>;
 
 fn status(r: R) -> cublasStatus_t {
     match r {
@@ -62,7 +62,7 @@ fn status(r: R) -> cublasStatus_t {
     }
 }
 
-fn fail(msg: impl std::fmt::Display, st: cublasStatus_t) -> cublasStatus_t {
+pub(crate) fn fail(msg: impl std::fmt::Display, st: cublasStatus_t) -> cublasStatus_t {
     if std::env::var_os("ZLUDA_BLAS_TRACE").is_some() || st == CUBLAS_STATUS_EXECUTION_FAILED {
         eprintln!("[zluda blas] {msg}");
     }
@@ -70,7 +70,7 @@ fn fail(msg: impl std::fmt::Display, st: cublasStatus_t) -> cublasStatus_t {
 }
 
 /// The kernels (blas/zluda_blas.agx.o), loaded once
-fn library() -> Result<&'static agx::Library, cublasStatus_t> {
+pub(crate) fn library() -> Result<&'static agx::Library, cublasStatus_t> {
     static LIB: OnceLock<Result<agx::Library, String>> = OnceLock::new();
     LIB.get_or_init(|| agx::Library::from_object(include_bytes!(concat!(env!("OUT_DIR"), "/zluda_blas.agx.o"))))
         .as_ref()
@@ -88,7 +88,7 @@ fn kernel(name: &str) -> Result<agx::Kernel, cublasStatus_t> {
     Ok(k)
 }
 
-fn launch(name: &str, grid: [u32; 3], block: [u32; 3], args: &[Arg]) -> R {
+pub(crate) fn launch(name: &str, grid: [u32; 3], block: [u32; 3], args: &[Arg]) -> R {
     if !crate::backend::use_agx() {
         return Err(fail("cuBLAS needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
     }
@@ -104,12 +104,12 @@ fn launch(name: &str, grid: [u32; 3], block: [u32; 3], args: &[Arg]) -> R {
     }
 }
 
-fn i32v(v: i32) -> Arg<'static> {
+pub(crate) fn i32v(v: i32) -> Arg<'static> {
     Arg::Value(v.to_le_bytes().to_vec())
 }
 
 /// A device buffer for partial results, freed on drop
-struct Tmp(u64);
+pub(crate) struct Tmp(pub(crate) u64);
 impl Tmp {
     fn new(bytes: u64) -> Result<Tmp, cublasStatus_t> {
         agx::alloc(bytes.max(16)).map(Tmp).map_err(|_| CUBLAS_STATUS_ALLOC_FAILED)
@@ -340,7 +340,7 @@ unsafe fn gemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, alp
 /// accumulation type's bytes. Float outputs run on the SIMD-group matrix kernel for the part of C that is a
 /// multiple of its tile (and k of 8), the register-tiled kernel on the rest (the remaining k, the bottom rows and
 /// the right columns); f16 / bf16 outputs through an f32 copy of C.
-unsafe fn gemm_launch(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: Vec<u8>, a: u64,
+pub(crate) unsafe fn gemm_launch(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: Vec<u8>, a: u64,
                       lda: c_int, sa: i64, b: u64, ldb: c_int, sb: i64, beta: Vec<u8>, c: u64, ldc: c_int, sc: i64,
                       batch: c_int) -> R {
     gemm_launch_p(name, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch, None)

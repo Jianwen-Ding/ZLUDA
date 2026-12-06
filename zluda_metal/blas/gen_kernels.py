@@ -1347,6 +1347,85 @@ def comb(name, vm, im, vt, it, count, t):
 """.format(n=name, vm=vm, im=im, vt=vt, it=it, cnt=count, t=t)
 
 
+
+def lt_epilogue(t):
+    """cublasLt's epilogue over a batch of m x n matrices, one thread per element (grid-stride): dst(i, j) =
+    act(src(i, j) + bias) with src / dst at explicit row, column and batch strides (src = dst in place, or C -> D).
+    mode: 1 ReLU, 2 bias (bias[b bs + i], or [b bs + j] with baxis 1), 4 GELU (tanh form); 0 a copy. f16 / bf16 are
+    computed in f32."""
+    ct = "f64" if t == "f64" else "f32"
+    ld = "%v0" if t == ct else "%vx"
+    ext = "" if t == ct else "        %vx = arith.extf %v0 : {t} to f32\n".format(t=t)
+    bext = "" if t == ct else "            %bx = arith.extf %bv0 : {t} to f32\n".format(t=t)
+    bld = "%bv0" if t == ct else "%bx"
+    trunc = "%res" if t == ct else "%rt"
+    tr = "" if t == ct else "        %rt = arith.truncf %res : f32 to {t}\n".format(t=t)
+    return """    gpu.func @lt_epilogue_{t}(%total: i32, %m: i32, %n: i32, %s: memref<?x{t}, 1>, %srs: i32, %scs: i32, %ss: i32, %d: memref<?x{t}, 1>, %drs: i32, %dcs: i32, %ds: i32, %mode: i32, %bias: memref<?x{t}, 1>, %baxis: i32, %bs: i32) kernel {{
+{gid}      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %c2 = arith.constant 2 : i32
+      %c4 = arith.constant 4 : i32
+      %zero = arith.constant 0.0 : {ct}
+      %half = arith.constant 0.5 : {ct}
+      %one = arith.constant 1.0 : {ct}
+      %k0 = arith.constant 0.7978845608028654 : {ct}
+      %k1 = arith.constant 0.044715 : {ct}
+      %mn = arith.muli %m, %n : i32
+      %mrelu = arith.andi %mode, %c1 : i32
+      %relu = arith.cmpi ne, %mrelu, %c0 : i32
+      %mbias = arith.andi %mode, %c2 : i32
+      %hasb = arith.cmpi ne, %mbias, %c0 : i32
+      %mgelu = arith.andi %mode, %c4 : i32
+      %gelu = arith.cmpi ne, %mgelu, %c0 : i32
+      %bcol = arith.cmpi ne, %baxis, %c0 : i32
+      scf.for %g = %i to %total step %stride : i32 {{
+        %b = arith.divui %g, %mn : i32
+        %r = arith.remui %g, %mn : i32
+        %ii = arith.remui %r, %m : i32
+        %jj = arith.divui %r, %m : i32
+        %sa0 = arith.muli %ii, %srs : i32
+        %sa1 = arith.muli %jj, %scs : i32
+        %sa2 = arith.muli %b, %ss : i32
+        %sa3 = arith.addi %sa0, %sa1 : i32
+        %sa = arith.addi %sa3, %sa2 : i32
+        %sx = arith.index_cast %sa : i32 to index
+        %v0 = memref.load %s[%sx] : memref<?x{t}, 1>
+{ext}        %vb = scf.if %hasb -> ({ct}) {{
+            %bi0 = arith.select %bcol, %jj, %ii : i32
+            %bi1 = arith.muli %b, %bs : i32
+            %bi = arith.addi %bi0, %bi1 : i32
+            %bix = arith.index_cast %bi : i32 to index
+            %bv0 = memref.load %bias[%bix] : memref<?x{t}, 1>
+{bext}            %vs = arith.addf {ld}, {bld} : {ct}
+            scf.yield %vs : {ct}
+        }} else {{
+            scf.yield {ld} : {ct}
+        }}
+        %pos = arith.cmpf ogt, %vb, %zero : {ct}
+        %vr0 = arith.select %pos, %vb, %zero : {ct}
+        %vr = arith.select %relu, %vr0, %vb : {ct}
+        %x2 = arith.mulf %vr, %vr : {ct}
+        %x3 = arith.mulf %x2, %vr : {ct}
+        %in0 = math.fma %k1, %x3, %vr : {ct}
+        %in = arith.mulf %k0, %in0 : {ct}
+        %th = math.tanh %in : {ct}
+        %th1 = arith.addf %th, %one : {ct}
+        %hx = arith.mulf %half, %vr : {ct}
+        %gv = arith.mulf %hx, %th1 : {ct}
+        %res = arith.select %gelu, %gv, %vr : {ct}
+{tr}        %da0 = arith.muli %ii, %drs : i32
+        %da1 = arith.muli %jj, %dcs : i32
+        %da2 = arith.muli %b, %ds : i32
+        %da3 = arith.addi %da0, %da1 : i32
+        %da = arith.addi %da3, %da2 : i32
+        %dx = arith.index_cast %da : i32 to index
+        memref.store {trunc}, %d[%dx] : memref<?x{t}, 1>
+      }}
+      gpu.return
+    }}
+""".format(t=t, ct=ct, gid=gid(), ext=ext, ld=ld, bext=bext, bld=bld, tr=tr, trunc=trunc)
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
@@ -1369,6 +1448,8 @@ def main():
     for a in ("f32", "f16", "bf16"):
         out.append(gemm_mma("gemm_mma_%s" % a, a))
         out.append(gemm_mma("gemm_mma32_%s" % a, a, 4, 4))
+    for t in ("f32", "f64", "f16", "bf16"):
+        out.append(lt_epilogue(t))
     out.append(ftr())
     print("".join(out))
 

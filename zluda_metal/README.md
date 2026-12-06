@@ -232,6 +232,23 @@ results. `tests/sparse/test_sparse.py` checks it against numpy (266 cases).
 * not implemented: complex and mixed-precision data, SpGEMM, SpSV / SpSM, SDDMM, the format conversions
   (`SparseToDense`, `DenseToSparse`, `Csr2cscEx2`), the legacy (pre-12) API
 
+### cuBLASLt (`src/blaslt.rs`)
+
+cuBLASLt's matmul API (through a `libcublasLt.so.12` link) on cuBLAS's MLIR GEMM kernels: D = epilogue(alpha op(A)
+op(B) + beta C). Row-major layouts are computed as the column-major transposes, C is copied to D first when they
+differ, and the epilogue is one more MLIR kernel over D (`blas/gen_kernels.py`'s `lt_epilogue_*`: bias, ReLU, GELU
+in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorithm with no workspace.
+`tests/blaslt/test_blaslt.py` checks it against numpy (289 cases).
+
+* `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
+  scale type, pointer mode, transposes, epilogue, bias pointer and batch stride), `MatrixLayoutCreate/Destroy/Set/
+  GetAttribute` (type, order COL / ROW, rows, columns, leading dimension, batch count and stride),
+  `MatmulPreferenceCreate/Destroy/SetAttribute`, `MatmulAlgoGetHeuristic`, `Matmul`
+* data: f32, f64, f16 and bf16 with f32 accumulation (C / D in the input type or f32); epilogues DEFAULT, RELU, BIAS,
+  RELU_BIAS, GELU, GELU_BIAS
+* not implemented: fp8 / int8 / complex data, the other orders (COL32, ...), TRANSC, the gradient and aux epilogues,
+  matrix transforms (`cublasLtMatrixTransform`), algorithm enumeration (`AlgoGetIds`, `AlgoInit`)
+
 ### cuRAND (`src/rand.rs`)
 
 cuRAND's host API (through a `libcurand.so.10` link): MLIR device code (`rand/gen_kernels.py`, `rand/build.sh`,

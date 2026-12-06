@@ -9,6 +9,7 @@ pub mod blas;
 pub mod fft;
 pub mod sparse;
 pub mod rand;
+pub mod blaslt;
 mod backend;
 pub mod compile;
 pub mod cuda;

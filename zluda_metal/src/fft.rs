@@ -1,0 +1,717 @@
+//! cuFFT on the AGX backend (ZLUDA_METAL_BACKEND=agx): the cufft* entry points of libcufft, exported from this
+//! library (a `libcufft.so.11` link to libzluda_metal.so serves applications linked with cuFFT).
+//!
+//! The device code is MLIR (fft/gen_kernels.py, the GPU dialect) compiled by the LLVM fork's MLIR like cuBLAS's
+//! (src/blas.rs): GPU -> AIR -> an AGX object. A transform is a chain of mixed-radix Stockham passes
+//! (`{s,d}fft_stage`, one launch per radix of each axis, axes last to first) over contiguous complex buffers, any
+//! length (radices 2, 3, 4, 5, 7, ... and any larger prime as one pass). The user's layout (cufftPlanMany's embed,
+//! stride and distance; real input or output; the half spectrum of R2C / C2R) is moved to and from that by
+//! `{s,d}fft_gather` / `{s,d}fft_scatter`, skipped when the data is already contiguous complex. Twiddle tables
+//! (exp(-2 pi i k / n), computed in f64 on the host) are made once per plan. Results are unnormalized, as
+//! cuFFT's. Launches are synchronous: the stream of a plan is recorded only.
+//!
+//! Implemented (README, cuFFT): cufftCreate / Destroy, Plan1d / 2d / 3d / Many, MakePlan1d / 2d / 3d / Many /
+//! Many64, Estimate*, GetSize*, SetWorkArea, SetAutoAllocation, SetStream, GetVersion, GetProperty; ExecC2C, R2C,
+//! C2R, Z2Z, D2Z, Z2D (in place and out of place; in-place real transforms use cuFFT's padded layout).
+#![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
+
+use crate::agx::{self, Arg};
+use std::collections::HashMap;
+use std::os::raw::{c_int, c_longlong, c_void};
+use std::sync::{Mutex, OnceLock};
+
+pub type cufftResult = c_int;
+pub const CUFFT_SUCCESS: cufftResult = 0;
+pub const CUFFT_INVALID_PLAN: cufftResult = 1;
+pub const CUFFT_ALLOC_FAILED: cufftResult = 2;
+pub const CUFFT_INVALID_TYPE: cufftResult = 3;
+pub const CUFFT_INVALID_VALUE: cufftResult = 4;
+pub const CUFFT_INTERNAL_ERROR: cufftResult = 5;
+pub const CUFFT_EXEC_FAILED: cufftResult = 6;
+pub const CUFFT_SETUP_FAILED: cufftResult = 7;
+pub const CUFFT_INVALID_SIZE: cufftResult = 8;
+pub const CUFFT_NOT_SUPPORTED: cufftResult = 16;
+
+// cufftType
+pub const CUFFT_R2C: c_int = 0x2a;
+pub const CUFFT_C2R: c_int = 0x2c;
+pub const CUFFT_C2C: c_int = 0x29;
+pub const CUFFT_D2Z: c_int = 0x6a;
+pub const CUFFT_Z2D: c_int = 0x6c;
+pub const CUFFT_Z2Z: c_int = 0x69;
+
+pub const CUFFT_FORWARD: c_int = -1;
+pub const CUFFT_INVERSE: c_int = 1;
+
+pub type cufftHandle = c_int;
+
+type R = Result<(), cufftResult>;
+
+fn status(r: R) -> cufftResult {
+    match r {
+        Ok(()) => CUFFT_SUCCESS,
+        Err(e) => e,
+    }
+}
+
+fn fail(msg: impl std::fmt::Display, st: cufftResult) -> cufftResult {
+    if std::env::var_os("ZLUDA_FFT_TRACE").is_some() || st == CUFFT_EXEC_FAILED {
+        eprintln!("[zluda fft] {msg}");
+    }
+    st
+}
+
+/// The kernels (fft/zluda_fft.agx.o), loaded once
+fn library() -> Result<&'static agx::Library, cufftResult> {
+    static LIB: OnceLock<Result<agx::Library, String>> = OnceLock::new();
+    LIB.get_or_init(|| agx::Library::from_object(include_bytes!(concat!(env!("OUT_DIR"), "/zluda_fft.agx.o"))))
+        .as_ref()
+        .map_err(|e| fail(format!("cannot load the FFT kernels: {e}"), CUFFT_SETUP_FAILED))
+}
+
+fn kernel(name: &str) -> Result<agx::Kernel, cufftResult> {
+    static CACHE: OnceLock<Mutex<HashMap<String, agx::Kernel>>> = OnceLock::new();
+    let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(k) = c.lock().unwrap().get(name) {
+        return Ok(k.clone());
+    }
+    let k = library()?.kernel(name).map_err(|e| fail(e, CUFFT_INTERNAL_ERROR))?;
+    c.lock().unwrap().insert(name.to_string(), k.clone());
+    Ok(k)
+}
+
+const BLOCK: u32 = 256;
+
+/// One thread per element (the kernels loop over the rest)
+fn launch(name: &str, total: u64, args: &[Arg]) -> R {
+    if !crate::backend::use_agx() {
+        return Err(fail("cuFFT needs ZLUDA_METAL_BACKEND=agx", CUFFT_NOT_SUPPORTED));
+    }
+    if crate::cuda::current_sticky() != 0 {
+        return Err(CUFFT_EXEC_FAILED);
+    }
+    let grid = total.div_ceil(BLOCK as u64).clamp(1, 1 << 16) as u32;
+    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [BLOCK, 1, 1], args, 0)) {
+        0 => Ok(()),
+        e => Err(fail(format!("{name}: launch failed ({e})"), CUFFT_EXEC_FAILED)),
+    }
+}
+
+fn i32v(v: i64) -> Arg<'static> {
+    Arg::Value((v as i32).to_le_bytes().to_vec())
+}
+
+/// A device buffer, freed on drop
+struct Tmp(u64);
+impl Tmp {
+    fn new(bytes: u64) -> Result<Tmp, cufftResult> {
+        agx::alloc(bytes.max(16)).map(Tmp).map_err(|_| CUFFT_ALLOC_FAILED)
+    }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        agx::free(self.0);
+    }
+}
+
+unsafe fn upload(bytes: &[u8]) -> Result<Tmp, cufftResult> {
+    let t = Tmp::new(bytes.len() as u64)?;
+    let (p, n) = agx::host_pointer(t.0).ok_or(CUFFT_INTERNAL_ERROR)?;
+    if (n as usize) < bytes.len() {
+        return Err(CUFFT_INTERNAL_ERROR);
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    Ok(t)
+}
+
+/// The radices of one axis: prime factors, twos paired into fours (one pass instead of two, the same work)
+fn radices(mut n: i64) -> Vec<i64> {
+    let mut f = Vec::new();
+    while n % 4 == 0 {
+        f.push(4);
+        n /= 4;
+    }
+    if n % 2 == 0 {
+        f.push(2);
+        n /= 2;
+    }
+    let mut p = 3;
+    while p * p <= n {
+        while n % p == 0 {
+            f.push(p);
+            n /= p;
+        }
+        p += 2;
+    }
+    if n > 1 {
+        f.push(n);
+    }
+    f
+}
+
+/// A user layout (cufftPlanMany): element (i0, i1, i2) of transform b at b * dist + ((i0 * e1 + i1) * e2 + i2) * stride
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    stride: i64,
+    dist: i64,
+    e1: i64,
+    e2: i64,
+}
+
+struct Axis {
+    n: i64,
+    s: i64,
+    tw: Tmp,
+}
+
+pub struct Plan {
+    kind: c_int,
+    /// the logical dimensions, three of them (leading 1s for lower ranks)
+    dims: [i64; 3],
+    batch: i64,
+    /// the layouts given (None: cuFFT's default, chosen at execution for in-place real transforms)
+    inl: Option<Layout>,
+    outl: Option<Layout>,
+    axes: Vec<Axis>,
+    stream: *mut c_void,
+    work: u64,
+    auto_alloc: bool,
+}
+
+unsafe impl Send for Plan {}
+
+fn plans() -> &'static Mutex<HashMap<cufftHandle, Box<Plan>>> {
+    static P: OnceLock<Mutex<HashMap<cufftHandle, Box<Plan>>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_handle() -> cufftHandle {
+    static N: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn is_double(kind: c_int) -> bool {
+    matches!(kind, CUFFT_D2Z | CUFFT_Z2D | CUFFT_Z2Z)
+}
+
+fn kind_ok(kind: c_int) -> bool {
+    matches!(kind, CUFFT_R2C | CUFFT_C2R | CUFFT_C2C | CUFFT_D2Z | CUFFT_Z2D | CUFFT_Z2Z)
+}
+
+impl Plan {
+    fn elem(&self) -> u64 {
+        if is_double(self.kind) {
+            8
+        } else {
+            4
+        }
+    }
+    fn vol(&self) -> i64 {
+        self.dims.iter().product()
+    }
+    fn total(&self) -> i64 {
+        self.vol() * self.batch
+    }
+    /// The bytes of the contiguous complex work buffers execution allocates
+    fn work_size(&self) -> u64 {
+        2 * self.total() as u64 * 2 * self.elem()
+    }
+    fn prefix(&self) -> &'static str {
+        if is_double(self.kind) {
+            "d"
+        } else {
+            "s"
+        }
+    }
+}
+
+/// cuFFT's default layouts: the real side's last axis is padded to 2 (n / 2 + 1) reals for in-place transforms
+fn default_layout(dims: [i64; 3], half: bool, padded_real: bool) -> Layout {
+    let mut last = dims[2];
+    if half {
+        last = dims[2] / 2 + 1;
+    } else if padded_real {
+        last = 2 * (dims[2] / 2 + 1);
+    }
+    Layout { stride: 1, dist: dims[0] * dims[1] * last, e1: dims[1], e2: last }
+}
+
+unsafe fn make_plan(
+    kind: c_int,
+    rank: c_int,
+    n: *const c_int,
+    inembed: *const c_longlong,
+    istride: i64,
+    idist: i64,
+    onembed: *const c_longlong,
+    ostride: i64,
+    odist: i64,
+    batch: i64,
+    nembed_i32: (*const c_int, *const c_int),
+) -> Result<Plan, cufftResult> {
+    if !kind_ok(kind) {
+        return Err(CUFFT_INVALID_TYPE);
+    }
+    if !(1..=3).contains(&rank) || n.is_null() || batch < 1 {
+        return Err(CUFFT_INVALID_VALUE);
+    }
+    let r = rank as usize;
+    let mut dims = [1i64; 3];
+    for k in 0..r {
+        let v = *n.add(k) as i64;
+        if v < 1 {
+            return Err(CUFFT_INVALID_SIZE);
+        }
+        dims[3 - r + k] = v;
+    }
+    if dims.iter().product::<i64>() * batch > i32::MAX as i64 / 4 {
+        return Err(CUFFT_INVALID_SIZE);
+    }
+    let embed = |p64: *const c_longlong, p32: *const c_int, k: usize| -> i64 {
+        if !p64.is_null() {
+            *p64.add(k)
+        } else {
+            *p32.add(k) as i64
+        }
+    };
+    let layout = |p64: *const c_longlong, p32: *const c_int, stride: i64, dist: i64| -> Option<Layout> {
+        if p64.is_null() && p32.is_null() {
+            return None;
+        }
+        // the embed of each axis but the first; lower ranks are the last axes
+        let mut e = [1i64; 3];
+        for k in 1..r {
+            e[3 - r + k] = embed(p64, p32, k);
+        }
+        Some(Layout { stride, dist, e1: e[1], e2: e[2] })
+    };
+    let inl = layout(inembed, nembed_i32.0, istride, idist);
+    let outl = layout(onembed, nembed_i32.1, ostride, odist);
+    let double = is_double(kind);
+    let mut axes = Vec::new();
+    let mut s = 1;
+    for k in (0..3).rev() {
+        let len = dims[k];
+        if len > 1 {
+            axes.push(Axis { n: len, s, tw: twiddles(len, double)? });
+        }
+        s *= len;
+    }
+    Ok(Plan {
+        kind,
+        dims,
+        batch,
+        inl,
+        outl,
+        axes,
+        stream: std::ptr::null_mut(),
+        work: 0,
+        auto_alloc: true,
+    })
+}
+
+/// exp(-2 pi i k / n), k < n, interleaved
+unsafe fn twiddles(n: i64, double: bool) -> Result<Tmp, cufftResult> {
+    let mut b = Vec::with_capacity(n as usize * if double { 16 } else { 8 });
+    for k in 0..n {
+        // the angle reduced to the first octant's accuracy: k / n in [0, 1) exactly as a fraction
+        let a = -2.0 * std::f64::consts::PI * (k as f64) / (n as f64);
+        let (s, c) = a.sin_cos();
+        if double {
+            b.extend_from_slice(&c.to_le_bytes());
+            b.extend_from_slice(&s.to_le_bytes());
+        } else {
+            b.extend_from_slice(&(c as f32).to_le_bytes());
+            b.extend_from_slice(&(s as f32).to_le_bytes());
+        }
+    }
+    upload(&b)
+}
+
+fn contiguous_complex(l: &Layout, dims: [i64; 3]) -> bool {
+    l.stride == 1 && l.e1 == dims[1] && l.e2 == dims[2] && l.dist == dims.iter().product::<i64>()
+}
+
+unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_int]) -> R {
+    let g = plans().lock().unwrap();
+    let p = g.get(&plan).ok_or(CUFFT_INVALID_PLAN)?;
+    if !want.contains(&p.kind) {
+        return Err(CUFFT_INVALID_TYPE);
+    }
+    if dir != CUFFT_FORWARD && dir != CUFFT_INVERSE {
+        return Err(CUFFT_INVALID_VALUE);
+    }
+    if idata == 0 || odata == 0 {
+        return Err(CUFFT_INVALID_VALUE);
+    }
+    let pre = p.prefix();
+    let e = p.elem();
+    let dims = p.dims;
+    let total = p.total();
+    let in_place = idata == odata;
+    let (in_mode, out_mode, dir) = match p.kind {
+        CUFFT_R2C | CUFFT_D2Z => (1, 2, CUFFT_FORWARD),
+        CUFFT_C2R | CUFFT_Z2D => (2, 1, CUFFT_INVERSE),
+        _ => (0, 0, dir),
+    };
+    let inl = p.inl.unwrap_or_else(|| default_layout(dims, in_mode == 2, in_mode == 1 && in_place));
+    let outl = p.outl.unwrap_or_else(|| default_layout(dims, out_mode == 2, out_mode == 1 && in_place));
+    let cbytes = total as u64 * 2 * e;
+    let tmps = [Tmp::new(cbytes)?, Tmp::new(cbytes)?];
+    let sgn: Vec<u8> = if e == 8 {
+        (if dir == CUFFT_INVERSE { -1.0f64 } else { 1.0 }).to_le_bytes().to_vec()
+    } else {
+        (if dir == CUFFT_INVERSE { -1.0f32 } else { 1.0 }).to_le_bytes().to_vec()
+    };
+
+    // the source of the first pass: the user's data when it is contiguous complex, else a gathered copy
+    let mut cur = if in_mode == 0 && contiguous_complex(&inl, dims) {
+        idata
+    } else {
+        launch(&format!("{pre}fft_gather"), total as u64, &[
+            i32v(total), i32v(dims[0]), i32v(dims[1]), i32v(dims[2]), Arg::Addr(idata), i32v(inl.stride),
+            i32v(inl.dist), i32v(inl.e1), i32v(inl.e2), i32v(in_mode), Arg::Addr(tmps[0].0),
+        ])?;
+        tmps[0].0
+    };
+    let direct_out = out_mode == 0 && contiguous_complex(&outl, dims);
+    let mut passes: Vec<(i64, i64, i64, i64, u64)> = Vec::new();
+    for a in &p.axes {
+        let mut ns = 1;
+        for r in radices(a.n) {
+            passes.push((a.n, r, ns, a.s, a.tw.0));
+            ns *= r;
+        }
+    }
+    // all axes of length 1: a copy (radix 1). A pass in place goes to a work buffer, scattered back below.
+    let one = if passes.is_empty() { Some(twiddles(1, e == 8)?) } else { None };
+    if passes.is_empty() {
+        passes.push((1, 1, 1, 1, 0));
+    }
+    let n_passes = passes.len();
+    for (k, &(n, r, ns, s, tw)) in passes.iter().enumerate() {
+        let last = k + 1 == n_passes;
+        let free = if cur == tmps[0].0 { tmps[1].0 } else { tmps[0].0 };
+        let dst = if last && direct_out && odata != cur { odata } else { free };
+        let tw = if tw == 0 { one.as_ref().map(|t| t.0).ok_or(CUFFT_INTERNAL_ERROR)? } else { tw };
+        launch(&format!("{pre}fft_stage"), total as u64, &[
+            i32v(total), i32v(n), i32v(r), i32v(ns), i32v(s), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw),
+            Arg::Value(sgn.clone()),
+        ])?;
+        cur = dst;
+    }
+    if cur != odata {
+        let mode = out_mode;
+        launch(&format!("{pre}fft_scatter"), total as u64, &[
+            i32v(total), i32v(dims[0]), i32v(dims[1]), i32v(dims[2]), Arg::Addr(cur), Arg::Addr(odata),
+            i32v(outl.stride), i32v(outl.dist), i32v(outl.e1), i32v(outl.e2), i32v(mode),
+        ])?;
+    }
+    Ok(())
+}
+
+fn with_plan<T>(plan: cufftHandle, f: impl FnOnce(&mut Plan) -> T) -> Result<T, cufftResult> {
+    let mut g = plans().lock().unwrap();
+    let p = g.get_mut(&plan).ok_or(CUFFT_INVALID_PLAN)?;
+    Ok(f(p))
+}
+
+/// Replaces the plan of a handle (cufftCreate's empty one, or a made one)
+unsafe fn install(handle: cufftHandle, p: Plan, work: *mut usize) -> R {
+    if !crate::backend::use_agx() {
+        return Err(fail("cuFFT needs ZLUDA_METAL_BACKEND=agx", CUFFT_NOT_SUPPORTED));
+    }
+    library()?;
+    if !work.is_null() {
+        *work = p.work_size() as usize;
+    }
+    let mut g = plans().lock().unwrap();
+    let slot = g.get_mut(&handle).ok_or(CUFFT_INVALID_PLAN)?;
+    let stream = slot.stream;
+    **slot = p;
+    slot.stream = stream;
+    Ok(())
+}
+
+fn empty_plan() -> Plan {
+    Plan {
+        kind: 0,
+        dims: [1; 3],
+        batch: 0,
+        inl: None,
+        outl: None,
+        axes: Vec::new(),
+        stream: std::ptr::null_mut(),
+        work: 0,
+        auto_alloc: true,
+    }
+}
+
+unsafe fn create() -> Result<cufftHandle, cufftResult> {
+    let h = next_handle();
+    plans().lock().unwrap().insert(h, Box::new(empty_plan()));
+    Ok(h)
+}
+
+unsafe fn plan_nd(handle: cufftHandle, dims: &[c_int], kind: c_int, batch: c_int, work: *mut usize) -> R {
+    let p = make_plan(kind, dims.len() as c_int, dims.as_ptr(), std::ptr::null(), 1, 0, std::ptr::null(), 1, 0,
+                      batch as i64, (std::ptr::null(), std::ptr::null()))?;
+    install(handle, p, work)
+}
+
+unsafe fn plan_many(handle: cufftHandle, rank: c_int, n: *const c_int, inembed: (*const c_longlong, *const c_int),
+                    istride: i64, idist: i64, onembed: (*const c_longlong, *const c_int), ostride: i64, odist: i64,
+                    kind: c_int, batch: i64, work: *mut usize) -> R {
+    let p = make_plan(kind, rank, n, inembed.0, istride, idist, onembed.0, ostride, odist, batch,
+                      (inembed.1, onembed.1))?;
+    install(handle, p, work)
+}
+
+/// The work size of a plan without making it (the buffers execution allocates)
+fn estimate(dims: &[i64], kind: c_int, batch: i64) -> usize {
+    let e = if is_double(kind) { 8 } else { 4 };
+    (2 * dims.iter().product::<i64>() * batch.max(1) * 2 * e) as usize
+}
+
+// ================================================================================================= entry points
+
+macro_rules! entry {
+    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "system" fn $name($($a: $t),*) -> cufftResult {
+            status((|| -> R { $body })())
+        }
+    )*};
+}
+
+entry! {
+    fn cufftCreate(plan: *mut cufftHandle) {
+        if plan.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        *plan = create()?;
+        Ok(())
+    }
+    fn cufftDestroy(plan: cufftHandle) {
+        plans().lock().unwrap().remove(&plan).map(|_| ()).ok_or(CUFFT_INVALID_PLAN)
+    }
+    fn cufftPlan1d(plan: *mut cufftHandle, nx: c_int, kind: c_int, batch: c_int) {
+        if plan.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let h = create()?;
+        match plan_nd(h, &[nx], kind, batch, std::ptr::null_mut()) {
+            Ok(()) => {
+                *plan = h;
+                Ok(())
+            }
+            Err(e) => {
+                plans().lock().unwrap().remove(&h);
+                Err(e)
+            }
+        }
+    }
+    fn cufftPlan2d(plan: *mut cufftHandle, nx: c_int, ny: c_int, kind: c_int) {
+        if plan.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let h = create()?;
+        match plan_nd(h, &[nx, ny], kind, 1, std::ptr::null_mut()) {
+            Ok(()) => {
+                *plan = h;
+                Ok(())
+            }
+            Err(e) => {
+                plans().lock().unwrap().remove(&h);
+                Err(e)
+            }
+        }
+    }
+    fn cufftPlan3d(plan: *mut cufftHandle, nx: c_int, ny: c_int, nz: c_int, kind: c_int) {
+        if plan.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let h = create()?;
+        match plan_nd(h, &[nx, ny, nz], kind, 1, std::ptr::null_mut()) {
+            Ok(()) => {
+                *plan = h;
+                Ok(())
+            }
+            Err(e) => {
+                plans().lock().unwrap().remove(&h);
+                Err(e)
+            }
+        }
+    }
+    fn cufftPlanMany(plan: *mut cufftHandle, rank: c_int, n: *mut c_int, inembed: *mut c_int, istride: c_int,
+                     idist: c_int, onembed: *mut c_int, ostride: c_int, odist: c_int, kind: c_int, batch: c_int) {
+        if plan.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let h = create()?;
+        match plan_many(h, rank, n, (std::ptr::null(), inembed), istride as i64, idist as i64,
+                        (std::ptr::null(), onembed), ostride as i64, odist as i64, kind, batch as i64,
+                        std::ptr::null_mut()) {
+            Ok(()) => {
+                *plan = h;
+                Ok(())
+            }
+            Err(e) => {
+                plans().lock().unwrap().remove(&h);
+                Err(e)
+            }
+        }
+    }
+    fn cufftMakePlan1d(plan: cufftHandle, nx: c_int, kind: c_int, batch: c_int, work: *mut usize) {
+        plan_nd(plan, &[nx], kind, batch, work)
+    }
+    fn cufftMakePlan2d(plan: cufftHandle, nx: c_int, ny: c_int, kind: c_int, work: *mut usize) {
+        plan_nd(plan, &[nx, ny], kind, 1, work)
+    }
+    fn cufftMakePlan3d(plan: cufftHandle, nx: c_int, ny: c_int, nz: c_int, kind: c_int, work: *mut usize) {
+        plan_nd(plan, &[nx, ny, nz], kind, 1, work)
+    }
+    fn cufftMakePlanMany(plan: cufftHandle, rank: c_int, n: *mut c_int, inembed: *mut c_int, istride: c_int,
+                         idist: c_int, onembed: *mut c_int, ostride: c_int, odist: c_int, kind: c_int, batch: c_int,
+                         work: *mut usize) {
+        plan_many(plan, rank, n, (std::ptr::null(), inembed), istride as i64, idist as i64,
+                  (std::ptr::null(), onembed), ostride as i64, odist as i64, kind, batch as i64, work)
+    }
+    fn cufftMakePlanMany64(plan: cufftHandle, rank: c_int, n: *mut c_longlong, inembed: *mut c_longlong,
+                           istride: c_longlong, idist: c_longlong, onembed: *mut c_longlong, ostride: c_longlong,
+                           odist: c_longlong, kind: c_int, batch: c_longlong, work: *mut usize) {
+        if n.is_null() || !(1..=3).contains(&rank) {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let mut n32 = [0 as c_int; 3];
+        for k in 0..rank as usize {
+            let v = *n.add(k);
+            if v < 1 || v > i32::MAX as i64 {
+                return Err(CUFFT_INVALID_SIZE);
+            }
+            n32[k] = v as c_int;
+        }
+        plan_many(plan, rank, n32.as_ptr(), (inembed, std::ptr::null()), istride, idist, (onembed, std::ptr::null()),
+                  ostride, odist, kind, batch, work)
+    }
+    fn cufftEstimate1d(nx: c_int, kind: c_int, batch: c_int, work: *mut usize) {
+        if work.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        *work = estimate(&[nx as i64], kind, batch as i64);
+        Ok(())
+    }
+    fn cufftEstimate2d(nx: c_int, ny: c_int, kind: c_int, work: *mut usize) {
+        if work.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        *work = estimate(&[nx as i64, ny as i64], kind, 1);
+        Ok(())
+    }
+    fn cufftEstimate3d(nx: c_int, ny: c_int, nz: c_int, kind: c_int, work: *mut usize) {
+        if work.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        *work = estimate(&[nx as i64, ny as i64, nz as i64], kind, 1);
+        Ok(())
+    }
+    fn cufftEstimateMany(rank: c_int, n: *mut c_int, _inembed: *mut c_int, _istride: c_int, _idist: c_int,
+                         _onembed: *mut c_int, _ostride: c_int, _odist: c_int, kind: c_int, batch: c_int,
+                         work: *mut usize) {
+        if work.is_null() || n.is_null() || !(1..=3).contains(&rank) {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        let dims: Vec<i64> = (0..rank as usize).map(|k| *n.add(k) as i64).collect();
+        *work = estimate(&dims, kind, batch as i64);
+        Ok(())
+    }
+    fn cufftGetSize1d(_plan: cufftHandle, nx: c_int, kind: c_int, batch: c_int, work: *mut usize) {
+        cufftEstimate1d(nx, kind, batch, work);
+        Ok(())
+    }
+    fn cufftGetSize2d(_plan: cufftHandle, nx: c_int, ny: c_int, kind: c_int, work: *mut usize) {
+        cufftEstimate2d(nx, ny, kind, work);
+        Ok(())
+    }
+    fn cufftGetSize3d(_plan: cufftHandle, nx: c_int, ny: c_int, nz: c_int, kind: c_int, work: *mut usize) {
+        cufftEstimate3d(nx, ny, nz, kind, work);
+        Ok(())
+    }
+    fn cufftGetSizeMany(_plan: cufftHandle, rank: c_int, n: *mut c_int, inembed: *mut c_int, istride: c_int,
+                        idist: c_int, onembed: *mut c_int, ostride: c_int, odist: c_int, kind: c_int, batch: c_int,
+                        work: *mut usize) {
+        match cufftEstimateMany(rank, n, inembed, istride, idist, onembed, ostride, odist, kind, batch, work) {
+            0 => Ok(()),
+            e => Err(e),
+        }
+    }
+    fn cufftGetSize(plan: cufftHandle, work: *mut usize) {
+        if work.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        *work = with_plan(plan, |p| p.work_size())? as usize;
+        Ok(())
+    }
+    fn cufftSetWorkArea(plan: cufftHandle, area: *mut c_void) {
+        // execution allocates its own buffers: the area is recorded only
+        with_plan(plan, |p| p.work = area as u64)
+    }
+    fn cufftSetAutoAllocation(plan: cufftHandle, auto: c_int) {
+        with_plan(plan, |p| p.auto_alloc = auto != 0)
+    }
+    fn cufftSetStream(plan: cufftHandle, stream: *mut c_void) {
+        with_plan(plan, |p| p.stream = stream)
+    }
+    fn cufftGetVersion(version: *mut c_int) {
+        if version.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        *version = 11200;
+        Ok(())
+    }
+    fn cufftGetProperty(kind: c_int, value: *mut c_int) {
+        if value.is_null() {
+            return Err(CUFFT_INVALID_VALUE);
+        }
+        // MAJOR_VERSION, MINOR_VERSION, PATCH_LEVEL
+        *value = match kind {
+            0 => 11,
+            1 => 2,
+            2 => 0,
+            _ => return Err(CUFFT_INVALID_VALUE),
+        };
+        Ok(())
+    }
+    fn cufftExecC2C(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void, direction: c_int) {
+        exec(plan, idata as u64, odata as u64, direction, &[CUFFT_C2C])
+    }
+    fn cufftExecZ2Z(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void, direction: c_int) {
+        exec(plan, idata as u64, odata as u64, direction, &[CUFFT_Z2Z])
+    }
+    fn cufftExecR2C(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void) {
+        exec(plan, idata as u64, odata as u64, CUFFT_FORWARD, &[CUFFT_R2C])
+    }
+    fn cufftExecD2Z(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void) {
+        exec(plan, idata as u64, odata as u64, CUFFT_FORWARD, &[CUFFT_D2Z])
+    }
+    fn cufftExecC2R(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void) {
+        exec(plan, idata as u64, odata as u64, CUFFT_INVERSE, &[CUFFT_C2R])
+    }
+    fn cufftExecZ2D(plan: cufftHandle, idata: *mut c_void, odata: *mut c_void) {
+        exec(plan, idata as u64, odata as u64, CUFFT_INVERSE, &[CUFFT_Z2D])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::radices;
+
+    #[test]
+    fn factors() {
+        assert_eq!(radices(1024), vec![4, 4, 4, 4, 4]);
+        assert_eq!(radices(2048), vec![4, 4, 4, 4, 4, 2]);
+        assert_eq!(radices(360), vec![4, 2, 3, 3, 5]);
+        assert_eq!(radices(1009), vec![1009]);
+        assert_eq!(radices(1), Vec::<i64>::new());
+    }
+}

@@ -737,6 +737,14 @@ fn axis_passes(a: &Axis, idx: usize, double: bool, small_ok: bool) -> Vec<Pass> 
         passes.push((a.n, 0, 1, 1, a.tw.0, 0));
         return passes;
     }
+    // a strided power-of-two axis (a power-of-two stride) in one launch: tiles of adjacent columns in threadgroup
+    // memory ({pre}fft_small_c; radix -5 here, Ns = the stride)
+    if small_ok && a.s > 1 && a.s & (a.s - 1) == 0 && a.n >= 16 && a.n & (a.n - 1) == 0 && a.n <= contig_max(double)
+        && std::env::var_os("ZLUDA_FFT_NO_COLS").is_none()
+    {
+        passes.push((a.n, -5, a.s, a.s, a.tw.0, 0));
+        return passes;
+    }
     // any other length of radices 2, 3, 4, 5, 7, 8 (at most 6) within half the threadgroup memory: one launch of
     // {pre}fft_smix
     let rs = radices_mix(a.n);
@@ -826,6 +834,7 @@ unsafe fn run_pass(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst:
                 ("", n, 1, n, 0, 1, 0, 1, c)
             }
             -1 => ("_c", n2, n1, n, 1, n1, 1, n1, pow2_floor((sm / n2).min(n1).min(tile_cols(n2)))),
+            -5 => ("_c", n, ns, n * ns, 1, ns, 1, ns, pow2_floor((sm / n).min(ns).min(tile_cols(n)))),
             _ => ("_t", n1, n2, n, n1, 1, 1, n2, pow2_floor((sm / n1).min(n2).min(tile_cols(n1)))),
         };
         let tw2 = if tw2 == 0 { tw } else { tw2 };

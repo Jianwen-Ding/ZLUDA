@@ -707,22 +707,22 @@ for dt in (np.complex64, np.complex128):
         e = max(e, crel(b.get(px, x0), wx2), crel(b.get(py, y0), wy2))
         return e, ctol(dt, n)
 
-    for trans in (N, T, 2):
+    for trans, m, n, lda, incx, incy in ((N, 45, 70, 47, 1, -2), (T, 45, 70, 47, 1, -2), (2, 45, 70, 47, 1, -2),
+                                          (N, 40, 1500, 41, 2, 1), (2, 1300, 30, 1301, 1, 1), (T, 1100, 50, 1100, 3, 1)):
         @case
-        def complex_gemv(b, dt=dt, trans=trans):
+        def complex_gemv(b, dt=dt, trans=trans, m=m, n=n, lda=lda, incx=incx, incy=incy):
             Pc, rt, real = CPX[dt]
-            m, n, lda = 45, 70, 47
             A = (rng.standard_normal((n, lda)) + 1j * rng.standard_normal((n, lda))).astype(dt)
             Am = A.astype(np.complex128)[:, :m].T
             op = {N: Am, T: Am.T, 2: Am.conj().T}[trans]
-            x, ix = cstrided(op.shape[1], 1, dt)
-            y, iy = cstrided(op.shape[0], -2, dt)
+            x, ix = cstrided(op.shape[1], incx, dt)
+            y, iy = cstrided(op.shape[0], incy, dt)
             pa, _ = b.dev(A)
             px, _ = b.dev(x)
             py, y0 = b.dev(y)
             al, be = 1 + 0.5j, -0.25 + 1j
-            b.call("cublas%sgemv_v2" % Pc, b.h, trans, m, n, cptr(al, rt)[0], c_void_p(pa), lda, c_void_p(px), 1,
-                   cptr(be, rt)[0], c_void_p(py), -2)
+            b.call("cublas%sgemv_v2" % Pc, b.h, trans, m, n, cptr(al, rt)[0], c_void_p(pa), lda, c_void_p(px), incx,
+                   cptr(be, rt)[0], c_void_p(py), incy)
             want = y0.astype(np.complex128).copy()
             want[iy] = al * op @ x.astype(np.complex128)[ix] + be * want[iy]
             return crel(b.get(py, y0), want), ctol(dt, n)

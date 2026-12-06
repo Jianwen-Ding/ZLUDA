@@ -3,8 +3,12 @@
 //!
 //! The device code is MLIR (fft/gen_kernels.py, the GPU dialect) compiled by the LLVM fork's MLIR like cuBLAS's
 //! (src/blas.rs): GPU -> AIR -> an AGX object. A transform is a chain of mixed-radix Stockham passes
-//! (`{s,d}fft_bfly{2,3,4,5,7,8,16}`, one thread per butterfly, or `{s,d}fft_stage` for other radices; one launch per radix of each axis, axes last to first) over contiguous complex buffers, any
-//! length (radices 2, 3, 4, 5, 7, ... and any larger prime as one pass). The user's layout (cufftPlanMany's embed,
+//! (`{s,d}fft_bfly{2,3,4,5,7,8,16}`, one thread per butterfly, or `{s,d}fft_stage` for other radices; one launch
+//! per radix of each axis, axes last to first) over contiguous complex buffers, any length (radices 2, 3, 4, 5, 7,
+//! ... and any larger prime as one pass). A contiguous power-of-two axis of up to 4096 (f32) / 2048 (f64) points is
+//! one launch instead (`{s,d}fft_small*`: tiles of transforms in threadgroup memory, every pass between
+//! barriers); a longer one up to that squared, n = n1 n2, is two (n1 strided n2-point transforms, then the
+//! twiddles and n2 n1-point transforms stored transposed; tiles of adjacent columns keep the accesses contiguous). The user's layout (cufftPlanMany's embed,
 //! stride and distance; real input or output; the half spectrum of R2C / C2R) is moved to and from that by
 //! `{s,d}fft_gather` / `{s,d}fft_scatter`, skipped when the data is already contiguous complex. Twiddle tables
 //! (exp(-2 pi i k / n), computed in f64 on the host) are made once per plan. Results are unnormalized, as
@@ -97,6 +101,22 @@ fn launch(name: &str, total: u64, args: &[Arg]) -> R {
     }
 }
 
+fn env_i64(name: &str, d: i64) -> i64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+
+/// points per workgroup {s,d}fft_small aims for on short contiguous transforms
+fn tile_points() -> i64 {
+    env_i64("ZLUDA_FFT_TILE_POINTS", 1024)
+}
+
+/// transforms per workgroup (adjacent columns) on the halves of a split axis of n-point transforms: about
+/// tile_points() points, at least 4 columns from n = 1024 (simulated: 65536 = 256 x 256 best at 4, 262144 at 2,
+/// 2^20 at 4)
+fn tile_cols(n: i64) -> i64 {
+    env_i64("ZLUDA_FFT_TILE_COLS", (tile_points() / n).max(if n >= 1024 { 4 } else { 1 }))
+}
+
 /// A launch of `grid` workgroups of `block` threads
 fn launch_block(name: &str, grid: u32, block: u32, args: &[Arg]) -> R {
     if !crate::backend::use_agx() {
@@ -184,6 +204,28 @@ struct Axis {
     n: i64,
     s: i64,
     tw: Tmp,
+    /// a long power-of-two axis split n = n1 n2 ({pre}fft_small twice): n2 and the n1- and n2-point tables
+    split: Option<(i64, Tmp, Tmp)>,
+}
+
+/// Points of {s,d}fft_small's threadgroup memory (a workgroup's transforms together)
+fn small_max(double: bool) -> i64 {
+    if double { 2048 } else { 4096 }
+}
+
+/// The longest contiguous power-of-two axis transformed whole by {s,d}fft_small (longer ones split)
+fn contig_max(double: bool) -> i64 {
+    env_i64("ZLUDA_FFT_CONTIG_MAX", small_max(double)).min(small_max(double))
+}
+
+/// n2 of a long axis n = n1 n2 split over {s,d}fft_small
+fn split_n2(n: i64) -> i64 {
+    1i64 << n.trailing_zeros().div_ceil(2)
+}
+
+/// The largest power of two <= v
+fn pow2_floor(v: i64) -> i64 {
+    1i64 << (63 - v.max(1).leading_zeros())
 }
 
 pub struct Plan {
@@ -315,7 +357,14 @@ unsafe fn make_plan(
     for k in (0..3).rev() {
         let len = dims[k];
         if len > 1 {
-            axes.push(Axis { n: len, s, tw: twiddles(len, double)? });
+            let m = small_max(double);
+            let split = if s == 1 && len > contig_max(double) && len >= 256 && len <= m * m && len & (len - 1) == 0 {
+                let n2 = split_n2(len);
+                Some((n2, twiddles(len / n2, double)?, twiddles(n2, double)?))
+            } else {
+                None
+            };
+            axes.push(Axis { n: len, s, tw: twiddles(len, double)?, split });
         }
         s *= len;
     }
@@ -397,39 +446,67 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
         tmps[0].0
     };
     let direct_out = out_mode == 0 && contiguous_complex(&outl, dims);
-    let mut passes: Vec<(i64, i64, i64, i64, u64)> = Vec::new();
-    let small_max = if e == 8 { 2048 } else { 4096 };
+    let small_ok = std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none();
+    // (length, radix, Ns, stride, twiddles, second table): radix 0 = {pre}fft_small on a whole contiguous axis;
+    // -1 / -2 = the two halves of a split long axis (Ns = n2)
+    let mut passes: Vec<(i64, i64, i64, i64, u64, u64)> = Vec::new();
     for a in &p.axes {
-        // a contiguous power-of-two axis that fits threadgroup memory: every pass in one launch ({pre}fft_small,
-        // r = 0 here)
-        if a.s == 1 && a.n >= 16 && a.n <= small_max && a.n & (a.n - 1) == 0 && std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none() {
-            passes.push((a.n, 0, 1, 1, a.tw.0));
+        if small_ok && a.s == 1 && a.n >= 16 && a.n & (a.n - 1) == 0 && a.n <= contig_max(e == 8) {
+            passes.push((a.n, 0, 1, 1, a.tw.0, 0));
+            continue;
+        }
+        if let (true, Some((n2, t1, t2))) = (small_ok && std::env::var_os("ZLUDA_FFT_NO_SPLIT").is_none(), &a.split) {
+            passes.push((a.n, -1, *n2, 1, t2.0, 0));
+            passes.push((a.n, -2, *n2, 1, t1.0, a.tw.0));
             continue;
         }
         let mut ns = 1;
         for r in radices(a.n) {
-            passes.push((a.n, r, ns, a.s, a.tw.0));
+            passes.push((a.n, r, ns, a.s, a.tw.0, 0));
             ns *= r;
         }
     }
     // all axes of length 1: a copy (radix 1). A pass in place goes to a work buffer, scattered back below.
     let one = if passes.is_empty() { Some(twiddles(1, e == 8)?) } else { None };
     if passes.is_empty() {
-        passes.push((1, 1, 1, 1, 0));
+        passes.push((1, 1, 1, 1, 0, 0));
     }
     let n_passes = passes.len();
-    for (k, &(n, r, ns, s, tw)) in passes.iter().enumerate() {
+    for (k, &(n, r, ns, s, tw, tw2)) in passes.iter().enumerate() {
         let last = k + 1 == n_passes;
         let free = if cur == tmps[0].0 { tmps[1].0 } else { tmps[0].0 };
         let dst = if last && direct_out && odata != cur { odata } else { free };
         let tw = if tw == 0 { one.as_ref().map(|t| t.0).ok_or(CUFFT_INTERNAL_ERROR)? } else { tw };
-        if r == 0 {
-            let lg = n.trailing_zeros() as i64;
-            let block = (n / 4) as u32;
-            let grid = ((total / n) as u64).clamp(1, 1 << 16) as u32;
-            launch_block(&format!("{pre}fft_small"), grid, block, &[
-                i32v(total), i32v(n), i32v(lg / 2), i32v(lg % 2), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw),
-                Arg::Value(sgn.clone()),
+        if r <= 0 {
+            let sm = small_max(e == 8);
+            let (n2, n1) = (ns, n / ns);
+            // (variant, transform length, S, D, T1, E1, T2, E2, transforms per workgroup)
+            let (var, len, sv, d, t1, e1, t2, e2, c) = match r {
+                0 => {
+                    let nt = total / n;
+                    let c = pow2_floor((sm / n).min(nt & -nt).min((tile_points() / n).max(1)));
+                    ("", n, 1, n, 0, 1, 0, 1, c)
+                }
+                -1 => ("_c", n2, n1, n, 1, n1, 1, n1, pow2_floor((sm / n2).min(n1).min(tile_cols(n2)))),
+                _ => ("_t", n1, n2, n, n1, 1, 1, n2, pow2_floor((sm / n1).min(n2).min(tile_cols(n1)))),
+            };
+            let tw2 = if tw2 == 0 { tw } else { tw2 };
+            let lg = len.trailing_zeros() as i64;
+            // c len / 4 radix-4 butterflies: two per thread above 512 (occupancy at the kernel's registers)
+            let bfl = c * len / 4;
+            // (a single transform with fewer registers: up to 1024 threads)
+            let (block, kk) = if c == 1 && var.is_empty() && bfl > 512 {
+                (bfl as u32, "_1")
+            } else if bfl > 512 {
+                ((bfl / 2) as u32, "_k2")
+            } else {
+                (bfl as u32, "")
+            };
+            let grid = ((total / len / c) as u64).clamp(1, 1 << 16) as u32;
+            launch_block(&format!("{pre}fft_small{var}{kk}"), grid, block, &[
+                i32v(total), i32v(len), i32v(lg / 2), i32v(lg % 2), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw),
+                Arg::Value(sgn.clone()), i32v(sv), i32v(d), i32v(t1), i32v(e1), i32v(t2), i32v(e2), Arg::Addr(tw2),
+                i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(sv.trailing_zeros() as i64),
             ])?;
             cur = dst;
             continue;

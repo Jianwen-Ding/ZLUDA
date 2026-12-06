@@ -292,7 +292,8 @@ def bfly(p, t, r, tag=None, shared=False):
             idx = v("i")
             w.append("        %s = arith.addi %s, %s : i32" % (idx, N("%j"), N("%%np%d" % q)))
         if shared:
-            pos = idx
+            pos = v("p")
+            w.append("        %s = arith.addi %s, %s : i32" % (pos, idx, N("%off")))
         else:
             ps = v("p")
             w.append("        %s = arith.muli %s, %%s : i32" % (ps, idx))
@@ -313,7 +314,8 @@ def bfly(p, t, r, tag=None, shared=False):
         o = v("o")
         w.append("        %s = arith.addi %s, %s : i32" % (o, N("%ob1"), N("%%nso%d" % tt) if tt else "%c0"))
         if shared:
-            pos = o
+            pos = v("p")
+            w.append("        %s = arith.addi %s, %s : i32" % (pos, o, N("%off")))
         else:
             os_ = v("p")
             w.append("        %s = arith.muli %s, %%s : i32" % (os_, o))
@@ -359,38 +361,94 @@ def bfly(p, t, r, tag=None, shared=False):
 SMALL = {"f32": 4096, "f64": 2048}
 
 
-def small(p, t):
-    """{p}fft_small: a whole power-of-two transform (16 <= n <= SMALL[t], contiguous, s = 1) per workgroup of n / 4
-    threads, in threadgroup memory: loaded once, np4 radix-4 Stockham passes (then one radix-2 pass if `odd`) in
-    place (every thread's inputs read before a barrier, outputs written after it), stored once. One launch for the
-    axis instead of one per pass."""
+def small(p, t, var="", K=1, one=False):
+    """{p}fft_small: C power-of-two transforms of n points (16 <= C n <= SMALL[t]) per workgroup of C n / 4 threads, in
+    threadgroup memory: loaded once, np4 radix-4 Stockham passes (then one radix-2 pass if `odd`) in place (every
+    thread's inputs read before a barrier, outputs written after it), stored once. One launch for the axis instead
+    of one per pass.
+
+    Transform b (of total / n, tile b / C) is read at (b / S) D + (b % S) T1 + e E1 and written at
+    (b / S) D + (b % S) T2 + e E2 (contiguous: S = 1, D = n, E1 = E2 = 1); with twf, input e is first multiplied by
+    tw[e (b % S)] (the four-step split of a long axis: n2-point transforms at stride n1, then the twiddles and
+    n1-point transforms written transposed). cfi / cfo: the tile's loads / stores go across its transforms first
+    (adjacent in memory when T = 1) instead of along them."""
     sh = SMALL[t]
-    c4, s4 = bfly(p, t, 4, tag="r4", shared=True)
-    ca, sa = bfly(p, t, 2, tag="ra", shared=True)
-    cb, sb = bfly(p, t, 2, tag="rb", shared=True)
+    # K radix-4 butterflies per thread (then 2 K radix-2): thread tid's k-th is u = tid + k block_dim
+    b4 = [bfly(p, t, 4, tag="r4_%d" % k, shared=True) for k in range(K)]
+    b2 = [bfly(p, t, 2, tag="r2_%d" % k, shared=True) for k in range(2 * K)]
 
     def j(body):
         return "\n".join(body).replace("SHN", str(sh))
 
-    def setup(tag, r, jv, ns):
-        return """        %j_{g} = arith.addi {jv}, %c0 : i32
-        %k_{g} = arith.remui %j_{g}, {ns} : i32
-        %blk_{g} = arith.divui %j_{g}, {ns} : i32
-        %nsr_{g} = arith.muli {ns}, %c{r} : i32
-        %m_{g} = arith.divui %n, %nsr_{g} : i32
-        %km_{g} = arith.muli %k_{g}, %m_{g} : i32
-        %ob_{g} = arith.muli %blk_{g}, %nsr_{g} : i32
+    def setup(tag, r, k, ns, lns):
+        """butterfly u = tid + k block_dim of radix r at Ns = ns = 2^lns (powers of two: shifts and masks)"""
+        npt, lnpt, lr = ("%q4", "%lq4", "%c2") if r == 4 else ("%h2", "%lh2", "%c1")
+        if one:  # a single transform per workgroup: u < n / r, no offset
+            head = """        %j_{g} = arith.addi %tid0, %kb{k} : i32
+        %off_{g} = arith.addi %c0, %c0 : i32
+"""
+        else:
+            head = """        %u_{g} = arith.addi %tid0, %kb{k} : i32
+        %tc_{g} = arith.shrui %u_{g}, {lnpt} : i32
+        %nm_{g} = arith.subi {npt}, %c1 : i32
+        %j_{g} = arith.andi %u_{g}, %nm_{g} : i32
+        %off_{g} = arith.shli %tc_{g}, %lg : i32
+"""
+        return (head + """        %nsm_{g} = arith.subi {ns}, %c1 : i32
+        %k_{g} = arith.andi %j_{g}, %nsm_{g} : i32
+        %blk_{g} = arith.shrui %j_{g}, {lns} : i32
+        %lnsr_{g} = arith.addi {lns}, {lr} : i32
+        %nsr_{g} = arith.shli {ns}, {lr} : i32
+        %lm_{g} = arith.subi %lg, %lnsr_{g} : i32
+        %km_{g} = arith.shli %k_{g}, %lm_{g} : i32
+        %ob_{g} = arith.shli %blk_{g}, %lnsr_{g} : i32
         %ob1_{g} = arith.addi %ob_{g}, %k_{g} : i32
-""".format(g=tag, r=r, jv=jv, ns=ns) + "".join("        %%nso%d_%s = arith.muli %s, %%c%d : i32\n" % (q, tag, ns, q) for q in range(1, r))
+""").format(g=tag, k=k, ns=ns, lns=lns, npt=npt, lnpt=lnpt, lr=lr) + "".join("        %%nso%d_%s = arith.muli %s, %%c%d : i32\n" % (q, tag, ns, q) for q in range(1, r)) + "".join("        %%np%d_%s = arith.muli %s, %%c%d : i32\n" % (q, tag, npt, q) for q in range(1, r))
 
-    return """    gpu.func @{p}fft_small(%total: i32, %n: i32, %np4: i32, %odd: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}) workgroup(%sre: memref<{sh}x{t}, 3>, %sim: memref<{sh}x{t}, 3>) kernel {{
+    # variants: "" contiguous transforms; "_c" loads and stores across the tile (the strided half of a split axis);
+    # "_t" the twiddles, loads along and stores across (the other half)
+    cfi, cfo, twf = {"": (False, False, False), "_c": (True, True, False), "_t": (False, True, True)}[var]
+
+    def elem(cf):
+        """the tile's element l: transform c, point e, b, and its (b / S) D + (b % S) T term"""
+        across = cfi if cf == "cfi" else cfo
+        return ("""          %c_{cf} = arith.andi %l, %Cm : i32
+          %e_{cf} = arith.shrui %l, %lC : i32
+""" if across else """          %c_{cf} = arith.shrui %l, %lg : i32
+          %e_{cf} = arith.andi %l, %nm : i32
+""").format(cf=cf) + """          %b_{cf} = arith.addi %tb0, %c_{cf} : i32
+          %bo_{cf} = arith.shrui %b_{cf}, %lS : i32
+          %bi_{cf} = arith.andi %b_{cf}, %Sm : i32
+          %bod_{cf} = arith.muli %bo_{cf}, %D : i32
+          %se_{cf} = arith.shli %c_{cf}, %lg : i32
+          %ss_{cf} = arith.addi %se_{cf}, %e_{cf} : i32
+          %ie = arith.index_cast %ss_{cf} : i32 to index
+""".format(cf=cf)
+
+    tw_in = """            %te = arith.muli %e_cfi, %bi_cfi : i32
+            %t0 = arith.addi %te, %te : i32
+            %t1 = arith.addi %t0, %c1 : i32
+            %ti0 = arith.index_cast %t0 : i32 to index
+            %ti1 = arith.index_cast %t1 : i32 to index
+            %wr = memref.load %tw[%ti0] : memref<?x{t}, 1>
+            %wi0 = memref.load %tw[%ti1] : memref<?x{t}, 1>
+            %wi = arith.mulf %wi0, %sgn : {t}
+            %q0 = arith.mulf %xi0, %wi : {t}
+            %nq0 = arith.negf %q0 : {t}
+            %xr = math.fma %xr0, %wr, %nq0 : {t}
+            %q1 = arith.mulf %xi0, %wr : {t}
+            %xi = math.fma %xr0, %wi, %q1 : {t}
+""".format(t=t) if twf else """            %xr = arith.addf %xr0, %zf : {t}
+            %xi = arith.addf %xi0, %zf : {t}
+""".format(t=t)
+    return """    gpu.func @{p}fft_small{var}{kk}(%total: i32, %n: i32, %np4: i32, %odd: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %S: i32, %D: i32, %T1: i32, %E1: i32, %T2: i32, %E2: i32, %tw: memref<?x{t}, 1>, %C: i32, %lg: i32, %lC: i32, %lS: i32) workgroup(%sre: memref<{sh}x{t}, 3>, %sim: memref<{sh}x{t}, 3>) kernel {{
       %bidx = gpu.block_id x
       %gdx = gpu.grid_dim x
       %tidx = gpu.thread_id x
       %bdx = gpu.block_dim x
       %bid = arith.index_cast %bidx : index to i32
       %gd = arith.index_cast %gdx : index to i32
-      %tid = arith.index_cast %tidx : index to i32
+      %tid0 = arith.index_cast %tidx : index to i32
       %bd = arith.index_cast %bdx : index to i32
       %c0 = arith.constant 0 : i32
       %c1 = arith.constant 1 : i32
@@ -400,53 +458,57 @@ def small(p, t):
       %nsgn = arith.negf %sgn : {t}
       %rt = arith.constant 0.70710678118654752440 : {t}
       %nrt = arith.constant -0.70710678118654752440 : {t}
-      %nt = arith.divui %total, %n : i32
-      %q4 = arith.divui %n, %c4 : i32
-      %np1_r4 = arith.addi %q4, %c0 : i32
-      %np2_r4 = arith.muli %q4, %c2 : i32
-      %np3_r4 = arith.muli %q4, %c3 : i32
-      %h2 = arith.divui %n, %c2 : i32
-      %np1_ra = arith.addi %h2, %c0 : i32
-      %np1_rb = arith.addi %h2, %c0 : i32
-      %tb = arith.addi %tid, %q4 : i32
-      %isodd = arith.cmpi ne, %odd, %c0 : i32
-      scf.for %b = %bid to %nt step %gd : i32 {{
-        %base = arith.muli %b, %n : i32
-        scf.for %e = %tid to %n step %bd : i32 {{
-          %pe = arith.addi %base, %e : i32
+      %lcn = arith.addi %lg, %lC : i32
+      %nt = arith.shrui %total, %lcn : i32
+      %cn = arith.shli %C, %lg : i32
+      %q4 = arith.shrui %n, %c2 : i32
+      %h2 = arith.shrui %n, %c1 : i32
+      %lq4 = arith.subi %lg, %c2 : i32
+      %lh2 = arith.subi %lg, %c1 : i32
+      %Cm = arith.subi %C, %c1 : i32
+      %Sm = arith.subi %S, %c1 : i32
+      %nm = arith.subi %n, %c1 : i32
+{kbs}      %isodd = arith.cmpi ne, %odd, %c0 : i32
+      %zf = arith.constant -0.0 : {t}
+      scf.for %tile = %bid to %nt step %gd : i32 {{
+        %tb0 = arith.muli %tile, %C : i32
+        scf.for %l = %tid0 to %cn step %bd : i32 {{
+{ein}          %bi1 = arith.muli %bi_cfi, %T1 : i32
+          %base = arith.addi %bod_cfi, %bi1 : i32
+          %pe0 = arith.muli %e_cfi, %E1 : i32
+          %pe = arith.addi %base, %pe0 : i32
           %a0 = arith.addi %pe, %pe : i32
           %a1 = arith.addi %a0, %c1 : i32
           %i0 = arith.index_cast %a0 : i32 to index
           %i1 = arith.index_cast %a1 : i32 to index
-          %ie = arith.index_cast %e : i32 to index
-          %xr = memref.load %x[%i0] : memref<?x{t}, 1>
-          %xi = memref.load %x[%i1] : memref<?x{t}, 1>
-          memref.store %xr, %sre[%ie] : memref<{sh}x{t}, 3>
+          %xr0 = memref.load %x[%i0] : memref<?x{t}, 1>
+          %xi0 = memref.load %x[%i1] : memref<?x{t}, 1>
+{twin}          memref.store %xr, %sre[%ie] : memref<{sh}x{t}, 3>
           memref.store %xi, %sim[%ie] : memref<{sh}x{t}, 3>
         }}
         gpu.barrier
-        %nsf = scf.for %ps = %c0 to %np4 step %c1 iter_args(%ns = %c1) -> (i32) : i32 {{
-{s4setup}{c4}
+        %nsf, %lnsf = scf.for %ps = %c0 to %np4 step %c1 iter_args(%ns = %c1, %lns = %c0) -> (i32, i32) : i32 {{
+{p4c}
           gpu.barrier
-{s4}
+{p4s}
           gpu.barrier
-          scf.yield %nsr_r4 : i32
+          scf.yield %nsr_r4_0, %lnsr_r4_0 : i32, i32
         }}
         scf.if %isodd {{
-{sasetup}{sbsetup}{ca}
-{cb}
+{p2c}
           gpu.barrier
-{sa}
-{sb}
+{p2s}
           gpu.barrier
         }}
-        scf.for %e = %tid to %n step %bd : i32 {{
-          %pe = arith.addi %base, %e : i32
+        scf.for %l = %tid0 to %cn step %bd : i32 {{
+{eout}          %bi2 = arith.muli %bi_cfo, %T2 : i32
+          %base2 = arith.addi %bod_cfo, %bi2 : i32
+          %pe0 = arith.muli %e_cfo, %E2 : i32
+          %pe = arith.addi %base2, %pe0 : i32
           %a0 = arith.addi %pe, %pe : i32
           %a1 = arith.addi %a0, %c1 : i32
           %i0 = arith.index_cast %a0 : i32 to index
           %i1 = arith.index_cast %a1 : i32 to index
-          %ie = arith.index_cast %e : i32 to index
           %xr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
           %xi = memref.load %sim[%ie] : memref<{sh}x{t}, 3>
           memref.store %xr, %y[%i0] : memref<?x{t}, 1>
@@ -456,9 +518,12 @@ def small(p, t):
       }}
       gpu.return
     }}
-""".format(p=p, t=t, sh=sh, s4setup=setup("r4", 4, "%tid", "%ns"), c4=j(c4), s4=j(s4),
-           sasetup=setup("ra", 2, "%tid", "%nsf"), sbsetup=setup("rb", 2, "%tb", "%nsf"), ca=j(ca), cb=j(cb),
-           sa=j(sa), sb=j(sb))
+""".format(p=p, t=t, sh=sh,
+           p4c="".join(setup("r4_%d" % k, 4, k, "%ns", "%lns") + j(b4[k][0]) + "\n" for k in range(K)),
+           p4s="\n".join(j(b4[k][1]) for k in range(K)),
+           p2c="".join(setup("r2_%d" % k, 2, k, "%nsf", "%lnsf") + j(b2[k][0]) + "\n" for k in range(2 * K)),
+           p2s="\n".join(j(b2[k][1]) for k in range(2 * K)),
+           kbs="".join("      %%kb%d = arith.muli %%bd, %%c%d : i32\n" % (k, k) for k in range(2 * K)), ein=elem("cfi"), eout=elem("cfo"), var=var, kk=("_k2" if K == 2 else "") + ("_1" if one else ""), twin=tw_in.replace("            ", "          "))
 
 
 def coords():
@@ -582,7 +647,10 @@ def main():
             out.append(f(p, t))
         for r in BFLY:
             out.append(bfly(p, t, r))
-        out.append(small(p, t))
+        for var in ("", "_c", "_t"):
+            for K in (1, 2):
+                out.append(small(p, t, var, K))
+        out.append(small(p, t, "", 1, True))
     out.append(ftr())
     print("".join(out))
 

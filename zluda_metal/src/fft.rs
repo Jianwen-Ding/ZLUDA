@@ -600,14 +600,14 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
             let sgn: Vec<u8> = if e == 8 { sg.to_le_bytes().to_vec() } else { (sg as f32).to_le_bytes().to_vec() };
             let rows = total / n;
             let htotal = rows * h;
-            // the other axes over the half spectrum: (length, radix, Ns, stride)
-            let mut hp: Vec<(i64, i64, i64, i64, u64)> = Vec::new();
-            for b in &p.axes[1..] {
-                let mut ns = 1;
-                for r in radices(b.n) {
-                    hp.push((b.n, r, ns, b.s / n * h, b.tw.0));
-                    ns *= r;
-                }
+            // the other axes over the half spectrum, planned as complex axes at their half-spectrum stride (a
+            // power-of-two length: one {pre}fft_small_c(g) launch, 256 x 256: 31.0 -> 22.7 us, 1024 x 64 35.7 -> 24.3)
+            let small_ok = std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none() && std::env::var_os("ZLUDA_FFT_NO_CG").is_none();
+            let mut hp: Vec<Pass> = Vec::new();
+            for (i, b) in p.axes.iter().enumerate().skip(1) {
+                let hs = b.s / n * h;
+                hp.extend(axis_passes(b, i, e == 8, small_ok && b.blue.is_none() && b.split.is_none()).into_iter().map(
+                    |(len, r, ns, _, tw, t2)| if r == -5 { (len, r, hs, hs, tw, t2) } else { (len, r, ns, hs, tw, t2) }));
             }
             let last_axis = |x: u64, y: u64| -> R {
                 let v = if in_mode == 2 { "i" } else { "r" };
@@ -629,16 +629,7 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
                     i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(0),
                 ])
             };
-            let half_pass = |&(len, r, ns, st, tw): &(i64, i64, i64, i64, u64), x: u64, y: u64| -> R {
-                let (name, threads) = match r {
-                    2 | 3 | 4 | 5 | 7 | 8 | 16 => (format!("{pre}fft_bfly{r}"), htotal / r),
-                    _ => (format!("{pre}fft_stage"), htotal),
-                };
-                launch(&name, threads as u64, &[
-                    i32v(htotal), i32v(len), i32v(r), i32v(ns), i32v(st), Arg::Addr(x), Arg::Addr(y), Arg::Addr(tw),
-                    Arg::Value(sgn.clone()),
-                ])
-            };
+            let half_pass = |q: &Pass, x: u64, y: u64| -> R { run_pass(pre, e == 8, q, htotal, x, y, &sgn) };
             let hbytes = (htotal * 2 * e as i64) as u64;
             if in_mode == 1 {
                 // passes alternate the output and one work buffer, ending in the output
@@ -737,9 +728,10 @@ fn axis_passes(a: &Axis, idx: usize, double: bool, small_ok: bool) -> Vec<Pass> 
         passes.push((a.n, 0, 1, 1, a.tw.0, 0));
         return passes;
     }
-    // a strided power-of-two axis (a power-of-two stride) in one launch: tiles of adjacent columns in threadgroup
-    // memory ({pre}fft_small_c; radix -5 here, Ns = the stride)
-    if small_ok && a.s > 1 && a.s & (a.s - 1) == 0 && a.n >= 16 && a.n & (a.n - 1) == 0 && a.n <= contig_max(double)
+    // a strided power-of-two axis in one launch: tiles of adjacent columns in threadgroup memory
+    // ({pre}fft_small_c; {pre}fft_small_cg for a stride not a power of two, e.g. the n / 2 + 1 columns of a
+    // multi-dimensional R2C: 256 x 256 31.0 -> 22.7 us; radix -5 here, Ns = the stride)
+    if small_ok && a.s > 1 && (a.s & (a.s - 1) == 0 || std::env::var_os("ZLUDA_FFT_NO_CG").is_none()) && a.n >= 16 && a.n & (a.n - 1) == 0 && a.n <= contig_max(double)
         && std::env::var_os("ZLUDA_FFT_NO_COLS").is_none()
     {
         passes.push((a.n, -5, a.s, a.s, a.tw.0, 0));
@@ -834,7 +826,9 @@ unsafe fn run_pass(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst:
                 ("", n, 1, n, 0, 1, 0, 1, c)
             }
             -1 => ("_c", n2, n1, n, 1, n1, 1, n1, pow2_floor((sm / n2).min(n1).min(tile_cols(n2)))),
-            -5 => ("_c", n, ns, n * ns, 1, ns, 1, ns, pow2_floor((sm / n).min(ns).min(tile_cols(n)))),
+            // (at least ZLUDA_FFT_COL_WG (32) workgroups, 1 = off: the 33 columns of a 1024 x 64 R2C 29.9 -> 24.3 us at one per tile, C2C 2048 x 16 30.8 -> 25.2)
+            -5 => ("_c", n, ns, n * ns, 1, ns, 1, ns,
+                   pow2_floor((sm / n).min(ns).min(tile_cols(n)).min((total / n / env_i64("ZLUDA_FFT_COL_WG", 32).max(1)).max(1)))),
             _ => ("_t", n1, n2, n, n1, 1, 1, n2, pow2_floor((sm / n1).min(n2).min(tile_cols(n1)))),
         };
         let tw2 = if tw2 == 0 { tw } else { tw2 };
@@ -849,8 +843,10 @@ unsafe fn run_pass(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst:
         } else {
             (bfl as u32, "")
         };
-        let grid = ((total / len / c) as u64).clamp(1, 1 << 16) as u32;
-        launch_block(&format!("{pre}fft_small{var}{kk}"), grid, block, &[
+        // a stride not a power of two: general (b / S, b % S) and a partial last tile
+        let g = if r == -5 && ns & (ns - 1) != 0 { "g" } else { "" };
+        let grid = ((total / len + c - 1) / c).clamp(1, 1 << 16) as u32;
+        launch_block(&format!("{pre}fft_small{var}{g}{kk}"), grid, block, &[
             i32v(total), i32v(len), i32v(lg / 2), i32v(lg % 2), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw),
             Arg::Value(sgn.clone()), i32v(sv), i32v(d), i32v(t1), i32v(e1), i32v(t2), i32v(e2), Arg::Addr(tw2),
             i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(sv.trailing_zeros() as i64),

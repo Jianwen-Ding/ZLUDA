@@ -746,11 +746,13 @@ fn axis_passes(a: &Axis, idx: usize, double: bool, small_ok: bool) -> Vec<Pass> 
     // any other length of radices 2, 3, 4, 5, 7, 8 (at most 6) within half the threadgroup memory: one launch of
     // {pre}fft_smix
     let rs = radices_mix(a.n);
-    if small_ok && a.s == 1 && a.n >= 8 && a.n <= small_max(double) / 2 && rs.len() <= 6
+    // (a strided axis too: element l of transform b at (b / s) n s + b % s + l s; 100 x 128 R2C 26.0 -> 21.8 us, C2C 360 x 64 32.1 -> 23.7)
+    if small_ok && (a.s == 1 || std::env::var_os("ZLUDA_FFT_NO_SMIX_S").is_none()) && a.n >= 8
+        && a.n <= small_max(double) / 2 && rs.len() <= 6
         && rs.iter().all(|r| [2, 3, 4, 5, 7, 8].contains(r))
     {
         let packed = rs.iter().rev().fold(0i64, |acc, &r| (acc << 5) | r);
-        passes.push((a.n, -3, packed | ((rs.len() as i64) << 32), 1, a.tw.0, 0));
+        passes.push((a.n, -3, packed | ((rs.len() as i64) << 32), a.s, a.tw.0, 0));
         return passes;
     }
     if let (true, Some((n2, t1, t2))) = (small_ok && std::env::var_os("ZLUDA_FFT_NO_SPLIT").is_none(), &a.split) {
@@ -822,7 +824,7 @@ unsafe fn run_pass(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst:
         let grid = ((nt / c) as u64).clamp(1, 1 << 16) as u32;
         launch_block(&format!("{pre}fft_smix"), grid, block, &[
             i32v(total), i32v(n), i32v(ns >> 32), i32v(ns & 0xffff_ffff), Arg::Addr(cur), Arg::Addr(dst),
-            Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c),
+            Arg::Addr(tw), Arg::Value(sgn.clone()), i32v(c), i32v(s), i32v(if s == 1 { n } else { n * s }),
         ])?;
         return Ok(());
     }

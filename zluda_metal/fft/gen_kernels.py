@@ -723,7 +723,7 @@ def smix(p, t):
 {setup}{body}
               scf.yield
             }}""".format(r=r, setup=setup, body=body))
-    return """    gpu.func @{p}fft_smix(%total: i32, %n: i32, %npass: i32, %rad: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %C: i32) workgroup(%sre: memref<{sh2}x{t}, 3>, %sim: memref<{sh2}x{t}, 3>) kernel {{
+    return """    gpu.func @{p}fft_smix(%total: i32, %n: i32, %npass: i32, %rad: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %C: i32, %S: i32, %D: i32) workgroup(%sre: memref<{sh2}x{t}, 3>, %sim: memref<{sh2}x{t}, 3>) kernel {{
       %bidx = gpu.block_id x
       %gdx = gpu.grid_dim x
       %tidx = gpu.thread_id x
@@ -741,9 +741,13 @@ def smix(p, t):
       %nt0 = arith.divui %total, %n : i32
       %nt = arith.divui %nt0, %C : i32
       scf.for %tile = %bid to %nt step %gd : i32 {{
-        %tb0 = arith.muli %tile, %cn : i32
+        %bo = arith.divui %tile, %S : i32
+        %bi = arith.remui %tile, %S : i32
+        %bod = arith.muli %bo, %D : i32
+        %tb0 = arith.addi %bod, %bi : i32
         scf.for %l = %tid0 to %cn step %bd : i32 {{
-          %pe = arith.addi %tb0, %l : i32
+          %pl = arith.muli %l, %S : i32
+          %pe = arith.addi %tb0, %pl : i32
           %a0 = arith.addi %pe, %pe : i32
           %a1 = arith.addi %a0, %c1 : i32
           %i0 = arith.index_cast %a0 : i32 to index
@@ -779,7 +783,8 @@ def smix(p, t):
           scf.yield %nsr, %doff : i32, i32
         }}
         scf.for %l = %tid0 to %cn step %bd : i32 {{
-          %pe = arith.addi %tb0, %l : i32
+          %pl = arith.muli %l, %S : i32
+          %pe = arith.addi %tb0, %pl : i32
           %a0 = arith.addi %pe, %pe : i32
           %a1 = arith.addi %a0, %c1 : i32
           %i0 = arith.index_cast %a0 : i32 to index

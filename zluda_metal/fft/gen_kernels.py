@@ -702,14 +702,14 @@ def small(p, t, var="", K=1, one=False, gs=False):
 MIX = (2, 3, 4, 5, 7, 8)
 
 
-def smix(p, t):
+def smix(p, t, mix=MIX, suf=""):
     """{p}fft_smix: one transform (C = 1) of any length n whose radices are all in MIX (the host's radices(), at most 6, packed
     5 bits each in `rad`, first pass lowest), C n <= SMALL[t] / 2, per workgroup: loaded into one of two
     threadgroup buffers, each Stockham pass reading one and writing the other (threads loop over the C n / r
     butterflies; one barrier per pass), stored from the last."""
     sh = SMALL[t] // 2
     cases = []
-    for r in MIX:
+    for r in mix:
         g = "x%d" % r
         comp, store = bfly(p, t, r, tag=g, shared=True)
         setup = """              %j_{g} = arith.addi %u, %c0 : i32
@@ -723,7 +723,7 @@ def smix(p, t):
 {setup}{body}
               scf.yield
             }}""".format(r=r, setup=setup, body=body))
-    return """    gpu.func @{p}fft_smix(%total: i32, %n: i32, %npass: i32, %rad: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %C: i32, %S: i32, %D: i32) workgroup(%sre: memref<{sh2}x{t}, 3>, %sim: memref<{sh2}x{t}, 3>) kernel {{
+    return """    gpu.func @{p}fft_smix{suf}(%total: i32, %n: i32, %npass: i32, %rad: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %C: i32, %S: i32, %D: i32) workgroup(%sre: memref<{sh2}x{t}, 3>, %sim: memref<{sh2}x{t}, 3>) kernel {{
       %bidx = gpu.block_id x
       %gdx = gpu.grid_dim x
       %tidx = gpu.thread_id x
@@ -800,7 +800,7 @@ def smix(p, t):
       }}
       gpu.return
     }}
-""".format(p=p, t=t, sh=sh, sh2=2 * sh, cases="\n".join(cases),
+""".format(p=p, t=t, sh=sh, sh2=2 * sh, suf=suf, cases="\n".join(cases),
            consts="".join("      %%c%d = arith.constant %d : i32\n" % (q, q) for q in range(0, 9)))
 
 
@@ -1014,6 +1014,8 @@ def main():
         out.append(small(p, t, "_r", 1, True))
         out.append(small(p, t, "_i", 1, True))
         out.append(smix(p, t))
+        # radices up to 5 only: fewer registers (the radix-7 / 8 cases set the full kernel's)
+        out.append(smix(p, t, (2, 3, 4, 5), "5"))
         out.append(bluestein(p, t))
     out.append(ftr())
     print("".join(out))

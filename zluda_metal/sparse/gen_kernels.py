@@ -10,6 +10,8 @@ may reach its values through a permutation (perm[k] is the value of entry k; use
 
 * {p}csrmv: y = alpha A x + beta y, one thread per row, the row's entries in order (deterministic). beta = 0 does
   not read y. Vectors are (pointer, offset, increment).
+* {p}csrmv_l{2,4,8,16,32}: the same with a cluster of lanes per row (the host picks the size from the average
+  row length), the cluster's partial sums reduced in a fixed order.
 * {p}csrmm: C = alpha A B + beta C, one thread per element of C; B and C are dense with explicit row and column
   strides (either order, op(B) as swapped strides).
 
@@ -128,11 +130,72 @@ def csrmm(p, t):
 """.format(p=p, t=t, gid=gid(), sum=row_sum(t, xv))
 
 
+def csrmv_vec(p, t, L):
+    """{p}csrmv_l{L}: csrmv with a cluster of L lanes (a power of two, 2 .. 32) per row: lane q takes the row's
+    entries q, q + L, ... (adjacent lanes, adjacent entries), the partial sums reduced over the cluster (a fixed
+    order: deterministic), the first lane storing. Every lane of a cluster runs the same rows."""
+    lg = L.bit_length() - 1
+    return """    gpu.func @{p}csrmv_l{L}(%rows: i32, %alpha: {t}, %beta: {t}, %rowptr: memref<?xi32, 1>, %colind: memref<?xi32, 1>, %vals: memref<?x{t}, 1>, %perm: memref<?xi32, 1>, %usepi: i32, %base: i32, %x: memref<?x{t}, 1>, %xo: i32, %xi: i32, %y: memref<?x{t}, 1>, %yo: i32, %yi: i32) kernel {{
+{gid}      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %cL = arith.constant {L} : i32
+      %clg = arith.constant {lg} : i32
+      %cm = arith.constant {Lm} : i32
+      %zero = arith.constant 0.0 : {t}
+      %usep = arith.cmpi ne, %usepi, %c0 : i32
+      %bz = arith.cmpf oeq, %beta, %zero : {t}
+      %lane = arith.andi %i, %cm : i32
+      %r0 = arith.shrui %i, %clg : i32
+      %rstep = arith.shrui %stride, %clg : i32
+      %first = arith.cmpi eq, %lane, %c0 : i32
+      scf.for %r = %r0 to %rows step %rstep : i32 {{
+        %r1 = arith.addi %r, %c1 : i32
+{p0}{p1}        %k00 = arith.subi %rp0, %base : i32
+        %k0 = arith.addi %k00, %lane : i32
+        %k1 = arith.subi %rp1, %base : i32
+        %part = scf.for %k = %k0 to %k1 step %cL iter_args(%a = %zero) -> ({t}) : i32 {{
+{ci}          %col = arith.subi %ci0, %base : i32
+          %vk = scf.if %usep -> (i32) {{
+{pk}            scf.yield %pk : i32
+          }} else {{
+            scf.yield %k : i32
+          }}
+{av}          %xm = arith.muli %col, %xi : i32
+          %xa = arith.addi %xo, %xm : i32
+{xv}          %a2 = math.fma %av, %xv, %a : {t}
+          scf.yield %a2 : {t}
+        }}
+        %acc = gpu.subgroup_reduce add %part cluster(size = {L}) : ({t}) -> {t}
+        scf.if %first {{
+          %ym = arith.muli %r, %yi : i32
+          %ya = arith.addi %yo, %ym : i32
+          %yx = arith.index_cast %ya : i32 to index
+          %ax = arith.mulf %alpha, %acc : {t}
+          %res = scf.if %bz -> ({t}) {{
+            scf.yield %ax : {t}
+          }} else {{
+            %yv = memref.load %y[%yx] : memref<?x{t}, 1>
+            %by = math.fma %beta, %yv, %ax : {t}
+            scf.yield %by : {t}
+          }}
+          memref.store %res, %y[%yx] : memref<?x{t}, 1>
+        }}
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, L=L, lg=lg, Lm=L - 1, gid=gid(), p0=ld("rp0", "rowptr", "%r", "i32"),
+           p1=ld("rp1", "rowptr", "%r1", "i32"), ci=ld("ci0", "colind", "%k", "i32", "          "),
+           pk=ld("pk", "perm", "%k", "i32", "            "), av=ld("av", "vals", "%vk", t, "          "),
+           xv=ld("xv", "x", "%xa", t, "          "))
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
         out.append(csrmv(p, t))
         out.append(csrmm(p, t))
+        for L in (2, 4, 8, 16, 32):
+            out.append(csrmv_vec(p, t, L))
     out.append(ftr())
     print("".join(out))
 

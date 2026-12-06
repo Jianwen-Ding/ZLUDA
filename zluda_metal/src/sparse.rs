@@ -335,7 +335,17 @@ unsafe fn spmv(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: *const S
     if v.rows == 0 {
         return Ok(());
     }
-    launch(&format!("{p}csrmv"), v.rows as u64, &[
+    // a cluster of lanes per row (1: one thread per row) from the average row length: rows under 8 entries the power
+    // of two above it, longer ones half the one below it, at most 32 (simulated: ~3 entries 4 lanes, ~8 4 or 8,
+    // ~32 16, ~128 32); ZLUDA_SPMV_LANES overrides
+    let avg = a.nnz / v.rows.max(1);
+    let lanes = std::env::var("ZLUDA_SPMV_LANES").ok().and_then(|s| s.parse::<i64>().ok()).unwrap_or(match avg {
+        0 | 1 => 1,
+        2..=7 => (avg as u64).next_power_of_two() as i64,
+        _ => ((1i64 << (63 - avg.leading_zeros())) / 2).min(32),
+    });
+    let name = if lanes > 1 { format!("{p}csrmv_l{lanes}") } else { format!("{p}csrmv") };
+    launch(&name, (v.rows * lanes) as u64, &[
         i32v(v.rows), Arg::Value(al), Arg::Value(be), Arg::Addr(v.rowptr), Arg::Addr(v.colind), Arg::Addr(a.vals),
         Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(x.values), i32v(0), i32v(1),
         Arg::Addr(y.values), i32v(0), i32v(1),

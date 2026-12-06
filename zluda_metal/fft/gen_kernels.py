@@ -123,6 +123,92 @@ def stage(p, t):
 """.format(p=p, t=t, gid=gid())
 
 
+def dftp(p, t):
+    """{p}fft_dftp: a pass of {p}fft_stage with Ns = 1 and an odd radix r (a prime length's whole DFT): outputs t
+    and r - t take conjugate twiddles, so one thread (t <= (r - 1) / 2) accumulates sum a c, b d, a d, b c of
+    inputs a + i b and twiddles c + i d and stores both, X[t] = (P - Q) + i (R + S), X[r - t] = (P + Q) + i (S - R):
+    half the loads and multiply-adds of one thread per output. Thread g: column g % s, then t, then the block."""
+    return """    gpu.func @{p}fft_dftp(%total: i32, %n: i32, %r: i32, %ns: i32, %s: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}) kernel {{
+{gid}      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %zero = arith.constant 0.0 : {t}
+      %np = arith.divui %n, %r : i32
+      %h0 = arith.addi %r, %c1 : i32
+      %h = arith.shrui %h0, %c1 : i32
+      %nsv = arith.muli %n, %s : i32
+      %nt0 = arith.divui %total, %r : i32
+      %nth = arith.muli %nt0, %h : i32
+      scf.for %g = %i to %nth step %stride : i32 {{
+        %bi = arith.remui %g, %s : i32
+        %gs = arith.divui %g, %s : i32
+        %tt = arith.remui %gs, %h : i32
+        %rest = arith.divui %gs, %h : i32
+        %blk = arith.remui %rest, %np : i32
+        %bo = arith.divui %rest, %np : i32
+        %base0 = arith.muli %bo, %nsv : i32
+        %base = arith.addi %base0, %bi : i32
+        %step = arith.muli %tt, %np : i32
+        %acc:6 = scf.for %q = %c0 to %r step %c1 iter_args(%P = %zero, %Q = %zero, %R = %zero, %S = %zero, %e = %c0, %ix = %blk) -> ({t}, {t}, {t}, {t}, i32, i32) : i32 {{
+          %ps = arith.muli %ix, %s : i32
+          %pos = arith.addi %base, %ps : i32
+          %a0 = arith.addi %pos, %pos : i32
+          %a1 = arith.addi %a0, %c1 : i32
+          %a0x = arith.index_cast %a0 : i32 to index
+          %a1x = arith.index_cast %a1 : i32 to index
+          %xa = memref.load %x[%a0x] : memref<?x{t}, 1>
+          %xb = memref.load %x[%a1x] : memref<?x{t}, 1>
+          %e0 = arith.addi %e, %e : i32
+          %e1 = arith.addi %e0, %c1 : i32
+          %e0x = arith.index_cast %e0 : i32 to index
+          %e1x = arith.index_cast %e1 : i32 to index
+          %wc = memref.load %w[%e0x] : memref<?x{t}, 1>
+          %wd = memref.load %w[%e1x] : memref<?x{t}, 1>
+          %P2 = math.fma %xa, %wc, %P : {t}
+          %Q2 = math.fma %xb, %wd, %Q : {t}
+          %R2 = math.fma %xa, %wd, %R : {t}
+          %S2 = math.fma %xb, %wc, %S : {t}
+          %en = arith.addi %e, %step : i32
+          %wrap = arith.cmpi uge, %en, %n : i32
+          %enw = arith.subi %en, %n : i32
+          %e2 = arith.select %wrap, %enw, %en : i32
+          %ix2 = arith.addi %ix, %np : i32
+          scf.yield %P2, %Q2, %R2, %S2, %e2, %ix2 : {t}, {t}, {t}, {t}, i32, i32
+        }}
+        %Rs = arith.mulf %acc#2, %sgn : {t}
+        %Qs = arith.mulf %acc#1, %sgn : {t}
+        %yr0 = arith.subf %acc#0, %Qs : {t}
+        %yi0 = arith.addf %Rs, %acc#3 : {t}
+        %yr1 = arith.addf %acc#0, %Qs : {t}
+        %yi1 = arith.subf %acc#3, %Rs : {t}
+        %ob = arith.muli %blk, %r : i32
+        %o = arith.addi %ob, %tt : i32
+        %os = arith.muli %o, %s : i32
+        %opos = arith.addi %base, %os : i32
+        %o0 = arith.addi %opos, %opos : i32
+        %o1 = arith.addi %o0, %c1 : i32
+        %o0x = arith.index_cast %o0 : i32 to index
+        %o1x = arith.index_cast %o1 : i32 to index
+        memref.store %yr0, %y[%o0x] : memref<?x{t}, 1>
+        memref.store %yi0, %y[%o1x] : memref<?x{t}, 1>
+        %nz = arith.cmpi ne, %tt, %c0 : i32
+        scf.if %nz {{
+          %rt = arith.subi %r, %tt : i32
+          %ob2 = arith.addi %ob, %rt : i32
+          %os2 = arith.muli %ob2, %s : i32
+          %opos2 = arith.addi %base, %os2 : i32
+          %p0 = arith.addi %opos2, %opos2 : i32
+          %p1 = arith.addi %p0, %c1 : i32
+          %p0x = arith.index_cast %p0 : i32 to index
+          %p1x = arith.index_cast %p1 : i32 to index
+          memref.store %yr1, %y[%p0x] : memref<?x{t}, 1>
+          memref.store %yi1, %y[%p1x] : memref<?x{t}, 1>
+        }}
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, gid=gid())
+
+
 BFLY = (2, 3, 4, 5, 7, 8, 16)
 
 
@@ -910,7 +996,7 @@ def scatter(p, t):
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
-        for f in (stage, gather, scatter):
+        for f in (stage, dftp, gather, scatter):
             out.append(f(p, t))
         for r in BFLY:
             out.append(bfly(p, t, r))

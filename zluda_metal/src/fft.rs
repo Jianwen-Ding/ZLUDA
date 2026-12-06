@@ -856,6 +856,10 @@ unsafe fn run_pass(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst:
     // radix 2, 3, 4, 5, 7, 8 or 16: one thread per butterfly ({pre}fft_bfly{r}); others one thread per output
     let (name, threads) = match r {
         2 | 3 | 4 | 5 | 7 | 8 | 16 => (format!("{pre}fft_bfly{r}"), total / r),
+        // a first pass of odd radix (a prime length's DFT): outputs t and r - t from one thread ({pre}fft_dftp)
+        _ if ns == 1 && r % 2 == 1 && std::env::var_os("ZLUDA_FFT_NO_DFTP").is_none() => {
+            (format!("{pre}fft_dftp"), total / r * ((r + 1) / 2))
+        }
         _ => (format!("{pre}fft_stage"), total),
     };
     launch(&name, threads as u64, &[

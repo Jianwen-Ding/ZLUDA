@@ -663,6 +663,26 @@ unsafe fn ptrs(p: *const *const c_void, i: c_int) -> Result<u64, cublasStatus_t>
     dev_read::<u64>(p as u64 + 8 * i as u64)
 }
 
+/// A pointer array's (first pointer, element stride) when its batch pointers are evenly spaced (a whole number of
+/// esz-byte elements apart, at least `extent` elements for an output: no overlap): a pointer-array call as one
+/// strided-batched call instead of a launch per batch
+unsafe fn uniform(p: *const *const c_void, batch: c_int, esz: u64, extent: i64) -> Result<Option<(u64, i64)>, cublasStatus_t> {
+    if batch < 2 {
+        return Ok(None);
+    }
+    let p0 = ptrs(p, 0)?;
+    let d = ptrs(p, 1)?.wrapping_sub(p0) as i64;
+    if d % esz as i64 != 0 || (d / esz as i64).abs() < extent {
+        return Ok(None);
+    }
+    for i in 2..batch {
+        if ptrs(p, i)?.wrapping_sub(p0) as i64 != d * i as i64 {
+            return Ok(None);
+        }
+    }
+    Ok(Some((p0, d / esz as i64)))
+}
+
 // ------------------------------------------------------------------------------------------------- mixed precision
 
 fn half_to_f32(h: u16) -> f32 {
@@ -1781,7 +1801,7 @@ entry! {
     fn cublasSsyr_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, a: *mut f32, lda: c_int) { syr(h, uplo, n, alpha, x, incx, x, incx, a, lda, false) }
     fn cublasSsyr2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, y: *const f32, incy: c_int, a: *mut f32, lda: c_int) { syr(h, uplo, n, alpha, x, incx, y, incy, a, lda, true) }
     fn cublasSgemvStridedBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, sa: i64, x: *const f32, incx: c_int, sx: i64, beta: *const f32, y: *mut f32, incy: c_int, sy: i64, batch: c_int) { gemv_sb(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch) }
-    fn cublasSgemvBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const *const f32, lda: c_int, x: *const *const f32, incx: c_int, beta: *const f32, y: *const *mut f32, incy: c_int, batch: c_int) { for i in 0..batch.max(0) { gemv_sb(h, t, m, n, alpha, ptrs(a as _, i)? as *const f32, lda, 0, ptrs(x as _, i)? as *const f32, incx, 0, beta, ptrs(y as _, i)? as *mut f32, incy, 0, 1)?; } if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } Ok(()) }
+    fn cublasSgemvBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const *const f32, lda: c_int, x: *const *const f32, incx: c_int, beta: *const f32, y: *const *mut f32, incy: c_int, batch: c_int) { let ylen = (if t == 0 { m } else { n }) as i64 * (incy as i64).abs(); if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((xp, sx)), Some((yp, sy))) = (uniform(a as _, batch, 4, 0)?, uniform(x as _, batch, 4, 0)?, uniform(y as _, batch, 4, ylen.max(1))?) { return gemv_sb(h, t, m, n, alpha, ap as *const f32, lda, sa, xp as *const f32, incx, sx, beta, yp as *mut f32, incy, sy, batch); } } for i in 0..batch.max(0) { gemv_sb(h, t, m, n, alpha, ptrs(a as _, i)? as *const f32, lda, 0, ptrs(x as _, i)? as *const f32, incx, 0, beta, ptrs(y as _, i)? as *mut f32, incy, 0, 1)?; } if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } Ok(()) }
     fn cublasSsymv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) { symv(h, G_FULL, uplo, n, 0, alpha, a, lda, x, incx, beta, y, incy) }
     fn cublasSsbmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) { symv(h, G_BAND, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy) }
     fn cublasSspmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, ap: *const f32, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) { symv(h, G_PACKED, uplo, n, 0, alpha, ap, 1, x, incx, beta, y, incy) }
@@ -1809,7 +1829,7 @@ entry! {
     fn cublasDsyr_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, a: *mut f64, lda: c_int) { syr(h, uplo, n, alpha, x, incx, x, incx, a, lda, false) }
     fn cublasDsyr2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, y: *const f64, incy: c_int, a: *mut f64, lda: c_int) { syr(h, uplo, n, alpha, x, incx, y, incy, a, lda, true) }
     fn cublasDgemvStridedBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, sa: i64, x: *const f64, incx: c_int, sx: i64, beta: *const f64, y: *mut f64, incy: c_int, sy: i64, batch: c_int) { gemv_sb(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch) }
-    fn cublasDgemvBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const *const f64, lda: c_int, x: *const *const f64, incx: c_int, beta: *const f64, y: *const *mut f64, incy: c_int, batch: c_int) { for i in 0..batch.max(0) { gemv_sb(h, t, m, n, alpha, ptrs(a as _, i)? as *const f64, lda, 0, ptrs(x as _, i)? as *const f64, incx, 0, beta, ptrs(y as _, i)? as *mut f64, incy, 0, 1)?; } if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } Ok(()) }
+    fn cublasDgemvBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const *const f64, lda: c_int, x: *const *const f64, incx: c_int, beta: *const f64, y: *const *mut f64, incy: c_int, batch: c_int) { let ylen = (if t == 0 { m } else { n }) as i64 * (incy as i64).abs(); if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((xp, sx)), Some((yp, sy))) = (uniform(a as _, batch, 8, 0)?, uniform(x as _, batch, 8, 0)?, uniform(y as _, batch, 8, ylen.max(1))?) { return gemv_sb(h, t, m, n, alpha, ap as *const f64, lda, sa, xp as *const f64, incx, sx, beta, yp as *mut f64, incy, sy, batch); } } for i in 0..batch.max(0) { gemv_sb(h, t, m, n, alpha, ptrs(a as _, i)? as *const f64, lda, 0, ptrs(x as _, i)? as *const f64, incx, 0, beta, ptrs(y as _, i)? as *mut f64, incy, 0, 1)?; } if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } Ok(()) }
     fn cublasDsymv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) { symv(h, G_FULL, uplo, n, 0, alpha, a, lda, x, incx, beta, y, incy) }
     fn cublasDsbmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) { symv(h, G_BAND, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy) }
     fn cublasDspmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, ap: *const f64, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) { symv(h, G_PACKED, uplo, n, 0, alpha, ap, 1, x, incx, beta, y, incy) }
@@ -1846,7 +1866,7 @@ entry! {
     fn cublasCgemm_v2(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
     fn cublasCgemm3m(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
     fn cublasCgemmStridedBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, sa: i64, b: *const Cx<f32>, ldb: c_int, sb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int, sc: i64, batch: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, sa, b as u64, ldb, sb, beta, c as u64, ldc, sc, batch) }
-    fn cublasCgemmBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const *const Cx<f32>, lda: c_int, b: *const *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *const *mut Cx<f32>, ldc: c_int, batch: c_int) { if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } for i in 0..batch { cgemm(h, ta, tb, m, n, k, alpha, ptrs(a as _, i)?, lda, 0, ptrs(b as _, i)?, ldb, 0, beta, ptrs(c as _, i)?, ldc, 0, 1)?; } Ok(()) }
+    fn cublasCgemmBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const *const Cx<f32>, lda: c_int, b: *const *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *const *mut Cx<f32>, ldc: c_int, batch: c_int) { if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((bp, sb)), Some((cp_, sc))) = (uniform(a as _, batch, 8, 0)?, uniform(b as _, batch, 8, 0)?, uniform(c as _, batch, 8, (ldc as i64 * n as i64).max(1))?) { return cgemm(h, ta, tb, m, n, k, alpha, ap, lda, sa, bp, ldb, sb, beta, cp_, ldc, sc, batch); } } for i in 0..batch { cgemm(h, ta, tb, m, n, k, alpha, ptrs(a as _, i)?, lda, 0, ptrs(b as _, i)?, ldb, 0, beta, ptrs(c as _, i)?, ldc, 0, 1)?; } Ok(()) }
     fn cublasZaxpy_v2(h: cublasHandle_t, n: c_int, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: c_int, y: *mut Cx<f64>, incy: c_int) { check(h)?; caxpy::<f64>(h, n, scalar(h, alpha)?, x as u64, incx, y as u64, incy, false) }
     fn cublasZscal_v2(h: cublasHandle_t, n: c_int, alpha: *const Cx<f64>, x: *mut Cx<f64>, incx: c_int) { check(h)?; caxpy::<f64>(h, n, scalar(h, alpha)?, x as u64, incx, x as u64, incx, true) }
     fn cublasZdscal_v2(h: cublasHandle_t, n: c_int, alpha: *const f64, x: *mut Cx<f64>, incx: c_int) { check(h)?; caxpy::<f64>(h, n, [scalar(h, alpha)?, 0.0], x as u64, incx, x as u64, incx, true) }
@@ -1861,7 +1881,7 @@ entry! {
     fn cublasZgemm_v2(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
     fn cublasZgemm3m(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
     fn cublasZgemmStridedBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, sa: i64, b: *const Cx<f64>, ldb: c_int, sb: i64, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int, sc: i64, batch: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, sa, b as u64, ldb, sb, beta, c as u64, ldc, sc, batch) }
-    fn cublasZgemmBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const *const Cx<f64>, lda: c_int, b: *const *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *const *mut Cx<f64>, ldc: c_int, batch: c_int) { if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } for i in 0..batch { cgemm(h, ta, tb, m, n, k, alpha, ptrs(a as _, i)?, lda, 0, ptrs(b as _, i)?, ldb, 0, beta, ptrs(c as _, i)?, ldc, 0, 1)?; } Ok(()) }
+    fn cublasZgemmBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const *const Cx<f64>, lda: c_int, b: *const *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *const *mut Cx<f64>, ldc: c_int, batch: c_int) { if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((bp, sb)), Some((cp_, sc))) = (uniform(a as _, batch, 16, 0)?, uniform(b as _, batch, 16, 0)?, uniform(c as _, batch, 16, (ldc as i64 * n as i64).max(1))?) { return cgemm(h, ta, tb, m, n, k, alpha, ap, lda, sa, bp, ldb, sb, beta, cp_, ldc, sc, batch); } } for i in 0..batch { cgemm(h, ta, tb, m, n, k, alpha, ptrs(a as _, i)?, lda, 0, ptrs(b as _, i)?, ldb, 0, beta, ptrs(c as _, i)?, ldc, 0, 1)?; } Ok(()) }
 }
 
 /// A dimension of a _64 entry point (beyond int32: not supported)

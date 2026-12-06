@@ -501,12 +501,16 @@ for dt in (np.float32, np.float64):
                 xv = x[q * sx:q * sx + 2 * xs:2].astype(np.float64)
                 want[q * sy:q * sy + ys] = op @ xv + 0.25 * want[q * sy:q * sy + ys]
             # gemvBatched on the same data through pointer arrays (device memory)
-            pyb, y1 = b.dev(y)
-            arr = lambda base, stride, nbytes: b.dev(np.array([base + q * stride * nbytes for q in range(batch)], np.uint64))[0]
+            # (evenly spaced: one strided-batched launch; reversed: a negative stride; shuffled: one launch per batch)
+            e = rel(b.get(py, y0), want)
             sz = np.dtype(dt).itemsize
-            b.call("cublas%sgemvBatched" % P(dt), b.h, trans, m, n, ptr(1.0, ctype(dt))[0], c_void_p(arr(pa, sa, sz)), lda,
-                   c_void_p(arr(px, sx, sz)), 2, ptr(0.25, ctype(dt))[0], c_void_p(arr(pyb, sy, sz)), 1, batch)
-            return max(rel(b.get(py, y0), want), rel(b.get(pyb, y1), want)), tol(dt, n)
+            for order in (range(batch), range(batch)[::-1], (1, 0, 2)):
+                pyb, y1 = b.dev(y)
+                arr = lambda base, stride: b.dev(np.array([base + q * stride * sz for q in order], np.uint64))[0]
+                b.call("cublas%sgemvBatched" % P(dt), b.h, trans, m, n, ptr(1.0, ctype(dt))[0], c_void_p(arr(pa, sa)), lda,
+                       c_void_p(arr(px, sx)), 2, ptr(0.25, ctype(dt))[0], c_void_p(arr(pyb, sy)), 1, batch)
+                e = max(e, rel(b.get(pyb, y1), want))
+            return e, tol(dt, n)
 
     for side in (LEFT, RIGHT):
         for uplo in (LOWER, UPPER):
@@ -754,6 +758,31 @@ for dt in (np.complex64, np.complex128):
             want = c0.astype(np.complex128).copy()
             want[:, :m] = (al * opf(Am, ta) @ opf(Bm, tb) + beta * want[:, :m].T).T
             return crel(b.get(pc, c0), want), ctol(dt, k)
+
+    @case
+    def complex_gemm_batched_pointer_arrays(b, dt=dt):
+        """cgemmBatched / zgemmBatched with the matrices in one buffer: in order and reversed (one strided-batched
+        launch), shuffled (one launch per batch)"""
+        Pc, rt, real = CPX[dt]
+        m, n, k, batch, lda, ldc = 9, 7, 6, 4, 11, 10
+        A = (rng.standard_normal((batch, k, lda)) + 1j * rng.standard_normal((batch, k, lda))).astype(dt)
+        B = (rng.standard_normal((batch, n, k)) + 1j * rng.standard_normal((batch, n, k))).astype(dt)
+        C = (rng.standard_normal((batch, n, ldc)) + 1j * rng.standard_normal((batch, n, ldc))).astype(dt)
+        pa, _ = b.dev(A)
+        pb, _ = b.dev(B)
+        al, be = 0.5 - 1j, 1j
+        sz = np.dtype(dt).itemsize
+        e = 0.0
+        for order in (range(batch), range(batch)[::-1], (2, 0, 3, 1)):
+            pc, c0 = b.dev(C)
+            arr = lambda base, stride: b.dev(np.array([base + q * stride * sz for q in order], np.uint64))[0]
+            b.call("cublas%sgemmBatched" % Pc, b.h, N, N, m, n, k, cptr(al, rt)[0], c_void_p(arr(pa, k * lda)), lda,
+                   c_void_p(arr(pb, n * k)), k, cptr(be, rt)[0], c_void_p(arr(pc, n * ldc)), ldc, batch)
+            want = c0.astype(np.complex128).copy()
+            for q in range(batch):
+                want[q, :, :m] = (al * A[q].astype(np.complex128)[:, :m].T @ B[q].T + be * want[q, :, :m].T).T
+            e = max(e, crel(b.get(pc, c0), want))
+        return e, ctol(dt, k)
 
     @case
     def complex_gemm_strided_batched(b, dt=dt):

@@ -410,8 +410,11 @@ def small(p, t, var="", K=1, one=False):
     # "_r": a real-to-complex transform: real input at (b / S) D + e E1 (imaginary 0), the half spectrum e <= n / 2
     # stored at b T2 + e E2 (S = 1)
     cfi, cfo, twf = {"": (False, False, False), "_c": (True, True, False), "_t": (False, True, True),
-                     "_r": (False, False, False)}[var]
+                     "_r": (False, False, False), "_i": (False, False, False)}[var]
     real = var == "_r"
+    # "_i": complex-to-real: the half spectrum at (b / S) D + e E1 (e > n / 2: the conjugate of n - e), the real
+    # parts stored at b T2 + e E2
+    inv = var == "_i"
 
     def elem(cf):
         """the tile's element l: transform c, point e, b, and its (b / S) D + (b % S) T term"""
@@ -463,6 +466,27 @@ def small(p, t, var="", K=1, one=False):
             memref.store %xr, %y[%i0] : memref<?x{t}, 1>
             memref.store %xi, %y[%i1] : memref<?x{t}, 1>
           }}
+""".format(t=t, sh=sh)
+    elif inv:
+        ld = """          %mir = arith.cmpi ugt, %e_cfi, %h2 : i32
+          %ne = arith.subi %n, %e_cfi : i32
+          %em = arith.select %mir, %ne, %e_cfi : i32
+          %pm0 = arith.muli %em, %E1 : i32
+          %pm = arith.addi %base, %pm0 : i32
+          %a0 = arith.addi %pm, %pm : i32
+          %a1 = arith.addi %a0, %c1 : i32
+          %i0 = arith.index_cast %a0 : i32 to index
+          %i1 = arith.index_cast %a1 : i32 to index
+          %xr0 = memref.load %x[%i0] : memref<?x{t}, 1>
+          %xv = memref.load %x[%i1] : memref<?x{t}, 1>
+          %xvn = arith.negf %xv : {t}
+          %xi0 = arith.select %mir, %xvn, %xv : {t}
+""".format(t=t)
+        st = """          %bo2 = arith.muli %bo_cfo, %T2 : i32
+          %pe2 = arith.addi %bo2, %pe0 : i32
+          %i0 = arith.index_cast %pe2 : i32 to index
+          %xr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
+          memref.store %xr, %y[%i0] : memref<?x{t}, 1>
 """.format(t=t, sh=sh)
     else:
         ld = """          %a0 = arith.addi %pe, %pe : i32
@@ -674,11 +698,12 @@ def main():
             out.append(f(p, t))
         for r in BFLY:
             out.append(bfly(p, t, r))
-        for var in ("", "_c", "_t", "_r"):
+        for var in ("", "_c", "_t", "_r", "_i"):
             for K in (1, 2):
                 out.append(small(p, t, var, K))
         out.append(small(p, t, "", 1, True))
         out.append(small(p, t, "_r", 1, True))
+        out.append(small(p, t, "_i", 1, True))
     out.append(ftr())
     print("".join(out))
 

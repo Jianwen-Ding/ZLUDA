@@ -432,11 +432,11 @@ fn round_up(v: i32, t: i32) -> i32 {
 /// from a separate copy where tiles overlap (m or n not a multiple of the tile).
 unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8], beta: &[u8]) -> R {
     let batch = g.batch;
-    // split K: an f32 GEMM of few 16 x 16 tiles and a long k runs as a batch of S k-slices (A and B at the slice's
-    // offset, the partial products into a scratch buffer), then ksum_f32 adds them into C with alpha and beta: S
+    // split K: a GEMM (f32, f16 or bf16 operands; any C) of few 16 x 16 tiles and a long k runs as a batch of S k-slices (A and B at the slice's
+    // offset, the partial products into a scratch buffer), then ksum_<C's type> adds them into C with alpha and beta: S
     // times the SIMD groups where the tiles alone leave the cores idle (ZLUDA_BLAS_SPLITK=0 disables)
     let tiles = (round_up(m, 16) as i64 / 16) * (round_up(n, 16) as i64 / 16);
-    if at == "f32" && half.is_none() && batch == 1 && g.parr.is_none() && tiles < 512 && k >= 512
+    if batch == 1 && g.parr.is_none() && tiles < 512 && k >= 512
         && std::env::var("ZLUDA_BLAS_SPLITK").as_deref() != Ok("0")
     {
         let s = [32, 16, 8, 4, 2].into_iter().find(|&s| k % (8 * s) == 0 && tiles * s as i64 <= 1024 && k / s >= 128);
@@ -449,9 +449,9 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
             let (brs, _) = strides(g.tb, g.ldb);
             let gs = Gemm { a: g.a, sa: ks as i64 * acs as i64, b: g.b, sb: ks as i64 * brs as i64, c: p.0, ldc: m,
                             sc: mn as i64, batch: s, parr: None, ..*g };
-            gemm_mma(mk, at, half, &gs, m, n, ks, &1f32.to_le_bytes(), &0f32.to_le_bytes())?;
+            gemm_mma(mk, at, None, &gs, m, n, ks, &1f32.to_le_bytes(), &0f32.to_le_bytes())?;
             let (al, be) = (f32::from_le_bytes(alpha[..4].try_into().unwrap()), f32::from_le_bytes(beta[..4].try_into().unwrap()));
-            return launch("ksum_f32", [(mn as u32).div_ceil(256).clamp(1, 1024), 1, 1], [256, 1, 1], &[
+            return launch(&format!("ksum_{}", half.unwrap_or("f32")), [(mn as u32).div_ceil(256).clamp(1, 1024), 1, 1], [256, 1, 1], &[
                 i32v(m), i32v(n), i32v(s), Arg::Addr(p.0), Arg::Value(al.to_le_bytes().to_vec()),
                 Arg::Value(be.to_le_bytes().to_vec()), i32v((be != 0.0) as i32), Arg::Addr(g.c), i32v(g.ldc),
             ]);

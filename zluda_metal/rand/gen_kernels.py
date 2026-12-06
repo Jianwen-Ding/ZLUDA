@@ -184,7 +184,8 @@ C_K = (4.16666666666666019037e-02, -1.38888888888741095749e-03, 2.48015872894767
 def box_muller64(u, vs, a, b):
     """%a, %b = two f64 normals of %u (in (0, 1]) and the uniform (vs + 1) 2^-53 (vs: its 53-bit integer): the angle
     2 pi (vs + 1) 2^-53 reduced exactly in integers to quadrant q and |theta| <= pi / 4, then fdlibm's kernel sin and
-    cos polynomials (__kernel_sin / __kernel_cos, |error| < 1 ulp there): no general range reduction"""
+    cos polynomials (__kernel_sin / __kernel_cos, |error| < 1 ulp there; multiplies and adds as fdlibm, 872.8 -> 858.8 us
+    over fma): no general range reduction"""
     w = ["""        %{a}_l = math.log %{u} : f64
         %{a}_l2 = arith.mulf %{a}_l, %m2 : f64
         %{a}_r = math.sqrt %{a}_l2 : f64
@@ -203,16 +204,18 @@ def box_muller64(u, vs, a, b):
     # sin: x + x z (S1 + z (S2 + ... + z S6)); cos: 1 - z / 2 + z^2 (C1 + z (C2 + ... + z C6))
     w.append("        %{a}_sp5 = arith.constant {c:.20e} : f64\n".format(a=a, c=S_K[5]))
     for k in range(4, -1, -1):
-        w.append("        %{a}_sk{k} = arith.constant {c:.20e} : f64\n        %{a}_sp{k} = math.fma %{a}_t2, %{a}_sp{k1}, %{a}_sk{k} : f64\n".format(a=a, k=k, k1=k + 1, c=S_K[k]))
+        w.append("        %{a}_sk{k} = arith.constant {c:.20e} : f64\n        %{a}_sp{k}_p = arith.mulf %{a}_t2, %{a}_sp{k1} : f64        %{a}_sp{k} = arith.addf %{a}_sp{k}_p, %{a}_sk{k} : f64\n".format(a=a, k=k, k1=k + 1, c=S_K[k]))
     w.append("        %{a}_cp5 = arith.constant {c:.20e} : f64\n".format(a=a, c=C_K[5]))
     for k in range(4, -1, -1):
-        w.append("        %{a}_ck{k} = arith.constant {c:.20e} : f64\n        %{a}_cp{k} = math.fma %{a}_t2, %{a}_cp{k1}, %{a}_ck{k} : f64\n".format(a=a, k=k, k1=k + 1, c=C_K[k]))
+        w.append("        %{a}_ck{k} = arith.constant {c:.20e} : f64\n        %{a}_cp{k}_p = arith.mulf %{a}_t2, %{a}_cp{k1} : f64        %{a}_cp{k} = arith.addf %{a}_cp{k}_p, %{a}_ck{k} : f64\n".format(a=a, k=k, k1=k + 1, c=C_K[k]))
     w.append("""        %{a}_xz = arith.mulf %{a}_x, %{a}_t2 : f64
-        %{a}_sn = math.fma %{a}_xz, %{a}_sp0, %{a}_x : f64
+        %{a}_sn_p = arith.mulf %{a}_xz, %{a}_sp0 : f64
+        %{a}_sn = arith.addf %{a}_sn_p, %{a}_x : f64
         %{a}_hz = arith.mulf %{a}_t2, %halfd : f64
         %{a}_w = arith.subf %oned, %{a}_hz : f64
         %{a}_zz = arith.mulf %{a}_t2, %{a}_t2 : f64
-        %{a}_cs = math.fma %{a}_zz, %{a}_cp0, %{a}_w : f64
+        %{a}_cs_p = arith.mulf %{a}_zz, %{a}_cp0 : f64
+        %{a}_cs = arith.addf %{a}_cs_p, %{a}_w : f64
         %{a}_q3 = arith.andi %{a}_q, %three64 : i64
         %{a}_odd0 = arith.andi %{a}_q3, %one64 : i64
         %{a}_odd = arith.cmpi ne, %{a}_odd0, %zero64 : i64

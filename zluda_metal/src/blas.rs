@@ -426,8 +426,10 @@ fn round_up(v: i32, t: i32) -> i32 {
 }
 
 /// The SIMD-group matrix kernel (air.simdgroup_matrix_*: one SIMD group per 16 x 16 or 32 x 32 tile of an f32 C,
-/// k in steps of 8; alpha and beta as products with alpha I / beta I). Shapes it does not tile run on copies padded
-/// with zeros (op(A) to mp x kp, op(B) to kp x np, C to mp x np in f32, also the f32 copy of an f16 / bf16 C).
+/// k in steps of 8; alpha and beta as products with alpha I / beta I). Tiles past the matrix's edge are shifted
+/// back inside it (blas/gen_kernels.py gemm_mma), so op(A) and op(B) are read in place unless k is not a multiple
+/// of 8 (then copies padded with zeros along k). C is written in place, or through an f32 copy for an f16 / bf16
+/// C; beta C is read from a separate copy where tiles overlap (m or n not a multiple of the tile).
 unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8], beta: &[u8]) -> R {
     let batch = g.batch;
     // 32 x 32 tiles (twice the reuse of each loaded block) where they still give at least 256 SIMD groups
@@ -440,13 +442,15 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
         Err(_) if t32 => 32,
         Err(_) => 16,
     };
-    // pointer arrays: no padded copies
-    let tile = if g.parr.is_some() && (m % tile != 0 || n % tile != 0) { 16 } else { tile };
-    let (mp, np, kp) = (round_up(m, tile), round_up(n, tile), round_up(k, 8));
+    // pointer arrays: tiles that do not overlap (C in place, no copies); a tile within the matrix (the kernel shifts
+    // the last tiles back inside it)
+    let tile = if (g.parr.is_some() && (m % tile != 0 || n % tile != 0)) || m < tile || n < tile { 16 } else { tile };
+    let kp = round_up(k, 8);
+    let overlap = m % tile != 0 || n % tile != 0;
     let esz = if at == "f32" { 4 } else { 2 };
     let (ars, acs) = strides(g.ta, g.lda);
     let (brs, bcs) = strides(g.tb, g.ldb);
-    // op(A), op(B): as they are, or padded copies (column-major, batch after batch)
+    // op(A), op(B): as they are, or copies padded with zeros along k (column-major, batch after batch)
     let operand = |p: u64, rows: i32, cols: i32, rp: i32, cp: i32, rs: i32, cs: i32, st: i64| -> Result<(u64, i32, i32, i64, Option<Tmp>), cublasStatus_t> {
         if rows == rp && cols == cp {
             return Ok((p, rs, cs, st, None));
@@ -457,28 +461,38 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
         pad_launch(&format!("pad_{at}"), rp, cp, rows, cols, p, rs, cs, st as i32, t.0, rp, per, batch)?;
         Ok((t.0, 1, rp, per as i64, Some(t)))
     };
-    let (pa, pars, pacs, psa, _ka) = operand(g.a, m, k, mp, kp, ars, acs, g.sa)?;
-    let (pb, pbrs, pbcs, psb, _kb) = operand(g.b, k, n, kp, np, brs, bcs, g.sb)?;
+    let (pa, pars, pacs, psa, _ka) = operand(g.a, m, k, m, kp, ars, acs, g.sa)?;
+    let (pb, pbrs, pbcs, psb, _kb) = operand(g.b, k, n, kp, n, brs, bcs, g.sb)?;
     let (al, be) = (f32::from_le_bytes(alpha[..4].try_into().unwrap()), f32::from_le_bytes(beta[..4].try_into().unwrap()));
-    // C: in place, or an f32 copy (mp x np; its padding is never read back)
-    let staged = half.is_some() || mp != m || np != n;
-    let ct = if staged {
-        let per = elems(mp, np)?;
-        elems(per, batch)?;
-        let t = Tmp::new(per as u64 * batch as u64 * 4)?;
-        if be != 0.0 {
-            match half {
-                Some(h) => cvt_launch(&format!("cvt_{h}_f32"), m, n, g.c, g.ldc, g.sc as i32, t.0, mp, per, batch)?,
-                None => pad_launch("pad_f32", m, n, m, n, g.c, 1, g.ldc, g.sc as i32, t.0, mp, per, batch)?,
-            }
-        }
-        Some((t, per))
-    } else {
-        None
+    let per = elems(m, n)?;
+    elems(per, batch)?;
+    // C written: in place, or an f32 copy of an f16 / bf16 C (m x n)
+    let ct = match half {
+        Some(_) => Some(Tmp::new(per as u64 * batch as u64 * 4)?),
+        None => None,
     };
     let (pc, pldc, psc) = match &ct {
-        Some((t, per)) => (t.0, mp, *per as i64),
+        Some(t) => (t.0, m, per as i64),
         None => (g.c, g.ldc, g.sc),
+    };
+    // C read (beta != 0): the written C itself where no tiles overlap (an f16 / bf16 C converted into its f32
+    // copy first), else a copy that no tile writes
+    let sep = be != 0.0 && overlap;
+    let ci = if sep { Some(Tmp::new(per as u64 * batch as u64 * 4)?) } else { None };
+    if be != 0.0 {
+        let (dst, dld, ds) = match &ci {
+            Some(t) => (t.0, m, per),
+            None => (pc, pldc, psc as i32),
+        };
+        match half {
+            Some(h) => cvt_launch(&format!("cvt_{h}_f32"), m, n, g.c, g.ldc, g.sc as i32, dst, dld, ds, batch)?,
+            None if ci.is_some() => pad_launch("pad_f32", m, n, m, n, g.c, 1, g.ldc, g.sc as i32, dst, dld, ds, batch)?,
+            None => {}
+        }
+    }
+    let (pci, sepc) = match &ci {
+        Some(t) => (t.0, 1),
+        None => (pc, 0),
     };
     let mut diag = [0f32; 128];
     for i in 0..8 {
@@ -489,18 +503,21 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
     let (p, _) = agx::host_pointer(d.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
     std::ptr::copy_nonoverlapping(diag.as_ptr() as *const u8, p, 512);
     let mk = if tile == 32 { mk.replace("gemm_mma_", "gemm_mma32_") } else { mk.to_string() };
+    // (tiles past the edge: the kernels that shift them back; aligned shapes keep the plain ones, two GPRs fewer:
+    // 1024^3 237.7 us against 246.9)
+    let mk = match mk.strip_suffix(at) {
+        Some(base) if overlap => format!("{base}edge_{at}"),
+        _ => mk,
+    };
     let [x0, x1, x2, x3] = g.parr_args();
-    let pa_ = (x0, x1, x2, x3);
-    launch(&mk, [(mp / tile) as u32, (np / tile) as u32, batch as u32], [32, 1, 1], &[
-        i32v(mp), i32v(np), i32v(kp), Arg::Addr(d.0), Arg::Addr(pa), i32v(0), i32v(pars), i32v(pacs), i32v(psa as i32),
+    launch(&mk, [(round_up(m, tile) / tile) as u32, (round_up(n, tile) / tile) as u32, batch as u32], [32, 1, 1], &[
+        i32v(m), i32v(n), i32v(kp), Arg::Addr(d.0), Arg::Addr(pa), i32v(0), i32v(pars), i32v(pacs), i32v(psa as i32),
         Arg::Addr(pb), i32v(0), i32v(pbrs), i32v(pbcs), i32v(psb as i32), i32v((be != 0.0) as i32), Arg::Addr(pc),
-        i32v(0), i32v(pldc), i32v(psc as i32), pa_.0, pa_.1, pa_.2, pa_.3,
+        i32v(0), i32v(pldc), i32v(psc as i32), x0, x1, x2, x3, Arg::Addr(pci), i32v(0), i32v(if sep { m } else { pldc }),
+        i32v(if sep { per } else { psc as i32 }), i32v(sepc),
     ])?;
-    if let Some((t, per)) = &ct {
-        match half {
-            Some(h) => cvt_launch(&format!("cvt_f32_{h}"), m, n, t.0, mp, *per, g.c, g.ldc, g.sc as i32, batch)?,
-            None => pad_launch("pad_f32", m, n, m, n, t.0, 1, mp, *per, g.c, g.ldc, g.sc as i32, batch)?,
-        }
+    if let (Some(t), Some(h)) = (&ct, half) {
+        cvt_launch(&format!("cvt_f32_{h}"), m, n, t.0, m, per, g.c, g.ldc, g.sc as i32, batch)?;
     }
     Ok(())
 }

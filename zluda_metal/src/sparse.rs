@@ -387,7 +387,9 @@ unsafe fn spmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void
     launch(&format!("{p}csrmm"), (v.rows * cn) as u64, &[
         i32v(v.rows), i32v(cn), Arg::Value(al), Arg::Value(be), Arg::Addr(v.rowptr), Arg::Addr(v.colind),
         Arg::Addr(a.vals), Arg::Addr(v.perm), i32v(v.usep as i64), i32v(v.base), Arg::Addr(b.values), i32v(brs),
-        i32v(bcs), Arg::Addr(c.values), i32v(crs), i32v(ccs),
+        i32v(bcs), Arg::Addr(c.values), i32v(crs), i32v(ccs), // adjacent threads along a row of C (sharing the row of A; simulated 4000 x 4000 ~16/row times 64
+        // columns: 272 -> 47 us with B row-major, 282 -> 100 column-major); ZLUDA_SPMM_CF=0 the other way
+        i32v(std::env::var("ZLUDA_SPMM_CF").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1)),
     ])
 }
 

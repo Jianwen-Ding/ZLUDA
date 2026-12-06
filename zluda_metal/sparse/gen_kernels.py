@@ -12,7 +12,8 @@ may reach its values through a permutation (perm[k] is the value of entry k; use
   not read y. Vectors are (pointer, offset, increment).
 * {p}csrmv_l{2,4,8,16,32}: the same with a cluster of lanes per row (the host picks the size from the average
   row length), the cluster's partial sums reduced in a fixed order.
-* {p}csrmm: C = alpha A B + beta C, one thread per element of C; B and C are dense with explicit row and column
+* {p}csrmm: C = alpha A B + beta C, one thread per element of C (adjacent threads along a row of C when cf, the
+  host's default: the row of A shared; else along a column); B and C are dense with explicit row and column
   strides (either order, op(B) as swapped strides).
 
   gen_kernels.py > kernels.mlir   (build.sh runs it)
@@ -101,16 +102,24 @@ def csrmm(p, t):
           %bm1 = arith.muli %c, %bcs : i32
           %bm2 = arith.addi %bm0, %bm1 : i32
 """ + ld("xv", "b", "%bm2", t, "          ")
-    return """    gpu.func @{p}csrmm(%rows: i32, %n: i32, %alpha: {t}, %beta: {t}, %rowptr: memref<?xi32, 1>, %colind: memref<?xi32, 1>, %vals: memref<?x{t}, 1>, %perm: memref<?xi32, 1>, %usepi: i32, %base: i32, %b: memref<?x{t}, 1>, %brs: i32, %bcs: i32, %cm: memref<?x{t}, 1>, %crs: i32, %ccs: i32) kernel {{
+    return """    gpu.func @{p}csrmm(%rows: i32, %n: i32, %alpha: {t}, %beta: {t}, %rowptr: memref<?xi32, 1>, %colind: memref<?xi32, 1>, %vals: memref<?x{t}, 1>, %perm: memref<?xi32, 1>, %usepi: i32, %base: i32, %b: memref<?x{t}, 1>, %brs: i32, %bcs: i32, %cm: memref<?x{t}, 1>, %crs: i32, %ccs: i32, %cfi: i32) kernel {{
 {gid}      %c0 = arith.constant 0 : i32
       %c1 = arith.constant 1 : i32
       %zero = arith.constant 0.0 : {t}
       %usep = arith.cmpi ne, %usepi, %c0 : i32
       %bz = arith.cmpf oeq, %beta, %zero : {t}
       %total = arith.muli %rows, %n : i32
+      %cf = arith.cmpi ne, %cfi, %c0 : i32
       scf.for %g = %i to %total step %stride : i32 {{
-        %r = arith.remui %g, %rows : i32
-        %c = arith.divui %g, %rows : i32
+        %r, %c = scf.if %cf -> (i32, i32) {{
+          %rr = arith.divui %g, %n : i32
+          %cc = arith.remui %g, %n : i32
+          scf.yield %rr, %cc : i32, i32
+        }} else {{
+          %rr = arith.remui %g, %rows : i32
+          %cc = arith.divui %g, %rows : i32
+          scf.yield %rr, %cc : i32, i32
+        }}
 {sum}        %cm0 = arith.muli %r, %crs : i32
         %cm1 = arith.muli %c, %ccs : i32
         %ca = arith.addi %cm0, %cm1 : i32

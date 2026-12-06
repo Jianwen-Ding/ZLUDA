@@ -97,6 +97,20 @@ fn launch(name: &str, total: u64, args: &[Arg]) -> R {
     }
 }
 
+/// A launch of `grid` workgroups of `block` threads
+fn launch_block(name: &str, grid: u32, block: u32, args: &[Arg]) -> R {
+    if !crate::backend::use_agx() {
+        return Err(fail("cuFFT needs ZLUDA_METAL_BACKEND=agx", CUFFT_NOT_SUPPORTED));
+    }
+    if crate::cuda::current_sticky() != 0 {
+        return Err(CUFFT_EXEC_FAILED);
+    }
+    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [block, 1, 1], args, 0)) {
+        0 => Ok(()),
+        e => Err(fail(format!("{name}: launch failed ({e})"), CUFFT_EXEC_FAILED)),
+    }
+}
+
 fn i32v(v: i64) -> Arg<'static> {
     Arg::Value((v as i32).to_le_bytes().to_vec())
 }
@@ -384,7 +398,14 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
     };
     let direct_out = out_mode == 0 && contiguous_complex(&outl, dims);
     let mut passes: Vec<(i64, i64, i64, i64, u64)> = Vec::new();
+    let small_max = if e == 8 { 2048 } else { 4096 };
     for a in &p.axes {
+        // a contiguous power-of-two axis that fits threadgroup memory: every pass in one launch ({pre}fft_small,
+        // r = 0 here)
+        if a.s == 1 && a.n >= 16 && a.n <= small_max && a.n & (a.n - 1) == 0 && std::env::var_os("ZLUDA_FFT_NO_SMALL").is_none() {
+            passes.push((a.n, 0, 1, 1, a.tw.0));
+            continue;
+        }
         let mut ns = 1;
         for r in radices(a.n) {
             passes.push((a.n, r, ns, a.s, a.tw.0));
@@ -402,6 +423,17 @@ unsafe fn exec(plan: cufftHandle, idata: u64, odata: u64, dir: c_int, want: &[c_
         let free = if cur == tmps[0].0 { tmps[1].0 } else { tmps[0].0 };
         let dst = if last && direct_out && odata != cur { odata } else { free };
         let tw = if tw == 0 { one.as_ref().map(|t| t.0).ok_or(CUFFT_INTERNAL_ERROR)? } else { tw };
+        if r == 0 {
+            let lg = n.trailing_zeros() as i64;
+            let block = (n / 4) as u32;
+            let grid = ((total / n) as u64).clamp(1, 1 << 16) as u32;
+            launch_block(&format!("{pre}fft_small"), grid, block, &[
+                i32v(total), i32v(n), i32v(lg / 2), i32v(lg % 2), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw),
+                Arg::Value(sgn.clone()),
+            ])?;
+            cur = dst;
+            continue;
+        }
         // radix 2, 3, 4, 5, 7, 8 or 16: one thread per butterfly ({pre}fft_bfly{r}); others one thread per output
         let (name, threads) = match r {
             2 | 3 | 4 | 5 | 7 | 8 | 16 => (format!("{pre}fft_bfly{r}"), total / r),

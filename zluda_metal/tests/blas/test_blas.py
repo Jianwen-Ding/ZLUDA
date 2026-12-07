@@ -399,36 +399,37 @@ for dt in (np.float32, np.float64):
             want[:n, :n] += (upd * mask).T
             return rel(b.get(pa, a0), want), tol(dt, 4)
 
-        @case
-        def symv_sbmv_spmv(b, dt=dt, uplo=uplo):
-            n, lda, k = 61, 64, 5
-            A, Am = colmajor(n, n, lda, dt)
-            x, ix, xv = vec(n, 2, dt)
-            e = 0.0
-            for kind in ("symv", "sbmv", "spmv"):
-                y, iy, yv = vec(n, -1, dt)
-                py, y0 = b.dev(y)
-                px, _ = b.dev(x)
-                if kind == "symv":
-                    S_ = sym_of(Am, uplo)
-                    pa, _ = b.dev(A)
-                    b.call("cublas%ssymv_v2" % P(dt), b.h, uplo, n, ptr(1.25, ctype(dt))[0], c_void_p(pa), lda, c_void_p(px), 2,
-                           ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
-                elif kind == "sbmv":
-                    S_ = banded(sym_of(Am, uplo), k, k)
-                    pa, _ = b.dev(tri_band_store(S_, uplo, k, k + 2, dt))
-                    b.call("cublas%ssbmv_v2" % P(dt), b.h, uplo, n, k, ptr(1.25, ctype(dt))[0], c_void_p(pa), k + 2, c_void_p(px), 2,
-                           ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
-                else:
-                    S_ = sym_of(Am, uplo)
-                    pa, _ = b.dev(packed_store(S_, uplo, dt))
-                    b.call("cublas%sspmv_v2" % P(dt), b.h, uplo, n, ptr(1.25, ctype(dt))[0], c_void_p(pa), c_void_p(px), 2,
-                           ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
-                S_ = S_.astype(dt).astype(np.float64)
-                want = y0.astype(np.float64).copy()
-                want[iy] = 1.25 * S_ @ xv + 0.5 * yv
-                e = max(e, rel(b.get(py, y0), want))
-            return e, tol(dt, n)
+        for n, lda in ((61, 64), (150, 153)):  # (150: the triangle kernels' 32-row blocks)
+            @case
+            def symv_sbmv_spmv(b, dt=dt, uplo=uplo, n=n, lda=lda):
+                k = 5
+                A, Am = colmajor(n, n, lda, dt)
+                x, ix, xv = vec(n, 2, dt)
+                e = 0.0
+                for kind in ("symv", "sbmv", "spmv"):
+                    y, iy, yv = vec(n, -1, dt)
+                    py, y0 = b.dev(y)
+                    px, _ = b.dev(x)
+                    if kind == "symv":
+                        S_ = sym_of(Am, uplo)
+                        pa, _ = b.dev(A)
+                        b.call("cublas%ssymv_v2" % P(dt), b.h, uplo, n, ptr(1.25, ctype(dt))[0], c_void_p(pa), lda, c_void_p(px), 2,
+                               ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
+                    elif kind == "sbmv":
+                        S_ = banded(sym_of(Am, uplo), k, k)
+                        pa, _ = b.dev(tri_band_store(S_, uplo, k, k + 2, dt))
+                        b.call("cublas%ssbmv_v2" % P(dt), b.h, uplo, n, k, ptr(1.25, ctype(dt))[0], c_void_p(pa), k + 2, c_void_p(px), 2,
+                               ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
+                    else:
+                        S_ = sym_of(Am, uplo)
+                        pa, _ = b.dev(packed_store(S_, uplo, dt))
+                        b.call("cublas%sspmv_v2" % P(dt), b.h, uplo, n, ptr(1.25, ctype(dt))[0], c_void_p(pa), c_void_p(px), 2,
+                               ptr(0.5, ctype(dt))[0], c_void_p(py), -1)
+                    S_ = S_.astype(dt).astype(np.float64)
+                    want = y0.astype(np.float64).copy()
+                    want[iy] = 1.25 * S_ @ xv + 0.5 * yv
+                    e = max(e, rel(b.get(py, y0), want))
+                return e, tol(dt, n)
 
         for trans, diag, n, inc in ((N, 0, 57, -3), (N, 1, 57, -3), (T, 0, 57, -3), (T, 1, 57, -3), (N, 0, 150, 1), (T, 1, 150, 1)):
                 @case

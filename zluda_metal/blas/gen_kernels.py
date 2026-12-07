@@ -828,7 +828,7 @@ memref.store %res, %y[%iy] : memref<?x{t}, 1>
 
 GEMV_ARGS = ("%m: i32, %n: i32, %alpha: {t}, %a: memref<?x{t}, 1>, %ao: i32, %ars: i32, %acs: i32, %sa: i32, "
              "%x: memref<?x{t}, 1>, %xo: i32, %xi: i32, %sx: i32, %beta: {t}, %y: memref<?x{t}, 1>, %yo: i32, "
-             "%yi: i32, %sy: i32")
+             "%yi: i32, %sy: i32, %tri: i32")
 
 
 def gemv_head(t):
@@ -844,14 +844,49 @@ def gemv_head(t):
       %c0 = arith.constant 0 : i32
       %c1 = arith.constant 1 : i32
       %mm1 = arith.subi %m, %c1 : i32
+      // the triangle read (column j of row i): 0 all, 1 j <= i, 2 j < i, 3 j >= i, 4 j > i
+      %c2_ = arith.constant 2 : i32
+      %c3_ = arith.constant 3 : i32
+      %t_lo = arith.cmpi sge, %tri, %c3_ : i32
+      %t_hi0 = arith.cmpi sge, %tri, %c1 : i32
+      %t_hi1 = arith.cmpi sle, %tri, %c2_ : i32
+      %t_hi = arith.andi %t_hi0, %t_hi1 : i1
+      %t_strict0 = arith.cmpi eq, %tri, %c2_ : i32
+      %c4_ = arith.constant 4 : i32
+      %t_strict1 = arith.cmpi eq, %tri, %c4_ : i32
+      %t_strict = arith.ori %t_strict0, %t_strict1 : i1
 """.format(t=t)
 
 
-def gemv_n(p, t):
+GEMV_TRI_PRE = """        // (a triangle: the block's columns [rr, n) or [0, min(n, rr + 32)), each lane's own bound by a select)
+        %jlo0 = arith.select %t_lo, %rr, %c0 : i32
+        %jlo = arith.addi %jlo0, %tyi : i32
+        %rr32 = arith.addi %rr, %c32 : i32
+        %rrn = arith.minsi %rr32, %n : i32
+        %jhi = arith.select %t_hi, %rrn, %n : i32
+        %tany = arith.cmpi ne, %tri, %c0 : i32
+"""
+GEMV_TRI_MASK = """          %ns0 = math.fma %av, %xv, %s : {t}
+          %jle = arith.cmpi sle, %j, %r : i32
+          %jlt = arith.cmpi slt, %j, %r : i32
+          %jge = arith.cmpi sge, %j, %r : i32
+          %jgt = arith.cmpi sgt, %j, %r : i32
+          %oklo = arith.select %t_strict, %jgt, %jge : i1
+          %okhi = arith.select %t_strict, %jlt, %jle : i1
+          %okt = arith.select %t_lo, %oklo, %okhi : i1
+          %true_ = arith.constant true
+          %ok = arith.select %tany, %okt, %true_ : i1
+          %ns = arith.select %ok, %ns0, %s : {t}
+"""
+GEMV_PLAIN = """          %ns = math.fma %av, %xv, %s : {t}
+"""
+
+
+def gemv_n(p, t, tri=False):
     """y = alpha op(A) x + beta y, op(A) m x n (A(i, j) = a[ao + i ars + j acs]), for row-contiguous columns
     (ars 1): blocks of 32 x dy threads (dy <= 32), 32 rows (a SIMD group's lanes, coalesced) by dy SIMD groups that
     split the columns; their partial sums are added in threadgroup memory (in a fixed order). Batched over grid y."""
-    return """    gpu.func @{p}gemv_n({args}) workgroup(%part: memref<1024x{t}, 3>) kernel {{
+    return """    gpu.func @{p}gemv_n{suf}({args}) workgroup(%part: memref<1024x{t}, 3>) kernel {{
 {head}      %tx = gpu.thread_id x
       %ty = gpu.thread_id y
       %bx = gpu.block_id x
@@ -876,7 +911,7 @@ def gemv_n(p, t):
         %rc = arith.minsi %r, %mm1 : i32
         %rofs = arith.muli %rc, %ars : i32
         %abase = arith.addi %ab, %rofs : i32
-        %acc = scf.for %j = %tyi to %n step %c8 iter_args(%s = %zero) -> ({t}) : i32 {{
+{tpre}        %acc = scf.for %j = {jlo} to {jhi} step %c8 iter_args(%s = %zero) -> ({t}) : i32 {{
           %ja = arith.muli %j, %acs : i32
           %ia_ = arith.addi %abase, %ja : i32
           %ia = arith.index_cast %ia_ : i32 to index
@@ -885,8 +920,7 @@ def gemv_n(p, t):
           %ix = arith.index_cast %ix_ : i32 to index
           %av = memref.load %a[%ia] : memref<?x{t}, 1>
           %xv = memref.load %x[%ix] : memref<?x{t}, 1>
-          %ns = math.fma %av, %xv, %s : {t}
-          scf.yield %ns : {t}
+{tmask}          scf.yield %ns : {t}
         }}
         memref.store %acc, %part[%slot] : memref<1024x{t}, 3>
         gpu.barrier
@@ -909,7 +943,13 @@ def gemv_n(p, t):
       }}
       gpu.return
     }}
-""".format(p=p, t=t, args=GEMV_ARGS.format(t=t), head=gemv_head(t), ybeta=gemv_ybeta(t, "          "))
+""".format(p=p, t=t, args=GEMV_ARGS.format(t=t), head=gemv_head(t), ybeta=gemv_ybeta(t, "          "),
+           suf="tri" if tri else "", jlo="%jlo" if tri else "%tyi", jhi="%jhi" if tri else "%n",
+           tpre=GEMV_TRI_PRE if tri else "", tmask=(GEMV_TRI_MASK if tri else GEMV_PLAIN).format(t=t))
+
+
+def gemv_ntri(p, t):
+    return gemv_n(p, t, True)
 
 
 def gemv_t(p, t):
@@ -934,7 +974,15 @@ def gemv_t(p, t):
       scf.for %r = %r0 to %m step %rstep : i32 {{
         %rofs = arith.muli %r, %ars : i32
         %abase = arith.addi %ab, %rofs : i32
-        %acc = scf.for %j = %lane to %n step %c32 iter_args(%s = %zero) -> ({t}) : i32 {{
+        // (a triangle: the row's columns [r (+1), n) or [0, r (+1)))
+        %r1 = arith.addi %r, %c1 : i32
+        %rlo = arith.select %t_strict, %r1, %r : i32
+        %rhi = arith.select %t_strict, %r, %r1 : i32
+        %jlo0 = arith.select %t_lo, %rlo, %c0 : i32
+        %jlo = arith.addi %jlo0, %lane : i32
+        %rhin = arith.minsi %rhi, %n : i32
+        %jhi = arith.select %t_hi, %rhin, %n : i32
+        %acc = scf.for %j = %jlo to %jhi step %c32 iter_args(%s = %zero) -> ({t}) : i32 {{
           %ja = arith.muli %j, %acs : i32
           %ia_ = arith.addi %abase, %ja : i32
           %ia = arith.index_cast %ia_ : i32 to index
@@ -1583,7 +1631,7 @@ def lt_epilogue(t):
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
-        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, geam, trsv, gemv_n, gemv_t):
+        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, geam, trsv, gemv_n, gemv_ntri, gemv_t):
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):

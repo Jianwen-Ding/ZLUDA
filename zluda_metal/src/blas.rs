@@ -1053,6 +1053,13 @@ unsafe fn syr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const T
 /// y = alpha op(A) x + beta y for op(A) rows x cols with A(i, j) = a[i rs + j cs], batched (strides in elements)
 unsafe fn gemv_launch<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32, cs: i32, sa: i64, x: u64, incx: i32, sx: i64,
                                be: T, y: u64, incy: i32, sy: i64, batch: i32) -> R {
+    gemv_launch_tri(rows, cols, al, a, rs, cs, sa, x, incx, sx, be, y, incy, sy, batch, 0)
+}
+
+/// gemv_launch reading only a triangle of op(A) (tri: 0 all, 1 j <= i, 2 j < i, 3 j >= i, 4 j > i)
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemv_launch_tri<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32, cs: i32, sa: i64, x: u64, incx: i32, sx: i64,
+                                   be: T, y: u64, incy: i32, sy: i64, batch: i32, tri: i32) -> R {
     if rows <= 0 || batch <= 0 {
         return Ok(());
     }
@@ -1064,7 +1071,7 @@ unsafe fn gemv_launch<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32, cs:
     // batch of S column chunks, their partial y the columns of a scratch matrix P (a last one for the remaining
     // columns), then y = P ones + beta y, itself a small GEMV (ZLUDA_BLAS_GEMV_SPLIT=0 disables)
     let esz = std::mem::size_of::<T>() as u64;
-    if batch == 1 && incx > 0 && (cs == 1 || rows < 64) && rows < 1024 && cols >= 8192
+    if tri == 0 && batch == 1 && incx > 0 && (cs == 1 || rows < 64) && rows < 1024 && cols >= 8192
         && std::env::var("ZLUDA_BLAS_GEMV_SPLIT").as_deref() != Ok("0")
     {
         let s = (2048 / rows).clamp(2, (cols / 1024).min(256));
@@ -1093,12 +1100,12 @@ unsafe fn gemv_launch<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32, cs:
     let (name, grid, block) = if cs == 1 || rows < 64 || std::env::var_os("ZLUDA_BLAS_GEMV_T").is_some() {
         ("gemv_t", [(rows as u32).div_ceil(8).min(8192), batch as u32, 1], [256, 1, 1])
     } else {
-        ("gemv_n", [(rows as u32).div_ceil(32).min(4096), batch as u32, 1], [32, match gemv_groups() { 0 if T::P == "s" => 32, 0 => 16, g => g }, 1])
+        (if tri == 0 { "gemv_n" } else { "gemv_ntri" }, [(rows as u32).div_ceil(32).min(4096), batch as u32, 1], [32, match gemv_groups() { 0 if T::P == "s" => 32, 0 => 16, g => g }, 1])
     };
     launch(&format!("{}{}", T::P, name), grid, block, &[
         i32v(rows), i32v(cols), Arg::Value(al.bytes()), Arg::Addr(a), i32v(0), i32v(rs), i32v(cs), i32v(sa as i32),
         Arg::Addr(x), i32v(xo), i32v(xi), i32v(sx as i32), Arg::Value(be.bytes()), Arg::Addr(y), i32v(yo), i32v(yi),
-        i32v(sy as i32),
+        i32v(sy as i32), i32v(tri),
     ])
 }
 
@@ -1131,6 +1138,14 @@ unsafe fn symv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, n: c_int, k: 
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     if n == 0 {
         return Ok(());
+    }
+    // full storage: the stored triangle and the transpose of its strict part, two triangle GEMVs (no dense copy:
+    // 2048: 206.3 -> 99.7 us; ZLUDA_BLAS_SYMV_EXPAND=1 the dense copy)
+    if kind == G_FULL && std::env::var("ZLUDA_BLAS_SYMV_EXPAND").as_deref() != Ok("1") {
+        elems(lda, n)?;
+        let (t1, t2) = if uplo == FILL_LOWER { (1, 4) } else { (3, 2) };
+        gemv_launch_tri(n, n, al, a as u64, 1, lda, 0, x as u64, incx, 0, be, y as u64, incy, 0, 1, t1)?;
+        return gemv_launch_tri(n, n, al, a as u64, lda, 1, 0, x as u64, incx, 0, T::from_f64(1.0), y as u64, incy, 0, 1, t2);
     }
     let t = expand::<T>(n, n, kind | smode(true, uplo, 0), a as u64, lda, k, k)?;
     gemv_launch(n, n, al, t.0, 1, n, 0, x as u64, incx, 0, be, y as u64, incy, 0, 1)
@@ -1167,6 +1182,18 @@ unsafe fn trmv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int,
     }
     if n == 0 {
         return Ok(());
+    }
+    // full storage: a triangle GEMV on A itself (no dense copy); a unit diagonal as the strict triangle plus x
+    // (beta 1: x is still the input there). ZLUDA_BLAS_SYMV_EXPAND=1 the dense copy
+    if kind == G_FULL && std::env::var("ZLUDA_BLAS_SYMV_EXPAND").as_deref() != Ok("1") {
+        elems(lda, n)?;
+        let xc = vec_copy::<T>(n, x as u64, incx)?;
+        let (rs, cs) = strides(trans, lda);
+        let lower = (uplo == FILL_LOWER) != (trans != OP_N);
+        let unit = diag == DIAG_UNIT;
+        let tri = match (lower, unit) { (true, false) => 1, (true, true) => 2, (false, false) => 3, (false, true) => 4 };
+        let be = if unit { T::from_f64(1.0) } else { T::default() };
+        return gemv_launch_tri(n, n, T::from_f64(1.0), a as u64, rs, cs, 0, xc.0, 1, 0, be, x as u64, incx, 0, 1, tri);
     }
     let t = expand::<T>(n, n, kind | smode(false, uplo, diag), a as u64, lda, k, k)?;
     let xc = vec_copy::<T>(n, x as u64, incx)?;

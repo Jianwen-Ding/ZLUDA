@@ -824,7 +824,7 @@ for dt in (np.complex64, np.complex128):
     @case
     def complex_gemm_strided_batched(b, dt=dt):
         Pc, rt, real = CPX[dt]
-        m, n, k, batch = 20, 18, 9, 3
+        m, n, k, batch = 40, 36, 20, 3  # (the real-GEMM path: m, n >= 32, k >= 16)
         A = (rng.standard_normal((batch, k, m)) + 1j * rng.standard_normal((batch, k, m))).astype(dt)
         B = (rng.standard_normal((batch, n, k)) + 1j * rng.standard_normal((batch, n, k))).astype(dt)
         C = (rng.standard_normal((batch, n, m)) + 1j * rng.standard_normal((batch, n, m))).astype(dt)

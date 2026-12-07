@@ -179,6 +179,9 @@ unsafe fn generate(g: curandGenerator_t, out: *mut c_void, n: usize, kind: Out, 
             }
         };
         args.push(Arg::Addr(out as u64));
+        if kind == Out::F64 {
+            args.push(Arg::Addr(log_table()?));
+        }
         if std::env::var_os("ZLUDA_RAND_TRACE").is_some() {
             eprintln!("[zluda rand] {name} n {n} start {start} blocks {blocks} out {:#x} range {:?}", out as u64,
                       agx::range(out as u64));
@@ -188,6 +191,29 @@ unsafe fn generate(g: curandGenerator_t, out: *mut c_void, n: usize, kind: Out, 
     // the next call continues the stream, as cuRAND's (normal values in whole pairs)
     g.offset = start + n as u64;
     Ok(())
+}
+
+/// The f64 kernels' log table (gen_kernels.py log64t): (1 / c, -log(1 / c)) for the centre c of each of the 128
+/// slices z - 0.6875 in [k 2^-7 (bits), ...) of [0.6875, 1.375), uploaded once
+fn log_table() -> Result<u64, curandStatus_t> {
+    static T: OnceLock<Option<u64>> = OnceLock::new();
+    T.get_or_init(|| unsafe {
+        const OFF: u64 = 0x3fe6000000000000;
+        let mut b = Vec::with_capacity(128 * 16);
+        for i in 0..128u64 {
+            let c = f64::from_bits(OFF + (i << 45) + (1 << 44));
+            let invc = 1.0 / c;
+            b.extend_from_slice(&invc.to_le_bytes());
+            b.extend_from_slice(&(-invc.ln()).to_le_bytes());
+        }
+        let p = agx::alloc(b.len() as u64).ok()?;
+        let (h, n) = agx::host_pointer(p)?;
+        if (n as usize) < b.len() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(b.as_ptr(), h, b.len());
+        Some(p)
+    }).ok_or(CURAND_STATUS_ALLOCATION_FAILED)
 }
 
 unsafe fn host_generate(seed: u64, start: u64, out: *mut c_void, n: usize, kind: Out, mode: u32, mean: f64, sd: f64) {

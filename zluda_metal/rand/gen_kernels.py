@@ -198,13 +198,60 @@ C_K = (4.16666666666666019037e-02, -1.38888888888741095749e-03, 2.48015872894767
        -2.75573143513906633035e-07, 2.08757232129817482790e-09, -1.13596475577881948265e-11)
 
 
+def log64t(x, o):
+    """%o = log(%x) for a normal positive f64 through the host's 128-entry table %ltab (src/rand.rs log_table: 1 / c
+    and -log(1 / c) at the centre c of each 2^-7 slice of z in [0.6875, 1.375)): x = 2^k z, r = z / c - 1
+    (|r| < 2^-8), log x = k ln2 + log c + log1p(r) to r^6 (truncation < 2e-18): no division (math.log's general
+    expansion was ~200 of the f64 normal's 747 us)"""
+    w = ["""        %{o}_ix = arith.bitcast {x} : f64 to i64
+        %{o}_off = arith.constant 4604367669032910848 : i64
+        %{o}_tmp = arith.subi %{o}_ix, %{o}_off : i64
+        %{o}_c45 = arith.constant 45 : i64
+        %{o}_ti = arith.shrui %{o}_tmp, %{o}_c45 : i64
+        %{o}_c127 = arith.constant 127 : i64
+        %{o}_i = arith.andi %{o}_ti, %{o}_c127 : i64
+        %{o}_c52 = arith.constant 52 : i64
+        %{o}_k = arith.shrsi %{o}_tmp, %{o}_c52 : i64
+        %{o}_em = arith.constant -4503599627370496 : i64
+        %{o}_te = arith.andi %{o}_tmp, %{o}_em : i64
+        %{o}_iz = arith.subi %{o}_ix, %{o}_te : i64
+        %{o}_z = arith.bitcast %{o}_iz : i64 to f64
+        %{o}_c1 = arith.constant 1 : i64
+        %{o}_i2 = arith.shli %{o}_i, %{o}_c1 : i64
+        %{o}_i2b = arith.addi %{o}_i2, %{o}_c1 : i64
+        %{o}_x0 = arith.index_cast %{o}_i2 : i64 to index
+        %{o}_x1 = arith.index_cast %{o}_i2b : i64 to index
+        %{o}_invc = memref.load %ltab[%{o}_x0] : memref<?xf64, 1>
+        %{o}_logc = memref.load %ltab[%{o}_x1] : memref<?xf64, 1>
+        %{o}_zc = arith.mulf %{o}_z, %{o}_invc : f64
+        %{o}_one = arith.constant 1.0 : f64
+        %{o}_r = arith.subf %{o}_zc, %{o}_one : f64
+        %{o}_kd = arith.sitofp %{o}_k : i64 to f64
+        %{o}_ln2 = arith.constant 6.93147180559945286227e-01 : f64
+        %{o}_kl = arith.mulf %{o}_kd, %{o}_ln2 : f64
+        %{o}_hi = arith.addf %{o}_kl, %{o}_logc : f64
+""".format(x=x, o=o)]
+    coef = [-1.0 / 6, 1.0 / 5, -1.0 / 4, 1.0 / 3, -1.0 / 2]
+    w.append("        %{o}_p0 = arith.constant {c:.20e} : f64\n".format(o=o, c=coef[0]))
+    for k, cf in enumerate(coef[1:], 1):
+        w.append("""        %{o}_pc{k} = arith.constant {c:.20e} : f64
+        %{o}_pm{k} = arith.mulf %{o}_r, %{o}_p{k1} : f64
+        %{o}_p{k} = arith.addf %{o}_pm{k}, %{o}_pc{k} : f64
+""".format(o=o, k=k, k1=k - 1, c=cf))
+    w.append("""        %{o}_r2 = arith.mulf %{o}_r, %{o}_r : f64
+        %{o}_q = arith.mulf %{o}_r2, %{o}_p4 : f64
+        %{o}_lp = arith.addf %{o}_q, %{o}_r : f64
+        %{o} = arith.addf %{o}_hi, %{o}_lp : f64
+""".format(o=o))
+    return "".join(w)
+
+
 def box_muller64(u, vs, a, b):
     """%a, %b = two f64 normals of %u (in (0, 1]) and the uniform (vs + 1) 2^-53 (vs: its 53-bit integer): the angle
     2 pi (vs + 1) 2^-53 reduced exactly in integers to quadrant q and |theta| <= pi / 4, then fdlibm's kernel sin and
     cos polynomials (__kernel_sin / __kernel_cos, |error| < 1 ulp there; multiplies and adds as fdlibm, 872.8 -> 858.8 us
     over fma): no general range reduction"""
-    w = ["""        %{a}_l = math.log %{u} : f64
-        %{a}_l2 = arith.mulf %{a}_l, %m2 : f64
+    w = [log64t("%" + u, a + "_l"), """        %{a}_l2 = arith.mulf %{a}_l, %m2 : f64
         %{a}_r = math.sqrt %{a}_l2 : f64
         %{a}_m = arith.addi %{vs}, %one64 : i64
         %{a}_q0 = arith.shrui %{a}_m, %c51 : i64
@@ -294,7 +341,7 @@ def rand_f64(mode, suf):
         body += box_muller64("u0", "u1_s", "a", "b")
     body += dist("f64", [("a", "u0"), ("b", "u1")], mode)
     body += store("f64", "out", ["%a_o", "%b_o"], 2)
-    return """    gpu.func @rand_f64_{suf}(%n: i32, %slo: i32, %shi: i32, %k0: i32, %k1: i32, %mode: i32, %mean: f64, %sd: f64, %out: memref<?xf64, 1>) kernel {{
+    return """    gpu.func @rand_f64_{suf}(%n: i32, %slo: i32, %shi: i32, %k0: i32, %k1: i32, %mode: i32, %mean: f64, %sd: f64, %out: memref<?xf64, 1>, %ltab: memref<?xf64, 1>) kernel {{
 {gid}{consts}      %c11 = arith.constant 11 : i64
       %p53 = arith.constant 1.1102230246251565e-16 : f64
       %m2 = arith.constant -2.0 : f64

@@ -780,29 +780,30 @@ unsafe fn run_blue(pre: &str, double: bool, b: &Blue, n: i64, total: i64, cur: u
     let m = b.m;
     let mt = total / n * m;
     let passes = axis_passes(&b.ax, 0, double, true);
-    // M within one {pre}fft_small pass: the chirp products and the kernel's spectrum fused into its loads and
-    // stores ({pre}fft_small_bf / _bi), two launches instead of five
-    if let [(mm, 0, _, _, tw, tw2)] = passes[..] {
-        if std::env::var_os("ZLUDA_FFT_NO_BLUE_FUSE").is_none() {
-            let w = Tmp::new((mt * 2 * e) as u64)?;
-            let sm = small_max(double);
-            let c = pow2_floor((sm / mm).min((mt / mm) & -(mt / mm)).min((tile_points() / mm).max(1)));
-            let lg = mm.trailing_zeros() as i64;
-            let bfl = c * mm / 4;
-            let (block, kk) = if c == 1 && bfl > 512 { (bfl as u32, "_1") } else if bfl > 512 { ((bfl / 2) as u32, "_k2") } else { (bfl as u32, "") };
-            let grid = ((mt / mm + c - 1) / c).clamp(1, 1 << 16) as u32;
-            let tw2 = if tw2 == 0 { tw } else { tw2 };
-            let spec = if inv { b.bi.0 } else { b.bf.0 };
-            for (var, from, to, s2) in [("_bf", cur, w.0, fwd_sgn(double)), ("_bi", w.0, dst, inv_sgn(double))] {
-                launch_block(&format!("{pre}fft_small{var}{kk}"), grid, block, &[
-                    i32v(mt), i32v(mm), i32v(lg / 2), i32v(lg % 2), Arg::Addr(from), Arg::Addr(to), Arg::Addr(tw),
-                    Arg::Value(s2), i32v(1), i32v(mm), i32v(0), i32v(1), i32v(0), i32v(1), Arg::Addr(tw2),
-                    i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(0),
-                    i32v(n), Arg::Addr(b.chirp.0), Arg::Value(sgn.to_vec()), Arg::Addr(spec),
-                ])?;
+    // M in one {pre}fft_small pass or a split one: the chirp products and the kernel's spectrum fused into the
+    // loads and stores of the first and last passes ({pre}fft_small_bf / _bi; _cbf, _tbm and _tbi): 1009 x 64
+    // 73.6 -> 50.8 us, two launches instead of five
+    let fused: Option<[&[Option<&str>]; 2]> = match passes[..] {
+        [(_, 0, ..)] => Some([&[Some("_bf")], &[Some("_bi")]]),
+        [(_, -1, ..), (_, -2, ..)] => Some([&[Some("_cbf"), Some("_tbm")], &[None, Some("_tbi")]]),
+        _ => None,
+    };
+    if let (Some(fv), None) = (fused, std::env::var_os("ZLUDA_FFT_NO_BLUE_FUSE")) {
+        let w = [Tmp::new((mt * 2 * e) as u64)?, Tmp::new((mt * 2 * e) as u64)?];
+        let spec = if inv { b.bi.0 } else { b.bf.0 };
+        let extra = [i32v(n), Arg::Addr(b.chirp.0), Arg::Value(sgn.to_vec()), Arg::Addr(spec)];
+        let mut at = cur;
+        let last = 2 * passes.len() - 1;
+        let mut k = 0;
+        for (vs, s2) in [(fv[0], fwd_sgn(double)), (fv[1], inv_sgn(double))] {
+            for (q, v) in passes.iter().zip(vs) {
+                let to = if k == last { dst } else if at == w[0].0 { w[1].0 } else { w[0].0 };
+                run_pass_v(pre, double, q, mt, at, to, &s2, *v, if v.is_some() { &extra } else { &[] })?;
+                at = to;
+                k += 1;
             }
-            return Ok(());
         }
+        return Ok(());
     }
     let w = [Tmp::new((mt * 2 * e) as u64)?, Tmp::new((mt * 2 * e) as u64)?];
     launch(&format!("{pre}fft_bs_pre"), mt as u64, &[
@@ -837,6 +838,11 @@ fn inv_sgn(double: bool) -> Vec<u8> {
 
 /// Runs one pass over `total` complex elements from `cur` to `dst`
 unsafe fn run_pass(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst: u64, sgn: &[u8]) -> R {
+    run_pass_v(pre, double, q, total, cur, dst, sgn, None, &[])
+}
+
+/// run_pass with {pre}fft_small's variant replaced (`fv`, a Bluestein one taking the `extra` arguments)
+unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst: u64, sgn: &[u8], fv: Option<&str>, extra: &[Arg]) -> R {
     let &(n, r, ns, s, tw, tw2) = q;
     let sgn = sgn.to_vec();
     if r == -3 {
@@ -891,11 +897,17 @@ unsafe fn run_pass(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, dst:
         // a stride not a power of two: general (b / S, b % S) and a partial last tile
         let g = if r == -5 && ns & (ns - 1) != 0 { "g" } else { "" };
         let grid = ((total / len + c - 1) / c).clamp(1, 1 << 16) as u32;
-        launch_block(&format!("{pre}fft_small{var}{g}{kk}"), grid, block, &[
+        let mut args = vec![
             i32v(total), i32v(len), i32v(lg / 2), i32v(lg % 2), Arg::Addr(cur), Arg::Addr(dst), Arg::Addr(tw),
             Arg::Value(sgn.clone()), i32v(sv), i32v(d), i32v(t1), i32v(e1), i32v(t2), i32v(e2), Arg::Addr(tw2),
             i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(sv.trailing_zeros() as i64),
-        ])?;
+        ];
+        args.extend(extra.iter().map(|a| match a {
+            Arg::Bytes(b) => Arg::Bytes(b),
+            Arg::Addr(x) => Arg::Addr(*x),
+            Arg::Value(v) => Arg::Value(v.clone()),
+        }));
+        launch_block(&format!("{pre}fft_small{}{g}{kk}", fv.unwrap_or(var)), grid, block, &args)?;
         return Ok(());
     }
     // radix 2, 3, 4, 5, 7, 8 or 16: one thread per butterfly ({pre}fft_bfly{r}); others one thread per output

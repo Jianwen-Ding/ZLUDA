@@ -499,14 +499,16 @@ def small(p, t, var="", K=1, one=False, gs=False):
     # "_t" the twiddles, loads along and stores across (the other half)
     # "_r": a real-to-complex transform: real input at (b / S) D + e E1 (imaginary 0), the half spectrum e <= n / 2
     # stored at b T2 + e E2 (S = 1)
+    # Bluestein variants: (base variant, fused load, fused store)
+    base, bload, bstore = {"_bf": ("", "pre", "mul"), "_bi": ("", None, "post"), "_cbf": ("_c", "pre", None),
+                           "_tbm": ("_t", None, "mul"), "_tbi": ("_t", None, "post")}.get(var, (var, None, None))
     cfi, cfo, twf = {"": (False, False, False), "_c": (True, True, False), "_t": (False, True, True),
-                     "_r": (False, False, False), "_i": (False, False, False),
-                     "_bf": (False, False, False), "_bi": (False, False, False)}[var]
-    # "_bf" / "_bi": Bluestein's algorithm (src/fft.rs run_blue) over rows of %nb points with M = n (S = 1, one
-    # pass): "_bf" loads x[b nb + e] c[e] (0 for e >= nb: fft_bs_pre) and stores y[b M + e] = X[e] B[e]
-    # (fft_bs_mul); "_bi" loads x[b M + e] and stores y[b nb + e] = X[e] c[e] for e < nb (fft_bs_post); the chirp's
-    # imaginary part times %sgc
-    blue = var in ("_bf", "_bi")
+                     "_r": (False, False, False), "_i": (False, False, False)}[base]
+    # Bluestein's algorithm (src/fft.rs run_blue) over rows of %nb points padded to M (D = M; row bo, the point
+    # j = bi T + e E of the row): "pre" loads x[bo nb + j] c[j] (0 for j >= nb: fft_bs_pre); "mul" stores
+    # X B[j] (fft_bs_mul); "post" stores y[bo nb + j] = X c[j] for j < nb (fft_bs_post); the chirp's imaginary
+    # part times %sgc. "_bf" / "_bi": M in one pass; "_cbf", "_tbm", "_tbi": the two passes of a split M
+    blue = bload is not None or bstore is not None
     real = var == "_r"
     # "_i": complex-to-real: the half spectrum at (b / S) D + e E1 (e > n / 2: the conjugate of n - e), the real
     # parts stored at b T2 + e E2
@@ -592,40 +594,7 @@ memref.store {re}, %y[%{o}i0] : memref<?x{t}, 1>
 memref.store {im}, %y[%{o}i1] : memref<?x{t}, 1>""".format(re=re, im=im, pos=pos, o=o, t=t).splitlines())
 
     I1, I2 = " " * 10, " " * 12
-    if var == "_bf":
-        ld = ("""          %blb = arith.muli %b_cfi, %nb : i32
-          %blp = arith.addi %blb, %e_cfi : i32
-          %blin = arith.cmpi ult, %e_cfi, %nb : i32
-          %xr0, %xi0 = scf.if %blin -> ({t}, {t}) {{
-""".format(t=t) + bld("x", "%blp", "blx", I2) + bld("cc", "%e_cfi", "blc", I2)
-              + I2 + "%blcs = arith.mulf %blci, %sgc : {t}\n".format(t=t)
-              + bcmul("%blxr", "%blxi", "%blcr", "%blcs", "blv", I2) + """            scf.yield %blvre, %blvim : {t}, {t}
-          }} else {{
-            scf.yield %zf, %zf : {t}, {t}
-          }}
-""".format(t=t))
-        st = ("""          %bsb = arith.muli %b_cfo, %n : i32
-          %bsp = arith.addi %bsb, %e_cfo : i32
-          %bsxr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
-          %bsxi = memref.load %sim[%ie] : memref<{sh}x{t}, 3>
-""".format(t=t, sh=sh) + bld("Bs", "%e_cfo", "bsw", I1) + bcmul("%bsxr", "%bsxi", "%bswr", "%bswi", "bsv", I1)
-              + bst("%bsvre", "%bsvim", "%bsp", "bso", I1))
-    elif var == "_bi":
-        ld = ("""          %blb = arith.muli %b_cfi, %n : i32
-          %blp = arith.addi %blb, %e_cfi : i32
-""" + bld("x", "%blp", "blx", I1) + """          %xr0 = arith.addf %blxr, %zf : {t}
-          %xi0 = arith.addf %blxi, %zf : {t}
-""".format(t=t))
-        st = ("""          %bsin = arith.cmpi ult, %e_cfo, %nb : i32
-          scf.if %bsin {{
-            %bsb = arith.muli %b_cfo, %nb : i32
-            %bsp = arith.addi %bsb, %e_cfo : i32
-            %bsxr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
-            %bsxi = memref.load %sim[%ie] : memref<{sh}x{t}, 3>
-""".format(t=t, sh=sh) + bld("cc", "%e_cfo", "bsc", I2) + I2 + "%bscs = arith.mulf %bsci, %sgc : {t}\n".format(t=t)
-              + bcmul("%bsxr", "%bsxi", "%bscr", "%bscs", "bsv", I2) + bst("%bsvre", "%bsvim", "%bsp", "bso", I2)
-              + "          }\n")
-    elif real:
+    if real:
         ld = """          %ir = arith.index_cast %pe : i32 to index
           %xr0 = memref.load %x[%ir] : memref<?x{t}, 1>
           %xi0 = arith.constant 0.0 : {t}
@@ -682,6 +651,37 @@ memref.store {im}, %y[%{o}i1] : memref<?x{t}, 1>""".format(re=re, im=im, pos=pos
           memref.store %xr, %y[%i0] : memref<?x{t}, 1>
           memref.store %xi, %y[%i1] : memref<?x{t}, 1>
 """.format(t=t, sh=sh)
+    if bload == "pre":
+        ld = (("""          %blj = arith.addi %e_cfi, %c0 : i32
+""" if base == "" else """          %blj = arith.addi %bi1, %pe0 : i32
+""") + """          %blb = arith.muli %bo_cfi, %nb : i32
+          %blp = arith.addi %blb, %blj : i32
+          %blin = arith.cmpi ult, %blj, %nb : i32
+          %xr0, %xi0 = scf.if %blin -> ({t}, {t}) {{
+""".format(t=t) + bld("x", "%blp", "blx", I2) + bld("cc", "%blj", "blc", I2)
+              + I2 + "%blcs = arith.mulf %blci, %sgc : {t}\n".format(t=t)
+              + bcmul("%blxr", "%blxi", "%blcr", "%blcs", "blv", I2) + """            scf.yield %blvre, %blvim : {t}, {t}
+          }} else {{
+            scf.yield %zf, %zf : {t}, {t}
+          }}
+""".format(t=t))
+    # (one pass, S = 1: j = e)
+    bj = "          %bsj = arith.addi {} : i32\n".format("%e_cfo, %c0" if base == "" else "%bi2, %pe0")
+    if bstore == "mul":
+        st = (bj + """          %bsxr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
+          %bsxi = memref.load %sim[%ie] : memref<{sh}x{t}, 3>
+""".format(t=t, sh=sh) + bld("Bs", "%bsj", "bsw", I1) + bcmul("%bsxr", "%bsxi", "%bswr", "%bswi", "bsv", I1)
+              + bst("%bsvre", "%bsvim", "%pe", "bso", I1))
+    elif bstore == "post":
+        st = (bj + """          %bsin = arith.cmpi ult, %bsj, %nb : i32
+          scf.if %bsin {{
+            %bsb = arith.muli %bo_cfo, %nb : i32
+            %bsp = arith.addi %bsb, %bsj : i32
+            %bsxr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
+            %bsxi = memref.load %sim[%ie] : memref<{sh}x{t}, 3>
+""".format(t=t, sh=sh) + bld("cc", "%bsj", "bsc", I2) + I2 + "%bscs = arith.mulf %bsci, %sgc : {t}\n".format(t=t)
+              + bcmul("%bsxr", "%bsxi", "%bscr", "%bscs", "bsv", I2) + bst("%bsvre", "%bsvim", "%bsp", "bso", I2)
+              + "          }\n")
     if gs:  # the partial last tile: no stores past the last transform
         st = "          scf.if %bv_cfo {\n" + "".join("  " + q + "\n" for q in st.splitlines()) + "          }\n"
     return """    gpu.func @{p}fft_small{var}{kk}(%total: i32, %n: i32, %np4: i32, %odd: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %S: i32, %D: i32, %T1: i32, %E1: i32, %T2: i32, %E2: i32, %tw: memref<?x{t}, 1>, %C: i32, %lg: i32, %lC: i32, %lS: i32{extra}) workgroup(%sre: memref<{sh}x{t}, 3>, %sim: memref<{sh}x{t}, 3>) kernel {{
@@ -1083,10 +1083,11 @@ def main():
         out.append(small(p, t, "", 1, True))
         out.append(small(p, t, "_r", 1, True))
         out.append(small(p, t, "_i", 1, True))
-        for var in ("_bf", "_bi"):
+        for var in ("_bf", "_bi", "_cbf", "_tbm", "_tbi"):
             for K in (1, 2):
                 out.append(small(p, t, var, K))
-            out.append(small(p, t, var, 1, True))
+            if var in ("_bf", "_bi"):
+                out.append(small(p, t, var, 1, True))
         out.append(smix(p, t))
         # radices up to 5 only: fewer registers (the radix-7 / 8 cases set the full kernel's)
         out.append(smix(p, t, (2, 3, 4, 5), "5"))

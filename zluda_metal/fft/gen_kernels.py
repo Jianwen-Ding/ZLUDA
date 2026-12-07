@@ -500,7 +500,13 @@ def small(p, t, var="", K=1, one=False, gs=False):
     # "_r": a real-to-complex transform: real input at (b / S) D + e E1 (imaginary 0), the half spectrum e <= n / 2
     # stored at b T2 + e E2 (S = 1)
     cfi, cfo, twf = {"": (False, False, False), "_c": (True, True, False), "_t": (False, True, True),
-                     "_r": (False, False, False), "_i": (False, False, False)}[var]
+                     "_r": (False, False, False), "_i": (False, False, False),
+                     "_bf": (False, False, False), "_bi": (False, False, False)}[var]
+    # "_bf" / "_bi": Bluestein's algorithm (src/fft.rs run_blue) over rows of %nb points with M = n (S = 1, one
+    # pass): "_bf" loads x[b nb + e] c[e] (0 for e >= nb: fft_bs_pre) and stores y[b M + e] = X[e] B[e]
+    # (fft_bs_mul); "_bi" loads x[b M + e] and stores y[b nb + e] = X[e] c[e] for e < nb (fft_bs_post); the chirp's
+    # imaginary part times %sgc
+    blue = var in ("_bf", "_bi")
     real = var == "_r"
     # "_i": complex-to-real: the half spectrum at (b / S) D + e E1 (e > n / 2: the conjugate of n - e), the real
     # parts stored at b T2 + e E2
@@ -562,7 +568,64 @@ def small(p, t, var="", K=1, one=False, gs=False):
 """.format(t=t) if twf else """            %xr = arith.addf %xr0, %zf : {t}
             %xi = arith.addf %xi0, %zf : {t}
 """.format(t=t)
-    if real:
+    def bcmul(a, b, c, d, o, ind):
+        return "".join(ind + q + "\n" for q in """%{o}q0 = arith.mulf {b}, {d} : {t}
+%{o}n0 = arith.negf %{o}q0 : {t}
+%{o}re = math.fma {a}, {c}, %{o}n0 : {t}
+%{o}q1 = arith.mulf {b}, {c} : {t}
+%{o}im = math.fma {a}, {d}, %{o}q1 : {t}""".format(a=a, b=b, c=c, d=d, o=o, t=t).splitlines())
+
+    def bld(mem, pos, o, ind):
+        return "".join(ind + q + "\n" for q in """%{o}a0 = arith.addi {pos}, {pos} : i32
+%{o}a1 = arith.addi %{o}a0, %c1 : i32
+%{o}i0 = arith.index_cast %{o}a0 : i32 to index
+%{o}i1 = arith.index_cast %{o}a1 : i32 to index
+%{o}r = memref.load %{mem}[%{o}i0] : memref<?x{t}, 1>
+%{o}i = memref.load %{mem}[%{o}i1] : memref<?x{t}, 1>""".format(mem=mem, pos=pos, o=o, t=t).splitlines())
+
+    def bst(re, im, pos, o, ind):
+        return "".join(ind + q + "\n" for q in """%{o}a0 = arith.addi {pos}, {pos} : i32
+%{o}a1 = arith.addi %{o}a0, %c1 : i32
+%{o}i0 = arith.index_cast %{o}a0 : i32 to index
+%{o}i1 = arith.index_cast %{o}a1 : i32 to index
+memref.store {re}, %y[%{o}i0] : memref<?x{t}, 1>
+memref.store {im}, %y[%{o}i1] : memref<?x{t}, 1>""".format(re=re, im=im, pos=pos, o=o, t=t).splitlines())
+
+    I1, I2 = " " * 10, " " * 12
+    if var == "_bf":
+        ld = ("""          %blb = arith.muli %b_cfi, %nb : i32
+          %blp = arith.addi %blb, %e_cfi : i32
+          %blin = arith.cmpi ult, %e_cfi, %nb : i32
+          %xr0, %xi0 = scf.if %blin -> ({t}, {t}) {{
+""".format(t=t) + bld("x", "%blp", "blx", I2) + bld("cc", "%e_cfi", "blc", I2)
+              + I2 + "%blcs = arith.mulf %blci, %sgc : {t}\n".format(t=t)
+              + bcmul("%blxr", "%blxi", "%blcr", "%blcs", "blv", I2) + """            scf.yield %blvre, %blvim : {t}, {t}
+          }} else {{
+            scf.yield %zf, %zf : {t}, {t}
+          }}
+""".format(t=t))
+        st = ("""          %bsb = arith.muli %b_cfo, %n : i32
+          %bsp = arith.addi %bsb, %e_cfo : i32
+          %bsxr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
+          %bsxi = memref.load %sim[%ie] : memref<{sh}x{t}, 3>
+""".format(t=t, sh=sh) + bld("Bs", "%e_cfo", "bsw", I1) + bcmul("%bsxr", "%bsxi", "%bswr", "%bswi", "bsv", I1)
+              + bst("%bsvre", "%bsvim", "%bsp", "bso", I1))
+    elif var == "_bi":
+        ld = ("""          %blb = arith.muli %b_cfi, %n : i32
+          %blp = arith.addi %blb, %e_cfi : i32
+""" + bld("x", "%blp", "blx", I1) + """          %xr0 = arith.addf %blxr, %zf : {t}
+          %xi0 = arith.addf %blxi, %zf : {t}
+""".format(t=t))
+        st = ("""          %bsin = arith.cmpi ult, %e_cfo, %nb : i32
+          scf.if %bsin {{
+            %bsb = arith.muli %b_cfo, %nb : i32
+            %bsp = arith.addi %bsb, %e_cfo : i32
+            %bsxr = memref.load %sre[%ie] : memref<{sh}x{t}, 3>
+            %bsxi = memref.load %sim[%ie] : memref<{sh}x{t}, 3>
+""".format(t=t, sh=sh) + bld("cc", "%e_cfo", "bsc", I2) + I2 + "%bscs = arith.mulf %bsci, %sgc : {t}\n".format(t=t)
+              + bcmul("%bsxr", "%bsxi", "%bscr", "%bscs", "bsv", I2) + bst("%bsvre", "%bsvim", "%bsp", "bso", I2)
+              + "          }\n")
+    elif real:
         ld = """          %ir = arith.index_cast %pe : i32 to index
           %xr0 = memref.load %x[%ir] : memref<?x{t}, 1>
           %xi0 = arith.constant 0.0 : {t}
@@ -621,7 +684,7 @@ def small(p, t, var="", K=1, one=False, gs=False):
 """.format(t=t, sh=sh)
     if gs:  # the partial last tile: no stores past the last transform
         st = "          scf.if %bv_cfo {\n" + "".join("  " + q + "\n" for q in st.splitlines()) + "          }\n"
-    return """    gpu.func @{p}fft_small{var}{kk}(%total: i32, %n: i32, %np4: i32, %odd: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %S: i32, %D: i32, %T1: i32, %E1: i32, %T2: i32, %E2: i32, %tw: memref<?x{t}, 1>, %C: i32, %lg: i32, %lC: i32, %lS: i32) workgroup(%sre: memref<{sh}x{t}, 3>, %sim: memref<{sh}x{t}, 3>) kernel {{
+    return """    gpu.func @{p}fft_small{var}{kk}(%total: i32, %n: i32, %np4: i32, %odd: i32, %x: memref<?x{t}, 1>, %y: memref<?x{t}, 1>, %w: memref<?x{t}, 1>, %sgn: {t}, %S: i32, %D: i32, %T1: i32, %E1: i32, %T2: i32, %E2: i32, %tw: memref<?x{t}, 1>, %C: i32, %lg: i32, %lC: i32, %lS: i32{extra}) workgroup(%sre: memref<{sh}x{t}, 3>, %sim: memref<{sh}x{t}, 3>) kernel {{
       %bidx = gpu.block_id x
       %gdx = gpu.grid_dim x
       %tidx = gpu.thread_id x
@@ -688,7 +751,8 @@ def small(p, t, var="", K=1, one=False, gs=False):
            p4s="\n".join(j(b4[k][1]) for k in range(K)),
            p2c="".join(setup("r2_%d" % k, 2, k, "%nsf", "%lnsf") + j(b2[k][0]) + "\n" for k in range(2 * K)),
            p2s="\n".join(j(b2[k][1]) for k in range(2 * K)),
-           kbs="".join("      %%kb%d = arith.muli %%bd, %%c%d : i32\n" % (k, k) for k in range(2 * K)), ein=elem("cfi"), eout=elem("cfo"), ld=ld, st=st, var=var, kk=("g" if gs else "") + ("_k2" if K == 2 else "") + ("_1" if one else ""),
+           kbs="".join("      %%kb%d = arith.muli %%bd, %%c%d : i32\n" % (k, k) for k in range(2 * K)), ein=elem("cfi"), eout=elem("cfo"), ld=ld, st=st, var=var,
+           extra=(", %%nb: i32, %%cc: memref<?x%s, 1>, %%sgc: %s, %%Bs: memref<?x%s, 1>" % (t, t, t)) if blue else "", kk=("g" if gs else "") + ("_k2" if K == 2 else "") + ("_1" if one else ""),
            ntc="""      %ntr = arith.shrui %total, %lg : i32
       %ntr1 = arith.addi %ntr, %Cm : i32
       %nt = arith.shrui %ntr1, %lC : i32
@@ -1019,6 +1083,10 @@ def main():
         out.append(small(p, t, "", 1, True))
         out.append(small(p, t, "_r", 1, True))
         out.append(small(p, t, "_i", 1, True))
+        for var in ("_bf", "_bi"):
+            for K in (1, 2):
+                out.append(small(p, t, var, K))
+            out.append(small(p, t, var, 1, True))
         out.append(smix(p, t))
         # radices up to 5 only: fewer registers (the radix-7 / 8 cases set the full kernel's)
         out.append(smix(p, t, (2, 3, 4, 5), "5"))

@@ -779,11 +779,35 @@ unsafe fn run_blue(pre: &str, double: bool, b: &Blue, n: i64, total: i64, cur: u
     let e = if double { 8 } else { 4 };
     let m = b.m;
     let mt = total / n * m;
+    let passes = axis_passes(&b.ax, 0, double, true);
+    // M within one {pre}fft_small pass: the chirp products and the kernel's spectrum fused into its loads and
+    // stores ({pre}fft_small_bf / _bi), two launches instead of five
+    if let [(mm, 0, _, _, tw, tw2)] = passes[..] {
+        if std::env::var_os("ZLUDA_FFT_NO_BLUE_FUSE").is_none() {
+            let w = Tmp::new((mt * 2 * e) as u64)?;
+            let sm = small_max(double);
+            let c = pow2_floor((sm / mm).min((mt / mm) & -(mt / mm)).min((tile_points() / mm).max(1)));
+            let lg = mm.trailing_zeros() as i64;
+            let bfl = c * mm / 4;
+            let (block, kk) = if c == 1 && bfl > 512 { (bfl as u32, "_1") } else if bfl > 512 { ((bfl / 2) as u32, "_k2") } else { (bfl as u32, "") };
+            let grid = ((mt / mm + c - 1) / c).clamp(1, 1 << 16) as u32;
+            let tw2 = if tw2 == 0 { tw } else { tw2 };
+            let spec = if inv { b.bi.0 } else { b.bf.0 };
+            for (var, from, to, s2) in [("_bf", cur, w.0, fwd_sgn(double)), ("_bi", w.0, dst, inv_sgn(double))] {
+                launch_block(&format!("{pre}fft_small{var}{kk}"), grid, block, &[
+                    i32v(mt), i32v(mm), i32v(lg / 2), i32v(lg % 2), Arg::Addr(from), Arg::Addr(to), Arg::Addr(tw),
+                    Arg::Value(s2), i32v(1), i32v(mm), i32v(0), i32v(1), i32v(0), i32v(1), Arg::Addr(tw2),
+                    i32v(c), i32v(lg), i32v(c.trailing_zeros() as i64), i32v(0),
+                    i32v(n), Arg::Addr(b.chirp.0), Arg::Value(sgn.to_vec()), Arg::Addr(spec),
+                ])?;
+            }
+            return Ok(());
+        }
+    }
     let w = [Tmp::new((mt * 2 * e) as u64)?, Tmp::new((mt * 2 * e) as u64)?];
     launch(&format!("{pre}fft_bs_pre"), mt as u64, &[
         i32v(mt), i32v(n), i32v(m), Arg::Addr(cur), Arg::Addr(w[0].0), Arg::Addr(b.chirp.0), Arg::Value(sgn.to_vec()),
     ])?;
-    let passes = axis_passes(&b.ax, 0, double, true);
     let mut at = w[0].0;
     for q in &passes {
         let to = if at == w[0].0 { w[1].0 } else { w[0].0 };

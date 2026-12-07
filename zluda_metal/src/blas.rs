@@ -1223,7 +1223,9 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     // Many column vectors (f32): the diagonal blocks inverted up front by one batched solve against identities, so
     // each block step is a GEMM (Y_q = alpha_q inv(M_qq) X_q into a scratch, then the right-looking update) instead
     // of a sequential solve; Y copied back at the end (ZLUDA_BLAS_TRSM_INV=0 disables)
-    if xi == 1 && nvec >= 32 && T::P == "s" && std::env::var("ZLUDA_BLAS_TRSM_INV").as_deref() != Ok("0") {
+    // (row vectors, right-side solves, the same with X^T: Y^T_q = X^T_q inv(M_qq)^T)
+    let colv = xi == 1;
+    if (colv || xb == 1) && nvec >= 32 && T::P == "s" && std::env::var("ZLUDA_BLAS_TRSM_INV").as_deref() != Ok("0") {
         let (nfull, tail) = (n / NB, n % NB);
         let nslot = nfull + (tail > 0) as i32;
         let sw = NB as i64 * NB as i64;
@@ -1250,17 +1252,35 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
             let kb = b1 - b0;
             let slot = if q == nfull { nfull } else if lower { q } else { nfull - 1 - q };
             let al = if q == 0 { alpha } else { one };
-            let yq = el(y.0, b0 as i64);
-            gemm_launch(&name, OP_N, OP_N, kb, nvec, kb, al.bytes(), el(w.0, slot as i64 * sw), NB, 0, el(x, b0 as i64), xb, 0,
-                        T::default().bytes(), yq, n, 0, 1)?;
+            let wq = el(w.0, slot as i64 * sw);
             let (r0, r1) = if lower { (b1, n) } else { (0, b0) };
-            if r1 > r0 {
-                let mblk = el(a, r0 as i64 * rs as i64 + b0 as i64 * cs as i64);
-                gemm_launch(&name, ta, OP_N, r1 - r0, nvec, kb, T::from_f64(-1.0).bytes(), mblk, lda, 0, yq, n, 0, al.bytes(),
-                            el(x, r0 as i64), xb, 0, 1)?;
+            let mblk = el(a, r0 as i64 * rs as i64 + b0 as i64 * cs as i64);
+            let m1 = T::from_f64(-1.0).bytes();
+            if colv {
+                // Y (n x nvec, ld n)
+                let yq = el(y.0, b0 as i64);
+                gemm_launch(&name, OP_N, OP_N, kb, nvec, kb, al.bytes(), wq, NB, 0, el(x, b0 as i64), xb, 0, T::default().bytes(),
+                            yq, n, 0, 1)?;
+                if r1 > r0 {
+                    gemm_launch(&name, ta, OP_N, r1 - r0, nvec, kb, m1, mblk, lda, 0, yq, n, 0, al.bytes(), el(x, r0 as i64), xb, 0, 1)?;
+                }
+            } else {
+                // Y^T (nvec x n, ld nvec); X^T(v, i) = x[v + i xi]
+                let yq = el(y.0, b0 as i64 * nvec as i64);
+                gemm_launch(&name, OP_N, OP_T, nvec, kb, kb, al.bytes(), el(x, b0 as i64 * xi as i64), xi, 0, wq, NB, 0,
+                            T::default().bytes(), yq, nvec, 0, 1)?;
+                if r1 > r0 {
+                    let (tb, ldb) = if cs == 1 { (OP_N, rs) } else { (OP_T, cs) };
+                    gemm_launch(&name, OP_N, tb, nvec, r1 - r0, kb, m1, yq, nvec, 0, mblk, ldb, 0, al.bytes(),
+                                el(x, r0 as i64 * xi as i64), xi, 0, 1)?;
+                }
             }
         }
-        return geam_launch::<T>(n, nvec, 0, one, y.0, 0, 1, n, 0, 0, T::default(), y.0, 0, 0, 0, x, 0, 1, xb);
+        return if colv {
+            geam_launch::<T>(n, nvec, 0, one, y.0, 0, 1, n, 0, 0, T::default(), y.0, 0, 0, 0, x, 0, 1, xb)
+        } else {
+            geam_launch::<T>(nvec, n, 0, one, y.0, 0, 1, nvec, 0, 0, T::default(), y.0, 0, 0, 0, x, 0, 1, xi)
+        };
     }
     for q in 0..nblk {
         // the q-th block solved: lower from the top, upper from the bottom

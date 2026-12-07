@@ -1393,6 +1393,26 @@ def cgath(p, t):
            iw=cidx("iw", "wr", "j", "k", "          "))
 
 
+def cmscal(p, t):
+    """{p}cmscal: C = beta C for an m x n complex matrix (C(i, j) = C[i + j ldc]), batched over grid z (sc apart)"""
+    return """    gpu.func @{p}cmscal(%m: i32, %n: i32, %br: {t}, %bi: {t}, %c: memref<?x{t}, 1>, %ldc: i32, %sc: i32) kernel {{
+{g2d}      %c1_ = arith.constant 1 : i32
+      %zero = arith.constant 0.0 : {t}
+      %bzz = gpu.block_id z
+      %bzi = arith.index_cast %bzz : index to i32
+      %co = arith.muli %bzi, %sc : i32
+      %inm = arith.cmpi slt, %i, %m : i32
+      scf.if %inm {{
+        %rb = arith.addi %co, %i : i32
+        scf.for %j = %j0 to %n step %js : i32 {{
+{ic}{lc}{f}{sc_}        }}
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, g2d=g2d(), ic=cidx("ic", "rb", "j", "ldc", "          "), lc=cld("C", "c", "ic", t, "          "),
+           f=cmul("v", "br", "bi", "Cr", "Ci", t, "          "), sc_=cst("v", "c", "ic", t, "          "))
+
+
 def cmul(o, ar, ai, br, bi, t, ind="      "):
     """%o r/i = a * b (complex)"""
     return ("""{ind}%{o}_p = arith.mulf %{ai}, %{bi} : {t}
@@ -2009,7 +2029,7 @@ def main():
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):
-        for f in (caxpy, creduce, cgemv, cgemv_t, cexpa, cgath):
+        for f in (caxpy, creduce, cgemv, cgemv_t, cexpa, cgath, cmscal):
             out.append(f(p, t))
         out.append(cgemm(p, t, tile))
     # cublasGemmEx / Hgemm: half or bfloat inputs, float accumulation, the output in either

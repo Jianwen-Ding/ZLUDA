@@ -1033,13 +1033,20 @@ unsafe fn rotmg<T: Elem>(h: cublasHandle_t, d1: *mut T, d2: *mut T, x1: *mut T, 
 
 /// A += alpha x y^T, masked to a triangle (1 upper, 2 lower)
 unsafe fn ger_launch<T: Elem>(m: i32, n: i32, mask: i32, alpha: T, x: u64, incx: i32, y: u64, incy: i32, a: u64, lda: i32) -> R {
+    ger_launch_k("ger", m, n, mask, alpha, x, incx, y, incy, a, lda)
+}
+
+/// ger (A += alpha x y^T) or ger2 (A += alpha x y^T + alpha y x^T, m = n: syr2 in one pass)
+#[allow(clippy::too_many_arguments)]
+unsafe fn ger_launch_k<T: Elem>(k: &str, m: i32, n: i32, mask: i32, alpha: T, x: u64, incx: i32, y: u64, incy: i32, a: u64,
+                                lda: i32) -> R {
     if m <= 0 || n <= 0 {
         return Ok(());
     }
     let (xo, xi) = vec_of(m, incx);
     let (yo, yi) = vec_of(n, incy);
     let gy = ((n as u32).div_ceil(4)).clamp(1, 1024);
-    launch(&format!("{}ger", T::P), [(m as u32).div_ceil(64), gy, 1], [64, 4, 1], &[
+    launch(&format!("{}{k}", T::P), [(m as u32).div_ceil(64), gy, 1], [64, 4, 1], &[
         i32v(m), i32v(n), i32v(mask), Arg::Value(alpha.bytes()), Arg::Addr(x), i32v(xo), i32v(xi), Arg::Addr(y), i32v(yo),
         i32v(yi), Arg::Addr(a), i32v(0), i32v(lda),
     ])
@@ -1065,7 +1072,10 @@ unsafe fn syr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const T
     let al = scalar(h, alpha)?;
     elems(lda, n)?;
     let mask = if uplo == FILL_UPPER { 1 } else { 2 };
-    if two {
+    if two && std::env::var("ZLUDA_BLAS_GER2").as_deref() != Ok("0") {
+        // both rank-one updates in one pass over A (ger2: the same fmas in the same order)
+        ger_launch_k("ger2", n, n, mask, al, x as u64, incx, y as u64, incy, a as u64, lda)
+    } else if two {
         ger_launch(n, n, mask, al, x as u64, incx, y as u64, incy, a as u64, lda)?;
         ger_launch(n, n, mask, al, y as u64, incy, x as u64, incx, a as u64, lda)
     } else {

@@ -557,6 +557,26 @@ def ger(p, t):
            iy=idx("iy", "yo", "j", "yi").replace("      %", "            %"))
 
 
+def ger2(p, t):
+    """syr2's two rank-one updates in one pass: A += alpha x y^T, then += alpha y x^T, the same two fmas in the same
+    order as two ger launches (bit-identical), A read and written once; mask as ger's"""
+    s = ger(p, t).replace("@{p}ger(".format(p=p), "@{p}ger2(".format(p=p))
+    # x_i and y_i (the row's), x_j alongside y_j
+    s = s.replace("        %xv = memref.load %x[%ix] : memref<?x{t}, 1>\n".format(t=t),
+                  "        %xv = memref.load %x[%ix] : memref<?x{t}, 1>\n".format(t=t)
+                  + idx("iy2", "yo", "i", "yi").replace("      %", "        %")
+                  + "        %yv2 = memref.load %y[%iy2] : memref<?x{t}, 1>\n".format(t=t))
+    s = s.replace("            %ay = arith.mulf %alpha, %yv : {t}\n".format(t=t),
+                  "            %ay = arith.mulf %alpha, %yv : {t}\n".format(t=t)
+                  + idx("ix2", "xo", "j", "xi").replace("      %", "            %")
+                  + "            %xv2 = memref.load %x[%ix2] : memref<?x{t}, 1>\n".format(t=t)
+                  + "            %ax = arith.mulf %alpha, %xv2 : {t}\n".format(t=t))
+    s = s.replace("            %r = math.fma %xv, %ay, %av : {t}\n".format(t=t),
+                  "            %r1 = math.fma %xv, %ay, %av : {t}\n            %r = math.fma %yv2, %ax, %r1 : {t}\n".format(t=t))
+    assert s.count("%r1 =") == 1 and s.count("%yv2 =") == 1 and s.count("%xv2 =") == 1
+    return s
+
+
 def geam(p, t):
     """C = alpha A~ + beta op(B) elementwise (mode bit 6 clear) or C = alpha A~ * op(B) (bit 6, dgmm: B a vector
     with a zero stride), m x n; C(i, j) = c[co + i crs + j ccs]; with mode bit 7 only i <= j is written, bit 8 only
@@ -1723,7 +1743,7 @@ def expfull(p, t):
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
-        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, geam, expfull, trsv, gemv_n, gemv_ntri, gemv_t):
+        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, ger2, geam, expfull, trsv, gemv_n, gemv_ntri, gemv_t):
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):

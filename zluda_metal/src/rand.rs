@@ -196,14 +196,14 @@ unsafe fn generate(g: curandGenerator_t, out: *mut c_void, n: usize, kind: Out, 
 }
 
 /// The f64 kernels' table, uploaded once: for log (gen_kernels.py log64t) (1 / c, -log(1 / c)) at the centre c of each
-/// of the 128 bit slices of [0.6875, 1.375); then (cos, sin) of 2 pi j / 256 (box_muller64)
+/// of the 16384 bit slices of [0.6875, 1.375); then (cos, sin) of 2 pi j / 16384 (box_muller64)
 fn log_table() -> Result<u64, curandStatus_t> {
     static T: OnceLock<Option<u64>> = OnceLock::new();
     T.get_or_init(|| unsafe {
         const OFF: u64 = 0x3fe6000000000000;
-        let mut b = Vec::with_capacity(128 * 16);
-        for i in 0..128u64 {
-            let c = f64::from_bits(OFF + (i << 45) + (1 << 44));
+        let mut b = Vec::with_capacity((16384 + 16384) * 16);
+        for i in 0..16384u64 {
+            let c = f64::from_bits(OFF + (i << 38) + (1 << 37));
             let invc = 1.0 / c;
             b.extend_from_slice(&invc.to_le_bytes());
             b.extend_from_slice(&(-invc.ln()).to_le_bytes());

@@ -193,16 +193,16 @@ def box_muller(t, u, v, a, b):
 
 
 def log64t(x, o):
-    """%o = log(%x) for a normal positive f64 through the host's 128-entry table %ltab (src/rand.rs log_table: 1 / c
-    and -log(1 / c) at the centre c of each 2^-7 slice of z in [0.6875, 1.375)): x = 2^k z, r = z / c - 1
-    (|r| < 2^-8), log x = k ln2 + log c + log1p(r) to r^6 (truncation < 2e-18): no division (math.log's general
-    expansion was ~200 of the f64 normal's 747 us)"""
+    """%o = log(%x) for a normal positive f64 through the host's 16384-entry table %ltab (src/rand.rs log_table: 1 / c
+    and -log(1 / c) at the centre c of each 2^-14 slice of z in [0.6875, 1.375)): x = 2^k z, r = z / c - 1
+    (|r| < 2^-15), log x = k ln2 + log c + log1p(r) to r^3 (truncation < 3e-19): no division (math.log's general
+    expansion was ~200 of the f64 normal's 747 us; 128 entries to r^6 -> 16384 to r^3: 446.4 -> 336.5 us)"""
     w = ["""        %{o}_ix = arith.bitcast {x} : f64 to i64
         %{o}_off = arith.constant 4604367669032910848 : i64
         %{o}_tmp = arith.subi %{o}_ix, %{o}_off : i64
-        %{o}_c45 = arith.constant 45 : i64
+        %{o}_c45 = arith.constant 38 : i64
         %{o}_ti = arith.shrui %{o}_tmp, %{o}_c45 : i64
-        %{o}_c127 = arith.constant 127 : i64
+        %{o}_c127 = arith.constant 16383 : i64
         %{o}_i = arith.andi %{o}_ti, %{o}_c127 : i64
         %{o}_c52 = arith.constant 52 : i64
         %{o}_k = arith.shrsi %{o}_tmp, %{o}_c52 : i64
@@ -225,7 +225,7 @@ def log64t(x, o):
         %{o}_kl = arith.mulf %{o}_kd, %{o}_ln2 : f64
         %{o}_hi = arith.addf %{o}_kl, %{o}_logc : f64
 """.format(x=x, o=o)]
-    coef = [-1.0 / 6, 1.0 / 5, -1.0 / 4, 1.0 / 3, -1.0 / 2]
+    coef = [1.0 / 3, -1.0 / 2]
     w.append("        %{o}_p0 = arith.constant {c:.20e} : f64\n".format(o=o, c=coef[0]))
     for k, cf in enumerate(coef[1:], 1):
         w.append("""        %{o}_pc{k} = arith.constant {c:.20e} : f64
@@ -233,17 +233,17 @@ def log64t(x, o):
         %{o}_p{k} = arith.addf %{o}_pm{k}, %{o}_pc{k} : f64
 """.format(o=o, k=k, k1=k - 1, c=cf))
     w.append("""        %{o}_r2 = arith.mulf %{o}_r, %{o}_r : f64
-        %{o}_q = arith.mulf %{o}_r2, %{o}_p4 : f64
+        %{o}_q = arith.mulf %{o}_r2, %{o}_p{last} : f64
         %{o}_lp = arith.addf %{o}_q, %{o}_r : f64
         %{o} = arith.addf %{o}_hi, %{o}_lp : f64
-""".format(o=o))
+""".format(o=o, last=len(coef) - 1))
     return "".join(w)
 
 
 def box_muller64(u, vs, a, b):
     """%a, %b = two f64 normals of %u (in (0, 1]) and the uniform (vs + 1) 2^-53 (vs: its 53-bit integer m - 1): the
     angle 2 pi m 2^-53 split exactly in integers into the nearest of 16384 table angles 2 pi j / 16384 and a
-    remainder b, |b| <= pi / 16384; sin / cos as sin(t_j + b) from the host's table (%ltab[256 + 2 j]: cos, sin;
+    remainder b, |b| <= pi / 16384; sin / cos as sin(t_j + b) from the host's table (%ltab[32768 + 2 j]: cos, sin;
     src/rand.rs log_table) and b's short polynomials (sin b - b^3 / 6, cos 1 - b^2 / 2: < 6e-17). Was fdlibm's
     quadrant reduction and degree-13 kernels (579.3 -> 573.8 us); 256 entries with sin to b^5 and cos to b^4 ->
     2048 (518.1 -> 483.6 us) -> 16384 (446.4 us; a 256 KB table gathered at random: its cache behaviour is the
@@ -260,7 +260,7 @@ def box_muller64(u, vs, a, b):
         %{a}_c2047 = arith.constant 16383 : i64
         %{a}_jj = arith.andi %{a}_j, %{a}_c2047 : i64
         %{a}_j2 = arith.shli %{a}_jj, %one64 : i64
-        %{a}_c256 = arith.constant 256 : i64
+        %{a}_c256 = arith.constant 32768 : i64
         %{a}_tc = arith.addi %{a}_j2, %{a}_c256 : i64
         %{a}_ts = arith.addi %{a}_tc, %one64 : i64
         %{a}_tci = arith.index_cast %{a}_tc : i64 to index

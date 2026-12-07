@@ -208,9 +208,9 @@ fn log_table() -> Result<u64, curandStatus_t> {
             b.extend_from_slice(&invc.to_le_bytes());
             b.extend_from_slice(&(-invc.ln()).to_le_bytes());
         }
-        // then (cos, sin) of 2 pi j / 256 (box_muller64's angles)
-        for j in 0..256 {
-            let (sn, cs) = (std::f64::consts::TAU * j as f64 / 256.0).sin_cos();
+        // then (cos, sin) of 2 pi j / 2048 (box_muller64's angles)
+        for j in 0..16384 {
+            let (sn, cs) = (std::f64::consts::TAU * j as f64 / 16384.0).sin_cos();
             b.extend_from_slice(&cs.to_le_bytes());
             b.extend_from_slice(&sn.to_le_bytes());
         }

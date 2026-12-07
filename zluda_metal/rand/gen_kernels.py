@@ -242,21 +242,23 @@ def log64t(x, o):
 
 def box_muller64(u, vs, a, b):
     """%a, %b = two f64 normals of %u (in (0, 1]) and the uniform (vs + 1) 2^-53 (vs: its 53-bit integer m - 1): the
-    angle 2 pi m 2^-53 split exactly in integers into the nearest of 256 table angles 2 pi j / 256 and a remainder
-    b, |b| <= pi / 256; sin / cos as sin(t_j + b) from the host's table (%ltab[256 + 2 j]: cos, sin; src/rand.rs
-    log_table) and b's short polynomials (sin to b^5, cos to b^4: < 5e-15). Was fdlibm's quadrant reduction and
-    degree-13 kernels (579.3 -> 573.8 us)"""
+    angle 2 pi m 2^-53 split exactly in integers into the nearest of 16384 table angles 2 pi j / 16384 and a
+    remainder b, |b| <= pi / 16384; sin / cos as sin(t_j + b) from the host's table (%ltab[256 + 2 j]: cos, sin;
+    src/rand.rs log_table) and b's short polynomials (sin b - b^3 / 6, cos 1 - b^2 / 2: < 6e-17). Was fdlibm's
+    quadrant reduction and degree-13 kernels (579.3 -> 573.8 us); 256 entries with sin to b^5 and cos to b^4 ->
+    2048 (518.1 -> 483.6 us) -> 16384 (446.4 us; a 256 KB table gathered at random: its cache behaviour is the
+    simulator's, not measured on a machine)"""
     w = [log64t("%" + u, a + "_l"), """        %{a}_l2 = arith.mulf %{a}_l, %m2 : f64
         %{a}_r = math.sqrt %{a}_l2 : f64
         %{a}_m = arith.addi %{vs}, %one64 : i64
-        %{a}_hh = arith.constant 17592186044416 : i64
+        %{a}_hh = arith.constant 274877906944 : i64
         %{a}_mh = arith.addi %{a}_m, %{a}_hh : i64
-        %{a}_c45 = arith.constant 45 : i64
-        %{a}_j = arith.shrui %{a}_mh, %{a}_c45 : i64
-        %{a}_js = arith.shli %{a}_j, %{a}_c45 : i64
+        %{a}_c42 = arith.constant 39 : i64
+        %{a}_j = arith.shrui %{a}_mh, %{a}_c42 : i64
+        %{a}_js = arith.shli %{a}_j, %{a}_c42 : i64
         %{a}_ri = arith.subi %{a}_m, %{a}_js : i64
-        %{a}_c255 = arith.constant 255 : i64
-        %{a}_jj = arith.andi %{a}_j, %{a}_c255 : i64
+        %{a}_c2047 = arith.constant 16383 : i64
+        %{a}_jj = arith.andi %{a}_j, %{a}_c2047 : i64
         %{a}_j2 = arith.shli %{a}_jj, %one64 : i64
         %{a}_c256 = arith.constant 256 : i64
         %{a}_tc = arith.addi %{a}_j2, %{a}_c256 : i64
@@ -268,18 +270,12 @@ def box_muller64(u, vs, a, b):
         %{a}_rf = arith.sitofp %{a}_ri : i64 to f64
         %{a}_x = arith.mulf %{a}_rf, %pi52 : f64
         %{a}_x2 = arith.mulf %{a}_x, %{a}_x : f64
-        %{a}_s5 = arith.constant {s5:.20e} : f64
         %{a}_s3 = arith.constant {s3:.20e} : f64
-        %{a}_sa = arith.mulf %{a}_x2, %{a}_s5 : f64
-        %{a}_sb = arith.addf %{a}_sa, %{a}_s3 : f64
         %{a}_xx2 = arith.mulf %{a}_x, %{a}_x2 : f64
-        %{a}_sc = arith.mulf %{a}_xx2, %{a}_sb : f64
+        %{a}_sc = arith.mulf %{a}_xx2, %{a}_s3 : f64
         %{a}_sinb = arith.addf %{a}_sc, %{a}_x : f64
-        %{a}_c4 = arith.constant {c4:.20e} : f64
-        %{a}_ca = arith.mulf %{a}_x2, %{a}_c4 : f64
-        %{a}_cb = arith.subf %{a}_ca, %halfd : f64
-        %{a}_cc = arith.mulf %{a}_x2, %{a}_cb : f64
-        %{a}_cosb = arith.addf %{a}_cc, %oned : f64
+        %{a}_cc = arith.mulf %{a}_x2, %halfd : f64
+        %{a}_cosb = arith.subf %oned, %{a}_cc : f64
         %{a}_p1 = arith.mulf %{a}_cj, %{a}_cosb : f64
         %{a}_p2 = arith.mulf %{a}_sj, %{a}_sinb : f64
         %{a}_c = arith.subf %{a}_p1, %{a}_p2 : f64
@@ -288,7 +284,7 @@ def box_muller64(u, vs, a, b):
         %{a}_s = arith.addf %{a}_p3, %{a}_p4 : f64
         %{a}_z = arith.mulf %{a}_r, %{a}_c : f64
         %{b}_z = arith.mulf %{a}_r, %{a}_s : f64
-""".format(a=a, b=b, u=u, vs=vs, s5=1.0 / 120, s3=-1.0 / 6, c4=1.0 / 24)]
+""".format(a=a, b=b, u=u, vs=vs, s3=-1.0 / 6)]
     return "".join(w)
 
 

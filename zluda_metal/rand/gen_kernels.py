@@ -150,15 +150,32 @@ def uniform32(x, name):
 
 
 def uniform64(hi, lo, name):
-    """53 bits of (hi, lo) as a double in (0, 1]"""
+    """53 bits s of (hi, lo) as the double (s + 1) 2^-53 in (0, 1], exact: its bits from s + 1's leading zeros
+    (integer operations instead of the soft-float i64 -> f64 conversion, multiply and add)"""
     return """        %{n}_h = arith.extui %{hi} : i32 to i64
         %{n}_l = arith.extui %{lo} : i32 to i64
         %{n}_hs = arith.shli %{n}_h, %c32 : i64
         %{n}_w = arith.ori %{n}_hs, %{n}_l : i64
         %{n}_s = arith.shrui %{n}_w, %c11 : i64
-        %{n}_f = arith.uitofp %{n}_s : i64 to f64
-        %{n}_m = arith.mulf %{n}_f, %p53 : f64
-        %{n} = arith.addf %{n}_m, %p53 : f64
+        %{n}_1 = arith.constant 1 : i64
+        %{n}_mi = arith.addi %{n}_s, %{n}_1 : i64
+        %{n}_lz = math.ctlz %{n}_mi : i64
+        %{n}_63 = arith.constant 63 : i64
+        %{n}_e = arith.subi %{n}_63, %{n}_lz : i64
+        %{n}_52 = arith.constant 52 : i64
+        %{n}_sh0 = arith.subi %{n}_52, %{n}_e : i64
+        %{n}_z = arith.constant 0 : i64
+        %{n}_neg = arith.cmpi slt, %{n}_sh0, %{n}_z : i64
+        %{n}_sh = arith.select %{n}_neg, %{n}_z, %{n}_sh0 : i64
+        %{n}_ms = arith.shli %{n}_mi, %{n}_sh : i64
+        %{n}_mk = arith.constant 4503599627370495 : i64
+        %{n}_mm = arith.andi %{n}_ms, %{n}_mk : i64
+        %{n}_ma = arith.select %{n}_neg, %{n}_z, %{n}_mm : i64
+        %{n}_970 = arith.constant 970 : i64
+        %{n}_be = arith.addi %{n}_e, %{n}_970 : i64
+        %{n}_bs = arith.shli %{n}_be, %{n}_52 : i64
+        %{n}_bits = arith.ori %{n}_bs, %{n}_ma : i64
+        %{n} = arith.bitcast %{n}_bits : i64 to f64
 """.format(n=name, hi=hi, lo=lo)
 
 

@@ -299,7 +299,11 @@ def dist(t, names, mode):
         if mode == 0:
             w.append("        %{n}_o = arith.addf %{u}, %zero : {t}\n".format(n=nm, u=un, t=t))
             continue
-        w.append("        %{n}_sz = math.fma %{n}_z, %sd, %mean : {t}\n".format(n=nm, t=t))
+        if t == "f64":
+            # mul + add, as the host's mean + sd z (a soft-float fma with a variable addend: 573.8 -> 549.2 us)
+            w.append("        %{n}_sm = arith.mulf %{n}_z, %sd : f64\n        %{n}_sz = arith.addf %{n}_sm, %mean : f64\n".format(n=nm))
+        else:
+            w.append("        %{n}_sz = math.fma %{n}_z, %sd, %mean : {t}\n".format(n=nm, t=t))
         w.append(("        %{n}_o = math.exp %{n}_sz : {t}\n" if mode == 2 else
                   "        %{n}_o = arith.addf %{n}_sz, %zero : {t}\n").format(n=nm, t=t))
     return "".join(w)

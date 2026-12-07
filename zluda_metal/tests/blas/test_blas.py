@@ -750,7 +750,8 @@ for dt in (np.complex64, np.complex128):
         return e, ctol(dt, n)
 
     for trans, m, n, lda, incx, incy in ((N, 45, 70, 47, 1, -2), (T, 45, 70, 47, 1, -2), (2, 45, 70, 47, 1, -2),
-                                          (N, 40, 1500, 41, 2, 1), (2, 1300, 30, 1301, 1, 1), (T, 1100, 50, 1100, 3, 1)):
+                                          (N, 40, 1500, 41, 2, 1), (2, 1300, 30, 1301, 1, 1), (T, 1100, 50, 1100, 3, 1),
+                                          (N, 300, 700, 301, 1, -1)):
         @case
         def complex_gemv(b, dt=dt, trans=trans, m=m, n=n, lda=lda, incx=incx, incy=incy):
             Pc, rt, real = CPX[dt]

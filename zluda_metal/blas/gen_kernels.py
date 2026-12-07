@@ -1206,9 +1206,18 @@ def creduce(p, t):
 
 
 def cgemv(p, t):
-    """y = alpha op(A) x + beta y, op(A)(i, j) = A[ao + i ars + j acs], conjugated if conj; a thread per row"""
-    return """    gpu.func @{p}gemv(%m: i32, %n: i32, %conj: i32, %ar: {t}, %ai: {t}, %a: memref<?x{t}, 1>, %ao: i32, %ars: i32, %acs: i32, %x: memref<?x{t}, 1>, %xo: i32, %xi: i32, %br: {t}, %bi: {t}, %y: memref<?x{t}, 1>, %yo: i32, %yi: i32) kernel {{
+    """y = alpha op(A) x + beta y, op(A)(i, j) = A[ao + i ars + j acs], conjugated if conj; a thread per row.
+    Batched over grid y (A, x, y sa, sx, sy complex elements apart)"""
+    return """    gpu.func @{p}gemv(%m: i32, %n: i32, %conj: i32, %ar: {t}, %ai: {t}, %a: memref<?x{t}, 1>, %ao0: i32, %ars: i32, %acs: i32, %x: memref<?x{t}, 1>, %xo0: i32, %xi: i32, %br: {t}, %bi: {t}, %y: memref<?x{t}, 1>, %yo0: i32, %yi: i32, %sa: i32, %sx: i32, %sy: i32) kernel {{
 {gid}      %c1_ = arith.constant 1 : i32
+      %bty = gpu.block_id y
+      %btyi = arith.index_cast %bty : index to i32
+      %bsa = arith.muli %btyi, %sa : i32
+      %ao = arith.addi %ao0, %bsa : i32
+      %bsx = arith.muli %btyi, %sx : i32
+      %xo = arith.addi %xo0, %bsx : i32
+      %bsy = arith.muli %btyi, %sy : i32
+      %yo = arith.addi %yo0, %bsy : i32
       %c0 = arith.constant 0 : i32
       %zero = arith.constant 0.0 : {t}
       %cj = arith.cmpi ne, %conj, %c0 : i32

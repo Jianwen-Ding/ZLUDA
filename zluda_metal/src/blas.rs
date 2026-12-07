@@ -1717,15 +1717,47 @@ unsafe fn cgemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, al
     let (rs, cs) = strides(trans, lda);
     let (xo, xi) = vec_of(cols, incx);
     let (yo, yi) = vec_of(rows, incy);
+    // column-contiguous rows (op N) on few threadgroups: the columns in s chunks as one batched launch of partial
+    // products into a scratch (rows x s), then their sum with a ones vector (ZLUDA_BLAS_CGEMV_SPLIT=0 disables)
+    let groups = (rows as i64 + 63) / 64;
+    if rs == 1 && incx > 0 && groups < 128 && cols >= 256 && std::env::var("ZLUDA_BLAS_CGEMV_SPLIT").as_deref() != Ok("0") {
+        let s = ((256 / groups) as i32).clamp(2, cols / 64);
+        let ks = cols / s;
+        let rem = cols - s * ks;
+        let ns = s + (rem > 0) as i32;
+        let esz = std::mem::size_of::<Cx<T>>() as u64;
+        let p = Tmp::new(elems(rows, ns)? as u64 * esz)?;
+        let one: Cx<T> = [T::from_f64(1.0), T::from_f64(0.0)];
+        let zero: Cx<T> = [T::from_f64(0.0), T::from_f64(0.0)];
+        let conj = (trans == OP_C) as i32;
+        cgemv_k(rows, ks, conj, al, a, 0, rs, cs, ks * cs, x, xo, xi, ks * xi, zero, p.0, 0, 1, rows, s)?;
+        if rem > 0 {
+            let off = s * ks;
+            cgemv_k(rows, rem, conj, al, a, off * cs, rs, cs, 0, x, xo + off * xi, xi, 0, zero, p.0, s * rows, 1, 0, 1)?;
+        }
+        let ones = Tmp::new(ns as u64 * esz)?;
+        let (op, _) = agx::host_pointer(ones.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        for i in 0..ns as usize {
+            std::ptr::copy_nonoverlapping(&one as *const Cx<T> as *const u8, op.add(i * esz as usize), esz as usize);
+        }
+        return cgemv_k(rows, ns, 0, one, p.0, 0, 1, rows, 0, ones.0, 0, 1, 0, be, y, yo, yi, 0, 1);
+    }
     // few long rows: a split-K m x 1 x cols product (ZLUDA_BLAS_GEMV_SPLIT=0 disables)
     if incx > 0 && incy == 1 && rows < 1024 && cols >= 1024 && std::env::var("ZLUDA_BLAS_GEMV_SPLIT").as_deref() != Ok("0")
         && cgemm_splitk(rows, 1, cols, al, a, 0, rs, cs, (trans == OP_C) as i32, x, xo, xi, 0, 0, be, y, rows)? {
         return Ok(());
     }
+    cgemv_k(rows, cols, (trans == OP_C) as i32, al, a, 0, rs, cs, 0, x, xo, xi, 0, be, y, yo, yi, 0, 1)
+}
+
+/// The complex GEMV kernel (a thread per row), batched over grid y: A, x, y sa, sx, sy elements apart
+#[allow(clippy::too_many_arguments)]
+unsafe fn cgemv_k<T: Elem>(rows: i32, cols: i32, conj: i32, al: Cx<T>, a: u64, ao: i32, rs: i32, cs: i32, sa: i32, x: u64, xo: i32,
+                           xi: i32, sx: i32, be: Cx<T>, y: u64, yo: i32, yi: i32, sy: i32, batch: i32) -> R {
     let ([ar, ai], [br, bi]) = (cbytes(al), cbytes(be));
-    launch(&format!("{}gemv", cp::<T>()), [grid1(rows, 64), 1, 1], [64, 1, 1], &[
-        i32v(rows), i32v(cols), i32v((trans == OP_C) as i32), ar, ai, Arg::Addr(a), i32v(0), i32v(rs), i32v(cs),
-        Arg::Addr(x), i32v(xo), i32v(xi), br, bi, Arg::Addr(y), i32v(yo), i32v(yi),
+    launch(&format!("{}gemv", cp::<T>()), [grid1(rows, 64), batch as u32, 1], [64, 1, 1], &[
+        i32v(rows), i32v(cols), i32v(conj), ar, ai, Arg::Addr(a), i32v(ao), i32v(rs), i32v(cs),
+        Arg::Addr(x), i32v(xo), i32v(xi), br, bi, Arg::Addr(y), i32v(yo), i32v(yi), i32v(sa), i32v(sx), i32v(sy),
     ])
 }
 

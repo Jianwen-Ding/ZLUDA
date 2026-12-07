@@ -3908,7 +3908,13 @@ std::string writeBitcode(const Module &m)
 std::unique_ptr<Module> extractKernel(const Module &m, StringRef name)
 {
     ValueToValueMapTy vmap;
-    std::unique_ptr<Module> copy = CloneModule(m, vmap);
+    // only this kernel's body is copied (the other kernels become declarations, removed below): after inlining the
+    // kernels are the only definitions, and copying all of them for each kernel made writing K kernels O(K^2)
+    // (ZLUDA_AIR_CLONE_ALL=1: the full copy)
+    static const bool cloneAll = getenv("ZLUDA_AIR_CLONE_ALL") != nullptr;
+    std::unique_ptr<Module> copy = CloneModule(m, vmap, [&](const GlobalValue *gv) {
+        return cloneAll || !isa<Function>(gv) || gv->getName() == name;
+    });
     for (Function &f : *copy)
         if (!f.isDeclaration() && f.getName() != name)
             f.setLinkage(GlobalValue::InternalLinkage);
@@ -3933,6 +3939,14 @@ std::unique_ptr<Module> extractKernel(const Module &m, StringRef name)
         f->replaceAllUsesWith(PoisonValue::get(f->getType()));
         f->eraseFromParent();
     }
+    // (the other kernels' declarations, now unreferenced)
+    std::vector<Function *> unused;
+    for (Function &f : *copy)
+        if (f.isDeclaration() && f.use_empty() && f.getName() != name)
+            if (const Function *src = m.getFunction(f.getName()); src && !src->isDeclaration())
+            unused.push_back(&f);
+    for (Function *f : unused)
+        f->eraseFromParent();
     ModuleAnalysisManager mam;
     PassBuilder pb;
     pb.registerModuleAnalyses(mam);

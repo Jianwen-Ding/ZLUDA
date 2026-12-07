@@ -174,7 +174,9 @@ unsafe fn generate(g: curandGenerator_t, out: *mut c_void, n: usize, kind: Out, 
                 format!("rand_f32_{suf}")
             }
             Out::F64 => {
-                args.extend([u32v(mode), Arg::Value(mean.to_le_bytes().to_vec()), Arg::Value(sd.to_le_bytes().to_vec())]);
+                // mode 3: the standard normal (mean +0, sd 1), z itself (gen_kernels.py dist)
+                let km = if mode == 1 && mean.to_bits() == 0 && sd == 1.0 { 3 } else { mode };
+                args.extend([u32v(km), Arg::Value(mean.to_le_bytes().to_vec()), Arg::Value(sd.to_le_bytes().to_vec())]);
                 format!("rand_f64_{suf}")
             }
         };

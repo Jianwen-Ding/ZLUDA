@@ -299,8 +299,25 @@ def dist(t, names, mode):
         if mode == 0:
             w.append("        %{n}_o = arith.addf %{u}, %zero : {t}\n".format(n=nm, u=un, t=t))
             continue
+        if t == "f64" and mode == 1:
+            # mul + add, as the host's mean + sd z (a soft-float fma with a variable addend: 573.8 -> 549.2 us); the
+            # kernel's %mode 3 (src/rand.rs: mean +0, sd 1) a uniform branch to z itself, a -0 as +0 (z 1 + 0)
+            w.append("""        %{n}_o = scf.if %stdn -> (f64) {{
+          %{n}_zb = arith.bitcast %{n}_z : f64 to i64
+          %{n}_z2 = arith.shli %{n}_zb, %one64 : i64
+          %{n}_zz = arith.cmpi eq, %{n}_z2, %zero64 : i64
+          %{n}_zc = arith.select %{n}_zz, %zero64, %{n}_zb : i64
+          %{n}_zo = arith.bitcast %{n}_zc : i64 to f64
+          scf.yield %{n}_zo : f64
+        }} else {{
+          %{n}_sm = arith.mulf %{n}_z, %sd : f64
+          %{n}_sz = arith.addf %{n}_sm, %mean : f64
+          scf.yield %{n}_sz : f64
+        }}
+""".format(n=nm))
+            continue
         if t == "f64":
-            # mul + add, as the host's mean + sd z (a soft-float fma with a variable addend: 573.8 -> 549.2 us)
+            # mul + add, as the host's mean + sd z (a soft-float fma with a variable addend)
             w.append("        %{n}_sm = arith.mulf %{n}_z, %sd : f64\n        %{n}_sz = arith.addf %{n}_sm, %mean : f64\n".format(n=nm))
         else:
             w.append("        %{n}_sz = math.fma %{n}_z, %sd, %mean : {t}\n".format(n=nm, t=t))
@@ -354,6 +371,8 @@ def rand_f64(mode, suf):
       %pi52 = arith.constant {pi52!r} : f64
       %halfd = arith.constant 0.5 : f64
       %oned = arith.constant 1.0 : f64
+      %c3m = arith.constant 3 : i32
+      %stdn = arith.cmpi eq, %mode, %c3m : i32
 {loop}      gpu.return
     }}
 """.format(gid=gid(), consts=consts(), loop=block_loop(2, body), suf=suf, pi52=math.pi * 2.0 ** -52)

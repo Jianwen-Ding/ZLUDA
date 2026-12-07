@@ -192,6 +192,8 @@ for dt in (np.float32, np.float64):
                                   (N, T, 16, 16, 8, 0.5), (T, T, 80, 48, 24, 2.0),
                                   # (f32 split K: few tiles and a long k, the slices summed by ksum_f32)
                                   (N, N, 32, 48, 1024, 0.0), (T, T, 40, 24, 512, 0.75),
+                                  # (dgemm split K from k = 128: 32-wide slices, summed by dksum)
+                                  (N, T, 50, 70, 150, -0.5),
                                   # (gemm_tiny: m or n under 16, m n k at most 16384)
                                   (T, N, 5, 9, 12, 1.0), (N, T, 12, 3, 40, 0.0)):
         @case

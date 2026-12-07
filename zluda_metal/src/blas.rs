@@ -433,8 +433,8 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     // as a batch of S k-slices into a scratch P (a last slice for the remaining k), then C = P ones + beta C as a
     // GEMV (C contiguous) or a GEMV into a vector and geam (ZLUDA_BLAS_SPLITK=0 disables)
     let blocks = ((m as u32).div_ceil(32) * (n as u32).div_ceil(32)) as i64;
-    // (k 128..255: slices of 32, 128^3 390.8 -> 221.0 us; 256^3, 64 blocks, stays whole: split 8 ways 1155 -> 1245)
-    if name == "dgemm" && batch == 1 && parr.is_none() && blocks < 64 && k >= 128
+    // (k 128..255: slices of 32, 128^3 390.8 -> 172.1 us with dksum; up to 127 blocks: 256^3 1154.7 -> 1049.7)
+    if name == "dgemm" && batch == 1 && parr.is_none() && blocks < 128 && k >= 128
         && std::env::var("ZLUDA_BLAS_SPLITK").as_deref() != Ok("0")
     {
         let s = (256 / blocks as i32).clamp(2, k / if k >= 256 { 64 } else { 32 });
@@ -453,6 +453,14 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
             let off = s * ks;
             let gr = Gemm { c: p.0 + s as u64 * mn as u64 * 8, batch: 1, ..gs };
             gemm_generic(name, &gr, m, n, rem, &alpha, &zero, off * acs, off * brs, 0)?;
+        }
+        // the sum of the slices: plain f64 adds (ZLUDA_BLAS_DKSUM=0: the ones-vector GEMV)
+        if std::env::var("ZLUDA_BLAS_DKSUM").as_deref() != Ok("0") {
+            let be = f64::from_le_bytes(beta[..8].try_into().unwrap());
+            return launch("dksum", [(mn as u32).div_ceil(256).clamp(1, 1024), 1, 1], [256, 1, 1], &[
+                i32v(m), i32v(n), i32v(ns), Arg::Addr(p.0), Arg::Value(be.to_le_bytes().to_vec()), i32v((be != 0.0) as i32),
+                Arg::Addr(c), i32v(ldc),
+            ]);
         }
         let ones = Tmp::new(ns as u64 * 8)?;
         let (op, _) = agx::host_pointer(ones.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;

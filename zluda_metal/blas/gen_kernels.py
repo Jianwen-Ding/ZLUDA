@@ -1345,6 +1345,46 @@ def gemm_tiny(p, t):
 """.format(gid=gid(), p=p, t=t)
 
 
+def dksum():
+    """dgemm split-K's sum: C(i, j) = sum_s P[s mn + i + j m] + (bf ? beta C(i, j) : 0), C(i, j) = c[i + j ldc], P the S
+    f64 partial products (alpha applied); plain adds instead of the ones-vector GEMV's emulated fmas (C not read when
+    bf is 0)"""
+    return """    gpu.func @dksum(%m: i32, %n: i32, %S: i32, %p: memref<?xf64, 1>, %beta: f64, %bf: i32, %c: memref<?xf64, 1>, %ldc: i32) kernel {{
+{gid}      %mn = arith.muli %m, %n : i32
+      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %rb = arith.cmpi ne, %bf, %c0 : i32
+      scf.for %g = %i to %mn step %stride : i32 {{
+        %gx = arith.index_cast %g : i32 to index
+        %p0 = memref.load %p[%gx] : memref<?xf64, 1>
+        %acc = scf.for %s = %c1 to %S step %c1 iter_args(%a = %p0) -> (f64) : i32 {{
+          %so = arith.muli %s, %mn : i32
+          %pi = arith.addi %so, %g : i32
+          %px = arith.index_cast %pi : i32 to index
+          %pv = memref.load %p[%px] : memref<?xf64, 1>
+          %a1 = arith.addf %a, %pv : f64
+          scf.yield %a1 : f64
+        }}
+        %r = arith.remui %g, %m : i32
+        %q = arith.divui %g, %m : i32
+        %qo = arith.muli %q, %ldc : i32
+        %ci = arith.addi %qo, %r : i32
+        %cx = arith.index_cast %ci : i32 to index
+        %v = scf.if %rb -> (f64) {{
+          %cv = memref.load %c[%cx] : memref<?xf64, 1>
+          %bv = arith.mulf %beta, %cv : f64
+          %w = arith.addf %acc, %bv : f64
+          scf.yield %w : f64
+        }} else {{
+          scf.yield %acc : f64
+        }}
+        memref.store %v, %c[%cx] : memref<?xf64, 1>
+      }}
+      gpu.return
+    }}
+""".format(gid=gid())
+
+
 def ksum(t):
     """split-K GEMM's sum: C(i, j) = alpha sum_s P[s mn + i + j m] + (bf ? beta C(i, j) : 0), C(i, j) = c[i + j ldc]
     in t (f32, or f16 / bf16 converted from the f32 result, as the matrix kernel's _c variants), P the S f32 partial
@@ -1701,6 +1741,7 @@ def main():
         out.append(pad(t))
     for t in ("f32", "f16", "bf16"):
         out.append(ksum(t))
+    out.append(dksum())
     for p, t in (("s", "f32"), ("d", "f64")):
         out.append(gemm_tiny(p, t))
     for a in ("f32", "f16", "bf16"):

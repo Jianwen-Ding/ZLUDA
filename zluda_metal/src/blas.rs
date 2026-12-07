@@ -1743,7 +1743,9 @@ unsafe fn cgemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, al
         return cgemv_k(rows, ns, 0, one, p.0, 0, 1, rows, 0, ones.0, 0, 1, 0, be, y, yo, yi, 0, 1);
     }
     // few long rows: a split-K m x 1 x cols product (ZLUDA_BLAS_GEMV_SPLIT=0 disables)
-    if incx > 0 && incy == 1 && rows < 1024 && cols >= 1024 && std::env::var("ZLUDA_BLAS_GEMV_SPLIT").as_deref() != Ok("0")
+    // (not for contiguous rows: the SIMD-group-per-row kernel is faster, T 8192 x 256 250.7 -> 108.5 us)
+    let ct = cs == 1 && std::env::var("ZLUDA_BLAS_CGEMV_T").as_deref() != Ok("0");
+    if !ct && incx > 0 && incy == 1 && rows < 1024 && cols >= 1024 && std::env::var("ZLUDA_BLAS_GEMV_SPLIT").as_deref() != Ok("0")
         && cgemm_splitk(rows, 1, cols, al, a, 0, rs, cs, (trans == OP_C) as i32, x, xo, xi, 0, 0, be, y, rows)? {
         return Ok(());
     }
@@ -1755,7 +1757,14 @@ unsafe fn cgemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, al
 unsafe fn cgemv_k<T: Elem>(rows: i32, cols: i32, conj: i32, al: Cx<T>, a: u64, ao: i32, rs: i32, cs: i32, sa: i32, x: u64, xo: i32,
                            xi: i32, sx: i32, be: Cx<T>, y: u64, yo: i32, yi: i32, sy: i32, batch: i32) -> R {
     let ([ar, ai], [br, bi]) = (cbytes(al), cbytes(be));
-    launch(&format!("{}gemv", cp::<T>()), [grid1(rows, 64), batch as u32, 1], [64, 1, 1], &[
+    // contiguous rows (op T / C): a SIMD group per row, coalesced (2048^2 306.6 -> 113.7 us; ZLUDA_BLAS_CGEMV_T=0
+    // disables)
+    let (name, grid, block) = if cs == 1 && std::env::var("ZLUDA_BLAS_CGEMV_T").as_deref() != Ok("0") {
+        ("gemv_t", [(rows as u32).div_ceil(8).min(8192), batch as u32, 1], [256, 1, 1])
+    } else {
+        ("gemv", [grid1(rows, 64), batch as u32, 1], [64, 1, 1])
+    };
+    launch(&format!("{}{}", cp::<T>(), name), grid, block, &[
         i32v(rows), i32v(cols), i32v(conj), ar, ai, Arg::Addr(a), i32v(ao), i32v(rs), i32v(cs),
         Arg::Addr(x), i32v(xo), i32v(xi), br, bi, Arg::Addr(y), i32v(yo), i32v(yi), i32v(sa), i32v(sx), i32v(sy),
     ])

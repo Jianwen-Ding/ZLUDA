@@ -1249,6 +1249,69 @@ def cgemv(p, t):
            h=cfma("w", "ar", "ai", "acc#0", "acc#1", "old#0", "old#1", t, "        "), sy=cst("w", "y", "iy", t, "        "))
 
 
+def cgemv_t(p, t):
+    """the complex GEMV for column-contiguous rows (acs 1, op T / C): a SIMD group per row (lanes split the row,
+    coalesced), 8 rows per block of 256 threads, the lanes' sums reduced across the SIMD group; batched over grid y
+    like {p}gemv"""
+    return """    gpu.func @{p}gemv_t(%m: i32, %n: i32, %conj: i32, %ar: {t}, %ai: {t}, %a: memref<?x{t}, 1>, %ao0: i32, %ars: i32, %acs: i32, %x: memref<?x{t}, 1>, %xo0: i32, %xi: i32, %br: {t}, %bi: {t}, %y: memref<?x{t}, 1>, %yo0: i32, %yi: i32, %sa: i32, %sx: i32, %sy: i32) kernel {{
+      %c1_ = arith.constant 1 : i32
+      %c0 = arith.constant 0 : i32
+      %c8 = arith.constant 8 : i32
+      %c32 = arith.constant 32 : i32
+      %zero = arith.constant 0.0 : {t}
+      %bx = gpu.block_id x
+      %gx = gpu.grid_dim x
+      %sg = gpu.subgroup_id : index
+      %lanex = gpu.lane_id
+      %lane = arith.index_cast %lanex : index to i32
+      %sgi = arith.index_cast %sg : index to i32
+      %bxi = arith.index_cast %bx : index to i32
+      %gxi = arith.index_cast %gx : index to i32
+      %bty = gpu.block_id y
+      %btyi = arith.index_cast %bty : index to i32
+      %bsa = arith.muli %btyi, %sa : i32
+      %ao = arith.addi %ao0, %bsa : i32
+      %bsx = arith.muli %btyi, %sx : i32
+      %xo = arith.addi %xo0, %bsx : i32
+      %bsy = arith.muli %btyi, %sy : i32
+      %yo = arith.addi %yo0, %bsy : i32
+      %cj = arith.cmpi ne, %conj, %c0 : i32
+      %bzr = arith.cmpf oeq, %br, %zero : {t}
+      %bzi = arith.cmpf oeq, %bi, %zero : {t}
+      %bz = arith.andi %bzr, %bzi : i1
+      %r0b = arith.muli %bxi, %c8 : i32
+      %r0 = arith.addi %r0b, %sgi : i32
+      %rstep = arith.muli %gxi, %c8 : i32
+      %is0 = arith.cmpi eq, %lane, %c0 : i32
+      scf.for %r = %r0 to %m step %rstep : i32 {{
+        %rr = arith.muli %r, %ars : i32
+        %rowbase = arith.addi %ao, %rr : i32
+        %acc:2 = scf.for %j = %lane to %n step %c32 iter_args(%sr = %zero, %si = %zero) -> ({t}, {t}) : i32 {{
+{ia}{la}          %ain = arith.negf %Ai : {t}
+          %ac = arith.select %cj, %ain, %Ai : {t}
+{ix}{lx}{f}          scf.yield %qr, %qi : {t}, {t}
+        }}
+        %tr = gpu.subgroup_reduce add %acc#0 : ({t}) -> {t}
+        %ti = gpu.subgroup_reduce add %acc#1 : ({t}) -> {t}
+        scf.if %is0 {{
+{iy}          %old:2 = scf.if %bz -> ({t}, {t}) {{
+            scf.yield %zero, %zero : {t}, {t}
+          }} else {{
+{ly}{g}            scf.yield %or, %oi : {t}, {t}
+          }}
+{h}{sy}        }}
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, ia=cidx("ia", "rowbase", "j", "acs", "          "),
+           la=cld("A", "a", "ia", t, "          "),
+           ix=cidx("ix", "xo", "j", "xi", "          "), lx=cld("X", "x", "ix", t, "          "),
+           f=cfma("q", "Ar", "ac", "Xr", "Xi", "sr", "si", t, "          "),
+           iy=cidx("iy", "yo", "r", "yi", "          "), ly=cld("Y", "y", "iy", t, "            "),
+           g=cfma("o", "br", "bi", "Yr", "Yi", "zero", "zero", t, "            "),
+           h=cfma("w", "ar", "ai", "tr", "ti", "old#0", "old#1", t, "          "), sy=cst("w", "y", "iy", t, "          "))
+
+
 def cgemm(p, t, tile):
     """C = alpha op(A) op(B) + beta C (complex), batched over grid z; op(A)(i, l) = A[ao + i ars + l acs] conjugated
     if conja (likewise B); C(i, j) = C[co + i + j ldc]. Blocks of 16 x 16 threads, each a tile x tile block of C
@@ -1855,7 +1918,7 @@ def main():
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):
-        for f in (caxpy, creduce, cgemv):
+        for f in (caxpy, creduce, cgemv, cgemv_t):
             out.append(f(p, t))
         out.append(cgemm(p, t, tile))
     # cublasGemmEx / Hgemm: half or bfloat inputs, float accumulation, the output in either

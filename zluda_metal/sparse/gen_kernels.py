@@ -18,6 +18,8 @@ may reach its values through a permutation (perm[k] is the value of entry k; use
 
   gen_kernels.py > kernels.mlir   (build.sh runs it)
 """
+import os
+import re
 
 TYPES = {"s": "f32", "d": "f64"}
 
@@ -220,6 +222,11 @@ def csrmv_vec(p, t, L):
            xv=ld("xv", "x", "%xa", t, "          "))
 
 
+# f64: math.fma as mulf + addf (each a soft-float operation; the fma's 106-bit product and variable addend cost
+# more than the two)
+FMA64 = re.compile(r"^( *)(%[\w.]+) = math.fma (%[\w.#]+), (%[\w.#]+), (%[\w.#]+) : f64$", re.M)
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
@@ -229,7 +236,10 @@ def main():
         for L in (2, 4, 8, 16, 32):
             out.append(csrmv_vec(p, t, L))
     out.append(ftr())
-    print("".join(out))
+    src = "".join(out)
+    if os.environ.get("ZLUDA_SPARSE_GEN_F64_FMA") != "1":
+        src = FMA64.sub(r"\1\2_fm = arith.mulf \3, \4 : f64\n\1\2 = arith.addf \2_fm, \5 : f64", src)
+    print(src)
 
 
 main()

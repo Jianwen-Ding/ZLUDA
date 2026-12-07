@@ -1135,7 +1135,7 @@ unsafe fn gemv_launch_tri<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32,
     let (name, grid, block) = if cs == 1 || rows < 64 || std::env::var_os("ZLUDA_BLAS_GEMV_T").is_some() {
         ("gemv_t", [(rows as u32).div_ceil(8).min(8192), batch as u32, 1], [256, 1, 1])
     } else {
-        (if tri == 0 { "gemv_n" } else { "gemv_ntri" }, [(rows as u32).div_ceil(32).min(4096), batch as u32, 1], [32, match gemv_groups() { 0 if T::P == "s" => 32, 0 => 16, g => g }, 1])
+        (if tri == 0 { "gemv_n" } else { "gemv_ntri" }, [(rows as u32).div_ceil(32).min(4096), batch as u32, 1], [32, match gemv_groups() { 0 => gemv_dy::<T>(rows, cols, batch), g => g }, 1])
     };
     launch(&format!("{}{}", T::P, name), grid, block, &[
         i32v(rows), i32v(cols), Arg::Value(al.bytes()), Arg::Addr(a), i32v(0), i32v(rs), i32v(cs), i32v(sa as i32),
@@ -2392,6 +2392,14 @@ pub unsafe extern "system" fn cublasGetCudartVersion() -> usize {
 #[no_mangle]
 pub unsafe extern "system" fn cublasGetStatusString(s: cublasStatus_t) -> *const c_char {
     cublasGetStatusName(s)
+}
+
+/// gemv_n's column groups per block: 32 (f32) / 16 (f64), fewer for short rows when the blocks alone fill the GPU
+/// (many small batched GEMVs: 64 x 64 x 1024 169.6 -> 55.4 us; few blocks keep all of them: trsv's 64-column steps)
+fn gemv_dy<T: Elem>(rows: i32, cols: i32, batch: i32) -> u32 {
+    let full = if T::P == "s" { 32 } else { 16 };
+    let blocks = (rows as i64 + 31) / 32 * batch as i64;
+    if blocks >= 64 { (cols as u32 / 16).clamp(4, full) } else { full }
 }
 
 fn gemv_groups() -> u32 {

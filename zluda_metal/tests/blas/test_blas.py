@@ -485,7 +485,7 @@ for dt in (np.float32, np.float64):
     for trans in (N, T):
         @case
         def gemv_strided_batched(b, dt=dt, trans=trans):
-            m, n, lda, batch = 40, 75, 41, 3
+            m, n, lda, batch = 40, 75, 41, 40  # (40 batches: gemv_n's reduced column groups, >= 64 blocks)
             sa = lda * n + 7
             A = rng.standard_normal(sa * batch).astype(dt)
             xs, ys = (n, m) if trans == N else (m, n)
@@ -507,7 +507,7 @@ for dt in (np.float32, np.float64):
             # (evenly spaced: one strided-batched launch; reversed: a negative stride; shuffled: one launch per batch)
             e = rel(b.get(py, y0), want)
             sz = np.dtype(dt).itemsize
-            for order in (range(batch), range(batch)[::-1], (1, 0, 2)):
+            for order in (range(batch), range(batch)[::-1], (1, 0) + tuple(range(2, batch))):
                 pyb, y1 = b.dev(y)
                 arr = lambda base, stride: b.dev(np.array([base + q * stride * sz for q in order], np.uint64))[0]
                 b.call("cublas%sgemvBatched" % P(dt), b.h, trans, m, n, ptr(1.0, ctype(dt))[0], c_void_p(arr(pa, sa)), lda,

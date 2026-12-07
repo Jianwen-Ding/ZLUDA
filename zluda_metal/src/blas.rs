@@ -1287,7 +1287,10 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     const NB: i32 = 64;
     // (f64: the emulated dgemm updates cost more than they save on many vectors: 256 x 256 803 -> 1127 us, 512 x 64
     // 1933 -> 2025, but 512 x 4 2818 -> 2151)
-    let blocked = n >= 2 * NB && nvec >= 1 && (T::P != "d" || nvec <= 16) && (xi == 1 || xb == 1) && (rs == 1 || cs == 1)
+    // f64: blocked with batched-GEMV steps (below) up to 16 vectors, or up to 128 while they are at most n / 4 (more
+    // run the unblocked kernel: 512 x 32 3216.3 -> 725.9 us, 512 x 128 2472.3 -> 2074.3, but 256 x 128 616.9 -> 637.7)
+    let d_gv = nvec <= 16 || (nvec <= 128 && nvec * 4 <= n);
+    let blocked = n >= 2 * NB && nvec >= 1 && (T::P != "d" || d_gv) && (xi == 1 || xb == 1) && (rs == 1 || cs == 1)
         && std::env::var("ZLUDA_BLAS_TRSM_BLOCK").as_deref() != Ok("0");
     if !blocked {
         return trsv_kernel(n, a, rs, cs, lower, unit, alpha, x, xo, xi, xb, nvec, 1, 0, 0);
@@ -1302,10 +1305,9 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     // of a sequential solve; Y copied back at the end (ZLUDA_BLAS_TRSM_INV=0 disables)
     // (row vectors, right-side solves, the same with X^T: Y^T_q = X^T_q inv(M_qq)^T)
     let colv = xi == 1;
-    // (a few vectors, any layout: batched GEMVs; f32 below 16 vectors, where the GEMMs are slower, f64 up to 16:
+    // (a few vectors, any layout: batched GEMVs; f32 below 16 vectors, where the GEMMs are slower, f64 as d_gv:
     // trsm 512 x 4 s 709.3 -> 154.7 us, d 1470.7 -> 350.7; ZLUDA_BLAS_TRSV_INV=0 disables)
-    let gv = if T::P == "s" { 15 } else { 16 };
-    let one_v = nvec <= gv && std::env::var("ZLUDA_BLAS_TRSV_INV").as_deref() != Ok("0");
+    let one_v = (if T::P == "s" { nvec <= 15 } else { d_gv }) && std::env::var("ZLUDA_BLAS_TRSV_INV").as_deref() != Ok("0");
     if ((((colv || xb == 1) && nvec >= 16) && T::P == "s") || one_v) && std::env::var("ZLUDA_BLAS_TRSM_INV").as_deref() != Ok("0") {
         let (nfull, tail) = (n / NB, n % NB);
         let nslot = nfull + (tail > 0) as i32;

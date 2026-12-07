@@ -533,7 +533,7 @@ for dt in (np.float32, np.float64):
                 want = 0.5 * (S_ @ Bm if side == LEFT else Bm @ S_) + 2.0 * Cm
                 return rel(b.get(pc, c0).astype(np.float64)[:n, :m].T, want), tol(dt, k)
 
-            for trans, diag, m, n in ((N, 0, 33, 20), (N, 1, 33, 20), (T, 0, 33, 20), (T, 1, 33, 20), (N, 0, 200, 150), (T, 1, 200, 150), (N, 0, 150, 5), (T, 1, 6, 140)):
+            for trans, diag, m, n in ((N, 0, 33, 20), (N, 1, 33, 20), (T, 0, 33, 20), (T, 1, 33, 20), (N, 0, 200, 150), (T, 1, 200, 150), (N, 0, 150, 5), (T, 1, 6, 140), (N, 1, 200, 40)):
                     @case
                     def trmm_trsm(b, dt=dt, side=side, uplo=uplo, trans=trans, diag=diag, m=m, n=n):
                         k = m if side == LEFT else n

@@ -1669,7 +1669,8 @@ unsafe fn cdot<T: Elem>(h: cublasHandle_t, n: c_int, x: u64, incx: c_int, y: u64
         [T::default(); 2]
     } else {
         let sz = 2 * std::mem::size_of::<T>() as u64;
-        let g = ((n as u32).div_ceil(32)).clamp(1, 256);
+        // (512 one-SIMD-group blocks: cdotc 1M 68.4 -> 62.2 us; 1024 67.4, 2048 85.1)
+        let g = ((n as u32).div_ceil(32)).clamp(1, 512);
         let part = Tmp::new(g as u64 * sz)?;
         let res = Tmp::new(sz)?;
         let (xo, xi) = vec_of(n, incx);

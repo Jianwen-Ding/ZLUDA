@@ -1302,7 +1302,9 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     // of a sequential solve; Y copied back at the end (ZLUDA_BLAS_TRSM_INV=0 disables)
     // (row vectors, right-side solves, the same with X^T: Y^T_q = X^T_q inv(M_qq)^T)
     let colv = xi == 1;
-    if (colv || xb == 1) && nvec >= 32 && T::P == "s" && std::env::var("ZLUDA_BLAS_TRSM_INV").as_deref() != Ok("0") {
+    // (one vector, any increment: the same with GEMVs; ZLUDA_BLAS_TRSV_INV=0 disables)
+    let one_v = nvec == 1 && std::env::var("ZLUDA_BLAS_TRSV_INV").as_deref() != Ok("0");
+    if (((colv || xb == 1) && nvec >= 32) || one_v) && T::P == "s" && std::env::var("ZLUDA_BLAS_TRSM_INV").as_deref() != Ok("0") {
         let (nfull, tail) = (n / NB, n % NB);
         let nslot = nfull + (tail > 0) as i32;
         let sw = NB as i64 * NB as i64;
@@ -1333,7 +1335,14 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
             let (r0, r1) = if lower { (b1, n) } else { (0, b0) };
             let mblk = el(a, r0 as i64 * rs as i64 + b0 as i64 * cs as i64);
             let m1 = T::from_f64(-1.0).bytes();
-            if colv {
+            if one_v {
+                // y_q = alpha_q inv(M_qq) x_q; x_r = alpha_q x_r - M(r, q) y_q
+                let yq = el(y.0, b0 as i64);
+                gemv_launch(kb, kb, al, wq, 1, NB, 0, el(x, b0 as i64 * xi as i64), xi, 0, T::default(), yq, 1, 0, 1)?;
+                if r1 > r0 {
+                    gemv_launch(r1 - r0, kb, T::from_f64(-1.0), mblk, rs, cs, 0, yq, 1, 0, al, el(x, r0 as i64 * xi as i64), xi, 0, 1)?;
+                }
+            } else if colv {
                 // Y (n x nvec, ld n)
                 let yq = el(y.0, b0 as i64);
                 gemm_launch(&name, OP_N, OP_N, kb, nvec, kb, al.bytes(), wq, NB, 0, el(x, b0 as i64), xb, 0, T::default().bytes(),
@@ -1353,7 +1362,7 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
                 }
             }
         }
-        return if colv {
+        return if colv && !one_v {
             geam_launch::<T>(n, nvec, 0, one, y.0, 0, 1, n, 0, 0, T::default(), y.0, 0, 0, 0, x, 0, 1, xb)
         } else {
             geam_launch::<T>(nvec, n, 0, one, y.0, 0, 1, nvec, 0, 0, T::default(), y.0, 0, 0, 0, x, 0, 1, xi)

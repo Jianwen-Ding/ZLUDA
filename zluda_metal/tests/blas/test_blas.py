@@ -433,7 +433,7 @@ for dt in (np.float32, np.float64):
                     e = max(e, rel(b.get(py, y0), want))
                 return e, tol(dt, n)
 
-        for trans, diag, n, inc in ((N, 0, 57, -3), (N, 1, 57, -3), (T, 0, 57, -3), (T, 1, 57, -3), (N, 0, 150, 1), (T, 1, 150, 1)):
+        for trans, diag, n, inc in ((N, 0, 57, -3), (N, 1, 57, -3), (T, 0, 57, -3), (T, 1, 57, -3), (N, 0, 150, 1), (T, 1, 150, 1), (T, 0, 200, -2)):
                 @case
                 def trmv_trsv(b, dt=dt, uplo=uplo, trans=trans, diag=diag, n=n, inc=inc):
                     lda, k = n + 3, 4

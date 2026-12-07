@@ -390,7 +390,12 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     let g = Gemm { ta, tb, a, lda, sa, b, ldb, sb, c, ldc, sc, batch, parr };
     // tiny products (m or n under 16, a workgroup each mostly idle): one thread per element of every batch's C
     // ({p}gemm_tiny; ZLUDA_BLAS_TINY=0 disables)
-    if matches!(name, "sgemm" | "dgemm") && parr.is_none() && (m < 16 || n < 16) && m as i64 * n as i64 * k as i64 <= TINY_WORK
+    // dgemm of at most 128^2 outputs and a short k (below split K's 128): the emulated f64 is compute bound, so one
+    // thread per element beats the 32 x 32 register tiles' few workgroups (64^3 207.1 -> 100.5 us; ZLUDA_BLAS_DTINY=0
+    // disables)
+    let dtiny = name == "dgemm" && batch == 1 && m as i64 * n as i64 <= 16384 && k < 128
+        && std::env::var("ZLUDA_BLAS_DTINY").as_deref() != Ok("0");
+    if matches!(name, "sgemm" | "dgemm") && parr.is_none() && (((m < 16 || n < 16) && m as i64 * n as i64 * k as i64 <= TINY_WORK) || dtiny)
         && std::env::var("ZLUDA_BLAS_TINY").as_deref() != Ok("0")
     {
         let (ars, acs) = strides(ta, lda);

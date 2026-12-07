@@ -1790,6 +1790,23 @@ unsafe fn cgemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c
     let (ars, acs) = strides(ta, lda);
     let (brs, bcs) = strides(tb, ldb);
     let (ca, cb) = ((ta == OP_C) as i32, (tb == OP_C) as i32);
+    // op(B) = B and a real beta: one real GEMM (2m x n x 2k) on the interleaved real views of B (ld 2 ldb) and C
+    // (ld 2 ldc), A expanded to the real 2m x 2k W of alpha op(A) ({p}cexpa), on the real GEMM's tiles / matrix
+    // units (512^3 478.5 -> 157.2 us, 64^3 33.7 -> 14.3; ZLUDA_BLAS_CGEMM_REAL=0 disables)
+    // (f32 only: zgemm through the emulated dgemm is slower, 128^3 402.0 -> 623.6 us)
+    if T::P == "s" && batch == 1 && tb == OP_N && be[1].to_f64() == 0.0 && m >= 32 && n >= 32 && k >= 16
+        && std::env::var("ZLUDA_BLAS_CGEMM_REAL").as_deref() != Ok("0")
+    {
+        let esz = std::mem::size_of::<T>() as u64;
+        let w = Tmp::new(elems(2 * m, 2 * k)? as u64 * esz)?;
+        let ([ar, ai], _) = (cbytes(al), ());
+        let gy = ((k as u32).div_ceil(4)).clamp(1, 1024);
+        launch(&format!("{}cexpa", cp::<T>()), [(m as u32).div_ceil(64), gy, 1], [64, 4, 1], &[
+            i32v(m), i32v(k), ar, ai, Arg::Addr(a), i32v(0), i32v(ars), i32v(acs), i32v(ca), Arg::Addr(w.0),
+        ])?;
+        return gemm_launch(&format!("{}gemm", T::P), OP_N, OP_N, 2 * m, n, 2 * k, T::from_f64(1.0).bytes(), w.0, 2 * m, 0, b,
+                           2 * ldb, 0, be[0].bytes(), c, 2 * ldc, 0, 1);
+    }
     // split-K for long-k products with few output tiles: k-slices as a batch into scratch, then their sum
     // C = alpha sum_s P_s + beta C as a batch (over columns) of m x 1 x s products with a ones vector
     // (ZLUDA_BLAS_SPLITK=0 disables)

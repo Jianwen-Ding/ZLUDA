@@ -1312,6 +1312,57 @@ def cgemv_t(p, t):
            h=cfma("w", "ar", "ai", "tr", "ti", "old#0", "old#1", t, "          "), sy=cst("w", "y", "iy", t, "          "))
 
 
+def cexpa(p, t):
+    """{p}cexpa: the real 2m x 2k matrix W (ld 2m) of alpha op(A) (op(A)(i, l) = A[ao + i ars + l acs], conjugated if
+    conj) for complex GEMM as one real GEMM on the interleaved views of B and C: W(2i, 2l) = W(2i+1, 2l+1) = Re,
+    W(2i+1, 2l) = Im, W(2i, 2l+1) = -Im, so (W B~)(2i + c, j) is the real / imaginary part of (alpha op(A) B)(i, j)
+    where B~ is B's interleaved real view (2k x n)"""
+    return """    gpu.func @{p}cexpa(%m: i32, %k: i32, %ar: {t}, %ai: {t}, %a: memref<?x{t}, 1>, %ao: i32, %ars: i32, %acs: i32, %conj: i32, %w: memref<?x{t}, 1>) kernel {{
+{g2d}      %c0 = arith.constant 0 : i32
+      %c1_ = arith.constant 1 : i32
+      %cjg = arith.cmpi ne, %conj, %c0 : i32
+      %m2 = arith.addi %m, %m : i32
+      %inm = arith.cmpi slt, %i, %m : i32
+      scf.if %inm {{
+        %rix = arith.muli %i, %ars : i32
+        %rb = arith.addi %ao, %rix : i32
+        %i2 = arith.addi %i, %i : i32
+        scf.for %l = %j0 to %k step %js : i32 {{
+{ia}{la}          %ain = arith.negf %Ai : {t}
+          %ac = arith.select %cjg, %ain, %Ai : {t}
+{f}          %vin = arith.negf %vi : {t}
+          %l2 = arith.addi %l, %l : i32
+          %c0o = arith.muli %l2, %m2 : i32
+          %o00 = arith.addi %c0o, %i2 : i32
+          %o10 = arith.addi %o00, %c1_ : i32
+          %o01 = arith.addi %o00, %m2 : i32
+          %o11 = arith.addi %o01, %c1_ : i32
+          %x00 = arith.index_cast %o00 : i32 to index
+          %x10 = arith.index_cast %o10 : i32 to index
+          %x01 = arith.index_cast %o01 : i32 to index
+          %x11 = arith.index_cast %o11 : i32 to index
+          memref.store %vr, %w[%x00] : memref<?x{t}, 1>
+          memref.store %vi, %w[%x10] : memref<?x{t}, 1>
+          memref.store %vin, %w[%x01] : memref<?x{t}, 1>
+          memref.store %vr, %w[%x11] : memref<?x{t}, 1>
+        }}
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, g2d=g2d(), ia=cidx("ia", "rb", "l", "acs", "          "), la=cld("A", "a", "ia", t, "          "),
+           f=cmul("v", "ar", "ai", "Ar", "ac", t, "          "))
+
+
+def cmul(o, ar, ai, br, bi, t, ind="      "):
+    """%o r/i = a * b (complex)"""
+    return ("""{ind}%{o}_p = arith.mulf %{ai}, %{bi} : {t}
+{ind}%{o}_n = arith.negf %{o}_p : {t}
+{ind}%{o}r = math.fma %{ar}, %{br}, %{o}_n : {t}
+{ind}%{o}_s = arith.mulf %{ai}, %{br} : {t}
+{ind}%{o}i = math.fma %{ar}, %{bi}, %{o}_s : {t}
+""").format(o=o, ar=ar, ai=ai, br=br, bi=bi, t=t, ind=ind)
+
+
 def cgemm(p, t, tile):
     """C = alpha op(A) op(B) + beta C (complex), batched over grid z; op(A)(i, l) = A[ao + i ars + l acs] conjugated
     if conja (likewise B); C(i, j) = C[co + i + j ldc]. Blocks of 16 x 16 threads, each a tile x tile block of C
@@ -1918,7 +1969,7 @@ def main():
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):
-        for f in (caxpy, creduce, cgemv, cgemv_t):
+        for f in (caxpy, creduce, cgemv, cgemv_t, cexpa):
             out.append(f(p, t))
         out.append(cgemm(p, t, tile))
     # cublasGemmEx / Hgemm: half or bfloat inputs, float accumulation, the output in either

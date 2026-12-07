@@ -196,7 +196,7 @@ unsafe fn generate(g: curandGenerator_t, out: *mut c_void, n: usize, kind: Out, 
 }
 
 /// The f64 kernels' table, uploaded once: for log (gen_kernels.py log64t) (1 / c, -log(1 / c)) at the centre c of each
-/// of the 16384 bit slices of [0.6875, 1.375); then (cos, sin) of 2 pi j / 16384 (box_muller64)
+/// of the 16384 bit slices of [0.6875, 1.375); then (cos, sin) of 2 pi j / 16384 (box_muller64); then k ln 2
 fn log_table() -> Result<u64, curandStatus_t> {
     static T: OnceLock<Option<u64>> = OnceLock::new();
     T.get_or_init(|| unsafe {
@@ -208,11 +208,15 @@ fn log_table() -> Result<u64, curandStatus_t> {
             b.extend_from_slice(&invc.to_le_bytes());
             b.extend_from_slice(&(-invc.ln()).to_le_bytes());
         }
-        // then (cos, sin) of 2 pi j / 2048 (box_muller64's angles)
+        // then (cos, sin) of 2 pi j / 16384 (box_muller64's angles)
         for j in 0..16384 {
             let (sn, cs) = (std::f64::consts::TAU * j as f64 / 16384.0).sin_cos();
             b.extend_from_slice(&cs.to_le_bytes());
             b.extend_from_slice(&sn.to_le_bytes());
+        }
+        // then k ln 2 for k in [-64, 63] (log64t's k, its f64 product as the kernel rounded it)
+        for k in -64..64i32 {
+            b.extend_from_slice(&(k as f64 * std::f64::consts::LN_2).to_le_bytes());
         }
         let p = agx::alloc(b.len() as u64).ok()?;
         let (h, n) = agx::host_pointer(p)?;

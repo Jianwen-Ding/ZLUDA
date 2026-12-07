@@ -196,7 +196,8 @@ def log64t(x, o):
     """%o = log(%x) for a normal positive f64 through the host's 16384-entry table %ltab (src/rand.rs log_table: 1 / c
     and -log(1 / c) at the centre c of each 2^-14 slice of z in [0.6875, 1.375)): x = 2^k z, r = z / c - 1
     (|r| < 2^-15), log x = k ln2 + log c + log1p(r) to r^3 (truncation < 3e-19): no division (math.log's general
-    expansion was ~200 of the f64 normal's 747 us; 128 entries to r^6 -> 16384 to r^3: 446.4 -> 336.5 us)"""
+    expansion was ~200 of the f64 normal's 747 us; 128 entries to r^6 -> 16384 to r^3: 446.4 -> 336.5 us; k ln2 from %ltab[65600 + k], k in [-64, 63], as
+    the conversion and product rounded: 336.5 -> 317.5 us)"""
     w = ["""        %{o}_ix = arith.bitcast {x} : f64 to i64
         %{o}_off = arith.constant 4604367669032910848 : i64
         %{o}_tmp = arith.subi %{o}_ix, %{o}_off : i64
@@ -220,9 +221,10 @@ def log64t(x, o):
         %{o}_zc = arith.mulf %{o}_z, %{o}_invc : f64
         %{o}_one = arith.constant 1.0 : f64
         %{o}_r = arith.subf %{o}_zc, %{o}_one : f64
-        %{o}_kd = arith.sitofp %{o}_k : i64 to f64
-        %{o}_ln2 = arith.constant 6.93147180559945286227e-01 : f64
-        %{o}_kl = arith.mulf %{o}_kd, %{o}_ln2 : f64
+        %{o}_kb = arith.constant 65600 : i64
+        %{o}_ki = arith.addi %{o}_k, %{o}_kb : i64
+        %{o}_kx = arith.index_cast %{o}_ki : i64 to index
+        %{o}_kl = memref.load %ltab[%{o}_kx] : memref<?xf64, 1>
         %{o}_hi = arith.addf %{o}_kl, %{o}_logc : f64
 """.format(x=x, o=o)]
     coef = [1.0 / 3, -1.0 / 2]

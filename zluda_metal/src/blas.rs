@@ -433,10 +433,11 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     // as a batch of S k-slices into a scratch P (a last slice for the remaining k), then C = P ones + beta C as a
     // GEMV (C contiguous) or a GEMV into a vector and geam (ZLUDA_BLAS_SPLITK=0 disables)
     let blocks = ((m as u32).div_ceil(32) * (n as u32).div_ceil(32)) as i64;
-    if name == "dgemm" && batch == 1 && parr.is_none() && blocks < 64 && k >= 256
+    // (k 128..255: slices of 32, 128^3 390.8 -> 221.0 us; 256^3, 64 blocks, stays whole: split 8 ways 1155 -> 1245)
+    if name == "dgemm" && batch == 1 && parr.is_none() && blocks < 64 && k >= 128
         && std::env::var("ZLUDA_BLAS_SPLITK").as_deref() != Ok("0")
     {
-        let s = (256 / blocks as i32).clamp(2, k / 64);
+        let s = (256 / blocks as i32).clamp(2, k / if k >= 256 { 64 } else { 32 });
         let ks = k / s;
         let rem = k - s * ks;
         let ns = s + (rem > 0) as i32;

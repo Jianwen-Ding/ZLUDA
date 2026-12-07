@@ -3396,6 +3396,31 @@ static bool resolveFPModes(Function &f)
                     pendingErase.push_back({bo, nv});
                 }
             }
+            // and so do square roots and fused multiply-adds, which ZLUDA emits as the plain intrinsics where the
+            // instruction's rounding is the region's (sqrt.rz.f64 in a kernel whose mode is rz was rounded to
+            // nearest)
+            if (auto *ci = dyn_cast<CallInst>(&i); ci && !isa<ConstrainedFPIntrinsic>(ci))
+            {
+                Intrinsic::ID id = ci->getIntrinsicID(), cid = Intrinsic::not_intrinsic;
+                if (id == Intrinsic::sqrt)
+                    cid = Intrinsic::experimental_constrained_sqrt;
+                else if (id == Intrinsic::fma || id == Intrinsic::fmuladd)
+                    cid = Intrinsic::experimental_constrained_fma;
+                Type *t = ci->getType()->getScalarType();
+                int r = t->isFloatTy() ? m.r32 : m.r16;
+                if (r != 0 && cid != Intrinsic::not_intrinsic && t->isFloatingPointTy() && !ci->getType()->isVectorTy())
+                {
+                    IRBuilder<> b(ci);
+                    Function *cf = Intrinsic::getDeclaration(f.getParent(), cid, {ci->getType()});
+                    SmallVector<Value *, 5> args(ci->args());
+                    args.push_back(MetadataAsValue::get(c, MDString::get(c, roundingName(r))));
+                    args.push_back(MetadataAsValue::get(c, MDString::get(c, "fpexcept.ignore")));
+                    Value *nv = b.CreateCall(cf, args);
+                    if (MDNode *md = ci->getMetadata("agx.keep-denormals"))
+                        cast<Instruction>(nv)->setMetadata("agx.keep-denormals", md);
+                    pendingErase.push_back({ci, nv});
+                }
+            }
         }
         for (BasicBlock *s : successors(bb))
             if (!in.count(s))

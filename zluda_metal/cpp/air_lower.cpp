@@ -450,6 +450,88 @@ static void canonicalizeFoldedNaNs(Module &m)
     }
 }
 
+// Strict mode on the AGX backend (+canonical-nan, AGXUsage.rst): the backend gives every NaN result of a conversion
+// the canonical NaN of its type itself (and leaves the check out where every use canonicalizes its own NaN results,
+// -agx-canonical-nan-at-uses). The helper library's own canonicalization of a conversion, x != x ? canonical : x
+// (cvt.inc cvt_fast: cvt.f32.f16, cvt.rn.f16.f32), is then the same value, and as a select of a constant it hides
+// the conversion from the backend's analysis: an fma of a converted half kept a compare-select for each operand.
+// The select is dropped where its condition is x's NaN test, or the NaN test of the conversion's operand (a
+// conversion's result is NaN exactly where its operand is). (ZLUDA_AIR_KEEP_CVT_NAN=1 keeps them.)
+static void dropBackendCanonicalNaNs(Module &m)
+{
+    if (getenv("ZLUDA_AIR_KEEP_CVT_NAN"))
+        return;
+    auto isCanonical = [](Value *v, Type *t) {
+        unsigned w = t->getPrimitiveSizeInBits();
+        if (auto *cf = dyn_cast<ConstantFP>(v))
+            return cf->getType() == t && cf->getValueAPF().bitcastToAPInt() == APInt::getSignedMaxValue(w);
+        if (auto *ci = dyn_cast<ConstantInt>(v))
+            return ci->getBitWidth() == w && ci->getValue() == APInt::getSignedMaxValue(w);
+        return false;
+    };
+    // the NaN test of a (true where a is NaN: uno a, a or uno a, k with k not a NaN; false there: ord / oeq a, a);
+    // returns a, and whether the condition is true on NaN
+    auto nanTest = [](Value *c, bool *onNaN) -> Value * {
+        auto *fc = dyn_cast<FCmpInst>(c);
+        if (!fc)
+            return nullptr;
+        Value *a = fc->getOperand(0), *b = fc->getOperand(1);
+        auto *kb = dyn_cast<ConstantFP>(b);
+        bool same = a == b || (kb && !kb->isNaN());
+        if (!same)
+            return nullptr;
+        switch (fc->getPredicate())
+        {
+        case FCmpInst::FCMP_UNO:
+            *onNaN = true;
+            return a;
+        case FCmpInst::FCMP_UNE:
+            if (a != b)
+                return nullptr;
+            *onNaN = true;
+            return a;
+        case FCmpInst::FCMP_ORD:
+            *onNaN = false;
+            return a;
+        case FCmpInst::FCMP_OEQ:
+            if (a != b)
+                return nullptr;
+            *onNaN = false;
+            return a;
+        default:
+            return nullptr;
+        }
+    };
+    std::vector<SelectInst *> work;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *sel = dyn_cast<SelectInst>(&i))
+                work.push_back(sel);
+    for (SelectInst *sel : work)
+    {
+        bool onNaN = false;
+        Value *tested = nanTest(sel->getCondition(), &onNaN);
+        if (!tested)
+            continue;
+        Value *k = onNaN ? sel->getTrueValue() : sel->getFalseValue();
+        Value *x = onNaN ? sel->getFalseValue() : sel->getTrueValue();
+        Value *conv = x;
+        if (auto *bc = dyn_cast<BitCastInst>(x); bc && x->getType()->isIntegerTy())
+            conv = bc->getOperand(0);
+        auto *ci = dyn_cast<CastInst>(conv);
+        if (!ci || (!isa<FPExtInst>(ci) && !isa<FPTruncInst>(ci)) || ci->getType()->isVectorTy())
+            continue;
+        if (!ci->getType()->isFloatTy() && !ci->getType()->isHalfTy())
+            continue;
+        if (!isCanonical(k, ci->getType()))
+            continue;
+        if (tested != ci && tested != ci->getOperand(0))
+            continue;
+        sel->replaceAllUsesWith(x);
+        sel->eraseFromParent();
+    }
+}
+
 // alloca / stacksave / stackrestore (ptx/lib/metal_impl/memory.inc): a per-thread stack, an entry-block alloca of
 // each kernel, and its stack offset (the stack grows down from its end)
 static void resolveLocalStack(Module &m)
@@ -3763,6 +3845,8 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     }
     lap("pointer-recovery");
     canonicalizeFoldedNaNs(m);
+    if (g_portable_air && !g_fp_fast)
+        dropBackendCanonicalNaNs(m);
     if (getenv("ZLUDA_AIR_DEBUG_RECOVERED"))
         m.print(errs(), nullptr);
     scanGenericWindows(m);

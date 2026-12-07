@@ -821,6 +821,15 @@ fn elems(rows: i32, cols: i32) -> Result<i32, cublasStatus_t> {
 /// A rows x cols dense copy (leading dimension rows) of the structured / banded / packed matrix `a`
 unsafe fn expand<T: Elem>(rows: i32, cols: i32, mode: i32, a: u64, lda: i32, kl: i32, ku: i32) -> Result<Tmp, cublasStatus_t> {
     let t = Tmp::new(elems(rows, cols)? as u64 * std::mem::size_of::<T>() as u64)?;
+    // full storage: the dedicated kernel without geam's band / packed / general index work (ZLUDA_BLAS_EXPFULL=0
+    // disables)
+    if mode & 3 == G_FULL && rows == cols && rows > 0 && std::env::var("ZLUDA_BLAS_EXPFULL").as_deref() != Ok("0") {
+        let gy = ((rows as u32).div_ceil(4)).clamp(1, 1024);
+        launch(&format!("{}expfull", T::P), [(rows as u32).div_ceil(64), gy, 1], [64, 4, 1], &[
+            i32v(rows), i32v(mode), Arg::Addr(a), i32v(lda), Arg::Addr(t.0),
+        ])?;
+        return Ok(t);
+    }
     geam_launch::<T>(rows, cols, mode, T::from_f64(1.0), a, 0, 1, lda, kl, ku, T::default(), a, 0, 0, 0, t.0, 0, 1, rows)?;
     Ok(t)
 }

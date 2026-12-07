@@ -1628,10 +1628,62 @@ def lt_epilogue(t):
 """.format(t=t, ct=ct, gid=gid(), ext=ext, ld=ld, bext=bext, bld=bld, tr=tr, trunc=trunc)
 
 
+def expfull(p, t):
+    """{p}expfull: the n x n dense copy (ld n) of a full-storage structured A (lda), mode bits as geam's: 4 symmetric
+    (the other triangle mirrored), else triangular (the other triangle zero; 32 unit diagonal, not read); 16 upper.
+    The general geam's band / packed / general index work left out (1024^2: 47-49 -> 27 us)"""
+    return """    gpu.func @{p}expfull(%n: i32, %mode: i32, %a: memref<?x{t}, 1>, %lda: i32, %c: memref<?x{t}, 1>) kernel {{
+{g2d}      %true = arith.constant true
+      %c0 = arith.constant 0 : i32
+      %zero = arith.constant 0.0 : {t}
+      %one = arith.constant 1.0 : {t}
+      %m4 = arith.constant 4 : i32
+      %m16 = arith.constant 16 : i32
+      %m32 = arith.constant 32 : i32
+      %b4 = arith.andi %mode, %m4 : i32
+      %sym = arith.cmpi ne, %b4, %c0 : i32
+      %b16 = arith.andi %mode, %m16 : i32
+      %up = arith.cmpi ne, %b16, %c0 : i32
+      %b32 = arith.andi %mode, %m32 : i32
+      %unit = arith.cmpi ne, %b32, %c0 : i32
+      %inm = arith.cmpi slt, %i, %n : i32
+      scf.if %inm {{
+        scf.for %j = %j0 to %n step %js : i32 {{
+          %le = arith.cmpi sle, %i, %j : i32
+          %ge = arith.cmpi sge, %i, %j : i32
+          %intri = arith.select %up, %le, %ge : i1
+          %rd = arith.ori %intri, %sym : i1
+          %dg = arith.cmpi eq, %i, %j : i32
+          %ud = arith.andi %unit, %dg : i1
+          %nud = arith.xori %ud, %true : i1
+          %go = arith.andi %rd, %nud : i1
+          %v = scf.if %go -> ({t}) {{
+            %si = arith.select %intri, %i, %j : i32
+            %sj = arith.select %intri, %j, %i : i32
+            %o0 = arith.muli %sj, %lda : i32
+            %o1 = arith.addi %o0, %si : i32
+            %oi = arith.index_cast %o1 : i32 to index
+            %lv = memref.load %a[%oi] : memref<?x{t}, 1>
+            scf.yield %lv : {t}
+          }} else {{
+            %z = arith.select %ud, %one, %zero : {t}
+            scf.yield %z : {t}
+          }}
+          %w0 = arith.muli %j, %n : i32
+          %w1 = arith.addi %w0, %i : i32
+          %wi = arith.index_cast %w1 : i32 to index
+          memref.store %v, %c[%wi] : memref<?x{t}, 1>
+        }}
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, g2d=g2d())
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
-        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, geam, trsv, gemv_n, gemv_ntri, gemv_t):
+        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, geam, expfull, trsv, gemv_n, gemv_ntri, gemv_t):
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):

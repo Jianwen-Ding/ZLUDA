@@ -1362,6 +1362,37 @@ def cexpa(p, t):
            f=cmul("v", "ar", "ai", "Ar", "ac", t, "          "))
 
 
+def cgath(p, t):
+    """{p}cgath: the contiguous k x n complex copy (ld k) of op(B) (op(B)(l, j) = B[bo + l brs + j bcs], conjugated if
+    conj), batched over grid z (B sb complex elements apart, the copy k n)"""
+    return """    gpu.func @{p}cgath(%k: i32, %n: i32, %b: memref<?x{t}, 1>, %bo: i32, %brs: i32, %bcs: i32, %conj: i32, %sb: i32, %w: memref<?x{t}, 1>) kernel {{
+{g2d}      %c0 = arith.constant 0 : i32
+      %c1_ = arith.constant 1 : i32
+      %bzz = gpu.block_id z
+      %bzi = arith.index_cast %bzz : index to i32
+      %zsb = arith.muli %bzi, %sb : i32
+      %boz = arith.addi %bo, %zsb : i32
+      %kn = arith.muli %k, %n : i32
+      %wz = arith.muli %bzi, %kn : i32
+      %cjg = arith.cmpi ne, %conj, %c0 : i32
+      %ink = arith.cmpi slt, %i, %k : i32
+      scf.if %ink {{
+        %rix = arith.muli %i, %brs : i32
+        %rb = arith.addi %boz, %rix : i32
+        %wr = arith.addi %wz, %i : i32
+        scf.for %j = %j0 to %n step %js : i32 {{
+{ib}{lb}          %bin = arith.negf %Bi : {t}
+          %bc = arith.select %cjg, %bin, %Bi : {t}
+{iw}          memref.store %Br, %w[%iw_r] : memref<?x{t}, 1>
+          memref.store %bc, %w[%iw_i] : memref<?x{t}, 1>
+        }}
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, g2d=g2d(), ib=cidx("ib", "rb", "j", "bcs", "          "), lb=cld("B", "b", "ib", t, "          "),
+           iw=cidx("iw", "wr", "j", "k", "          "))
+
+
 def cmul(o, ar, ai, br, bi, t, ind="      "):
     """%o r/i = a * b (complex)"""
     return ("""{ind}%{o}_p = arith.mulf %{ai}, %{bi} : {t}
@@ -1978,7 +2009,7 @@ def main():
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):
-        for f in (caxpy, creduce, cgemv, cgemv_t, cexpa):
+        for f in (caxpy, creduce, cgemv, cgemv_t, cexpa, cgath):
             out.append(f(p, t))
         out.append(cgemm(p, t, tile))
     # cublasGemmEx / Hgemm: half or bfloat inputs, float accumulation, the output in either

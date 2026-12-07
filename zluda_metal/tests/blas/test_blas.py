@@ -772,7 +772,8 @@ for dt in (np.complex64, np.complex128):
 
     for ta, tb, m, n, k, beta in ((N, N, 40, 33, 20, 0j), (2, T, 17, 64, 50, 1 - 1j), (T, 2, 64, 48, 32, 0.5j),
                                     (N, 2, 30, 20, 521, 0j), (2, N, 48, 40, 1024, 1 - 1j),
-                                    (T, N, 50, 36, 40, 0.5 + 0j), (2, N, 64, 48, 100, -1 + 0j)):
+                                    (T, N, 50, 36, 40, 0.5 + 0j), (2, N, 64, 48, 100, -1 + 0j),
+                                    (N, T, 40, 36, 24, 0j), (T, 2, 48, 40, 30, 1 + 0j)):
         @case
         def complex_gemm(b, dt=dt, ta=ta, tb=tb, m=m, n=n, k=k, beta=beta):
             Pc, rt, real = CPX[dt]

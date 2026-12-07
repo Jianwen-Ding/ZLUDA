@@ -1790,13 +1790,13 @@ unsafe fn cgemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c
     let (ars, acs) = strides(ta, lda);
     let (brs, bcs) = strides(tb, ldb);
     let (ca, cb) = ((ta == OP_C) as i32, (tb == OP_C) as i32);
-    // op(B) = B and a real beta: one real GEMM (2m x n x 2k) on the interleaved real views of B (ld 2 ldb) and C
+    // a real beta: one real GEMM (2m x n x 2k) on the interleaved real views of B (ld 2 ldb) and C
     // (ld 2 ldc), A expanded to the real 2m x 2k W of alpha op(A) ({p}cexpa), on the real GEMM's tiles / matrix
     // units (512^3 478.5 -> 157.2 us, 64^3 33.7 -> 14.3; ZLUDA_BLAS_CGEMM_REAL=0 disables)
     // (f32 only: zgemm through the emulated dgemm is slower, 128^3 402.0 -> 623.6 us)
     // (strided batches too, a W per batch: 64^3 x 16 36.6 -> 21.3 us)
     let w4 = 4 * m as i64 * k as i64;
-    if T::P == "s" && tb == OP_N && be[1].to_f64() == 0.0 && m >= 32 && n >= 32 && k >= 16
+    if T::P == "s" && be[1].to_f64() == 0.0 && m >= 32 && n >= 32 && k >= 16
         && !big(w4 * batch as i64) && !big(2 * sb) && !big(2 * sc)
         && std::env::var("ZLUDA_BLAS_CGEMM_REAL").as_deref() != Ok("0")
     {
@@ -1807,8 +1807,18 @@ unsafe fn cgemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c
         launch(&format!("{}cexpa", cp::<T>()), [(m as u32).div_ceil(64), gy, batch as u32], [64, 4, 1], &[
             i32v(m), i32v(k), ar, ai, Arg::Addr(a), i32v(0), i32v(ars), i32v(acs), i32v(ca), Arg::Addr(w.0), i32v(sa as i32),
         ])?;
-        return gemm_launch(&format!("{}gemm", T::P), OP_N, OP_N, 2 * m, n, 2 * k, T::from_f64(1.0).bytes(), w.0, 2 * m, w4, b,
-                           2 * ldb, 2 * sb, be[0].bytes(), c, 2 * ldc, 2 * sc, batch);
+        // op(B) = B^T / B^H: gathered first into a contiguous k x n copy ({p}cgath; 512^3 479.9 -> 170.2 us)
+        let bt = if tb == OP_N { None } else {
+            let g = Tmp::new(2 * k as u64 * n as u64 * batch as u64 * esz)?;
+            let gy = ((n as u32).div_ceil(4)).clamp(1, 1024);
+            launch(&format!("{}cgath", cp::<T>()), [(k as u32).div_ceil(64), gy, batch as u32], [64, 4, 1], &[
+                i32v(k), i32v(n), Arg::Addr(b), i32v(0), i32v(brs), i32v(bcs), i32v(cb), i32v(sb as i32), Arg::Addr(g.0),
+            ])?;
+            Some(g)
+        };
+        let (bp, ldbb, sbb) = match &bt { None => (b, ldb, sb), Some(g) => (g.0, k, k as i64 * n as i64) };
+        return gemm_launch(&format!("{}gemm", T::P), OP_N, OP_N, 2 * m, n, 2 * k, T::from_f64(1.0).bytes(), w.0, 2 * m, w4, bp,
+                           2 * ldbb, 2 * sbb, be[0].bytes(), c, 2 * ldc, 2 * sc, batch);
     }
     // split-K for long-k products with few output tiles: k-slices as a batch into scratch, then their sum
     // C = alpha sum_s P_s + beta C as a batch (over columns) of m x 1 x s products with a ones vector

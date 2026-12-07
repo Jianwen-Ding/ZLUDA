@@ -1075,6 +1075,30 @@ def scatter(p, t):
 FMA64 = re.compile(r"^( *)(%[\w.]+) = math.fma (%[\w.#]+), (%[\w.#]+), (%[\w.#]+) : f64$", re.M)
 
 
+
+# f64 products with the direction %sgn = +-1 (or %nsgn = -%sgn): the operand's sign bit XORed with %sgn's, exact,
+# instead of a soft-float multiply
+SGN64 = re.compile(r"^( *)(%[\w.]+) = arith.mulf (?:(%n?sgn), (%[\w.#]+)|(%[\w.#]+), (%n?sgn)) : f64$", re.M)
+
+
+def sgn_xor(f):
+    if "%sgn: f64" not in f.split("\n", 1)[0] or not SGN64.search(f):
+        return f
+    head, body = f.split("\n", 1)
+
+    def rep(m):
+        ind, x = m.group(1), m.group(2)
+        s, y = (m.group(3), m.group(4)) if m.group(3) else (m.group(6), m.group(5))
+        return ("{i}{x}_b = arith.bitcast {y} : f64 to i64\n{i}{x}_s = arith.xori {x}_b, {s}m : i64\n"
+                "{i}{x} = arith.bitcast {x}_s : i64 to f64").format(i=ind, x=x, y=y, s=s)
+    return head + """
+      %sgnb = arith.bitcast %sgn : f64 to i64
+      %sgnmin = arith.constant -9223372036854775808 : i64
+      %sgnm = arith.andi %sgnb, %sgnmin : i64
+      %nsgnm = arith.xori %sgnm, %sgnmin : i64
+""" + SGN64.sub(rep, body)
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
@@ -1103,6 +1127,8 @@ def main():
     src = "".join(out)
     if os.environ.get("ZLUDA_FFT_GEN_F64_FMA") != "1":
         src = FMA64.sub(r"\1\2_fm = arith.mulf \3, \4 : f64\n\1\2 = arith.addf \2_fm, \5 : f64", src)
+    if os.environ.get("ZLUDA_FFT_GEN_F64_SGN_MUL") != "1":
+        src = "    gpu.func @".join(sgn_xor(f) for f in src.split("    gpu.func @"))
     print(src)
 
 

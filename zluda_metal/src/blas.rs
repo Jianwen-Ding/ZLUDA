@@ -1220,6 +1220,48 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     let name = format!("{}gemm", T::P);
     let nblk = (n + NB - 1) / NB;
     let x = el(x, xo as i64);
+    // Many column vectors (f32): the diagonal blocks inverted up front by one batched solve against identities, so
+    // each block step is a GEMM (Y_q = alpha_q inv(M_qq) X_q into a scratch, then the right-looking update) instead
+    // of a sequential solve; Y copied back at the end (ZLUDA_BLAS_TRSM_INV=0 disables)
+    if xi == 1 && nvec >= 32 && T::P == "s" && std::env::var("ZLUDA_BLAS_TRSM_INV").as_deref() != Ok("0") {
+        let (nfull, tail) = (n / NB, n % NB);
+        let nslot = nfull + (tail > 0) as i32;
+        let sw = NB as i64 * NB as i64;
+        let w = Tmp::new(sw as u64 * nslot as u64 * esz)?;
+        let (wp, _) = agx::host_pointer(w.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        std::ptr::write_bytes(wp, 0, (sw as u64 * nslot as u64 * esz) as usize);
+        let one = T::from_f64(1.0);
+        let ob = one.bytes();
+        for s in 0..nslot as i64 {
+            for i in 0..NB as i64 {
+                std::ptr::copy_nonoverlapping(ob.as_ptr(), wp.add(((s * sw + i * NB as i64 + i) as u64 * esz) as usize), esz as usize);
+            }
+        }
+        let d = rs as i64 + cs as i64; // diagonal step
+        let (foff, toff) = if lower { (0, nfull * NB) } else { (tail, 0) };
+        trsv_kernel(NB, el(a, foff as i64 * d), rs, cs, lower, unit, one, w.0, 0, 1, NB, NB, nfull, NB as i64 * d, sw)?;
+        if tail > 0 {
+            trsv_kernel(tail, el(a, toff as i64 * d), rs, cs, lower, unit, one, el(w.0, nfull as i64 * sw), 0, 1, NB, tail, 1, 0, 0)?;
+        }
+        let y = Tmp::new(elems(n, nvec)? as u64 * esz)?;
+        let (ta, lda) = if rs == 1 { (OP_N, cs) } else { (OP_T, rs) };
+        for q in 0..nblk {
+            let (b0, b1) = if lower { (q * NB, ((q + 1) * NB).min(n)) } else { ((n - (q + 1) * NB).max(0), n - q * NB) };
+            let kb = b1 - b0;
+            let slot = if q == nfull { nfull } else if lower { q } else { nfull - 1 - q };
+            let al = if q == 0 { alpha } else { one };
+            let yq = el(y.0, b0 as i64);
+            gemm_launch(&name, OP_N, OP_N, kb, nvec, kb, al.bytes(), el(w.0, slot as i64 * sw), NB, 0, el(x, b0 as i64), xb, 0,
+                        T::default().bytes(), yq, n, 0, 1)?;
+            let (r0, r1) = if lower { (b1, n) } else { (0, b0) };
+            if r1 > r0 {
+                let mblk = el(a, r0 as i64 * rs as i64 + b0 as i64 * cs as i64);
+                gemm_launch(&name, ta, OP_N, r1 - r0, nvec, kb, T::from_f64(-1.0).bytes(), mblk, lda, 0, yq, n, 0, al.bytes(),
+                            el(x, r0 as i64), xb, 0, 1)?;
+            }
+        }
+        return geam_launch::<T>(n, nvec, 0, one, y.0, 0, 1, n, 0, 0, T::default(), y.0, 0, 0, 0, x, 0, 1, xb);
+    }
     for q in 0..nblk {
         // the q-th block solved: lower from the top, upper from the bottom
         let (b0, b1) = if lower { (q * NB, ((q + 1) * NB).min(n)) } else { ((n - (q + 1) * NB).max(0), n - q * NB) };

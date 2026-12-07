@@ -353,7 +353,9 @@ def gemm_mma(name, ta, rb=2, qb=2, edge=False, ct="f32"):
     Edge kernels (`edge`): m and n need only be at least the tile's: a tile past the matrix's edge starts at m - 8 rb / n - 8 qb instead
     (it computes again elements of another tile, the same values), so op(A) and op(B) are read in place. Tiles then
     overlap: with %sepc != 0 beta C is read from a separate C_in (%ci_in, %cio, %ldcin, %scin), which no block
-    writes (src/blas.rs copies C there when beta != 0 and tiles overlap). k need not be a multiple of 8 either: the
+    writes (src/blas.rs copies C there when beta != 0 and tiles overlap), by the tiles of the last two block rows
+    and columns (the only ones that read elements another tile writes: i0 + 2 th > m or j0 + 2 tw > n); the others
+    read C in place, so only those bands of C_in need be filled. k need not be a multiple of 8 either: the
     first k block is [0, 8) with its columns of A at or past k mod 8 (all 8 when it is 0) zeroed by a select on
     %kmask (an 8 x 8 row-major 0 / 1 matrix of A's type: its columns below k mod 8 are 1), then the loop runs from
     k mod 8 (8) in steps of 8, every column counted once."""
@@ -457,7 +459,15 @@ def gemm_mma(name, ta, rb=2, qb=2, edge=False, ct="f32"):
       %ldcini = arith.index_cast %ldcin : i32 to index
       %CI = memref.reinterpret_cast %ci_in to offset: [%cibi], sizes: [%mi, %ni], strides: [%c1, %ldcini] : memref<{big}x{ct}, 1> to {cm}
       %c0s = arith.constant 0 : i32
-      %sep = arith.cmpi ne, %sepc, %c0s : i32
+      %sepf = arith.cmpi ne, %sepc, %c0s : i32
+      %i2b = arith.addi %i0, %th : index
+      %i3b = arith.addi %i2b, %th : index
+      %bandr = arith.cmpi ugt, %i3b, %mi : index
+      %j2b = arith.addi %j0, %tw : index
+      %j3b = arith.addi %j2b, %tw : index
+      %bandc = arith.cmpi ugt, %j3b, %ni : index
+      %band = arith.ori %bandr, %bandc : i1
+      %sep = arith.andi %sepf, %band : i1
       %CL = scf.if %sep -> ({cm}) {{
         scf.yield %CI : {cm}
       }} else {{

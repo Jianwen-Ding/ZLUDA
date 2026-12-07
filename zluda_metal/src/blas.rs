@@ -599,7 +599,22 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
     let csz = if half.is_some() { 2 } else { 4 };
     let ci = if sep {
         let t = Tmp::new(per as u64 * batch as u64 * csz)?;
-        pad_launch(&format!("pad_{}", half.unwrap_or("f32")), m, n, m, n, g.c, 1, g.ldc, g.sc as i32, t.0, m, per, batch)?;
+        // only the bands the kernel reads from the copy: the rows of the last two block rows (all columns) and the
+        // columns of the last two block columns (all rows), at their places in the m x n copy (a full copy:
+        // 1000^3 beta 0.5, pad 41 us of 284; ZLUDA_BLAS_PAD_BANDS=0 copies all of C)
+        let pn = format!("pad_{}", half.unwrap_or("f32"));
+        let bands = std::env::var("ZLUDA_BLAS_PAD_BANDS").as_deref() != Ok("0");
+        let lo = |v: i32| if bands { ((v + tile - 1) / tile - 2).max(0) * tile } else { 0 };
+        // (both bands even where one dimension is aligned: the kernel's test is on positions alone)
+        let (r0, c0) = (lo(m), lo(n));
+        let e = csz as u64;
+        if r0 < m {
+            pad_launch(&pn, m - r0, n, m - r0, n, g.c + e * r0 as u64, 1, g.ldc, g.sc as i32, t.0 + e * r0 as u64, m, per, batch)?;
+        }
+        if c0 < n {
+            let (gc, tc) = (g.c + e * c0 as u64 * g.ldc as u64, t.0 + e * c0 as u64 * m as u64);
+            pad_launch(&pn, r0.min(m), n - c0, r0.min(m), n - c0, gc, 1, g.ldc, g.sc as i32, tc, m, per, batch)?;
+        }
         Some(t)
     } else {
         None

@@ -195,7 +195,11 @@ for dt in (np.float32, np.float64):
                                   # (dgemm split K from k = 128: 32-wide slices, summed by dksum)
                                   (N, T, 50, 70, 150, -0.5),
                                   # (gemm_tiny: m or n under 16, m n k at most 16384)
-                                  (T, N, 5, 9, 12, 1.0), (N, T, 12, 3, 40, 0.0)):
+                                  (T, N, 5, 9, 12, 1.0), (N, T, 12, 3, 40, 0.0),
+                                  # (matrix kernel, tiles overlapping in one dimension only with beta: the bands of C
+                                  # copied for the last two block rows / columns; 32 x 32 tiles from 256 of them)
+                                  (N, N, 40, 48, 24, 1.0), (T, N, 48, 70, 32, 0.5), (N, N, 520, 512, 16, 0.5),
+                                  (N, T, 512, 530, 8, -1.0)):
         @case
         def gemm(b, dt=dt, ta=ta, tb=tb, m=m, n=n, k=k, beta=beta):
             lda = (m if ta == N else k) + 3

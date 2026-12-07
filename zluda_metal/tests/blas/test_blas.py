@@ -465,7 +465,7 @@ for dt in (np.float32, np.float64):
                             e = max(e, rel(b.get(px, x0), want))
                     return e, tol(dt, n)
 
-    for trans, m, n, kl, ku in ((N, 50, 40, 3, 6), (T, 37, 64, 0, 2)):
+    for trans, m, n, kl, ku in ((N, 50, 40, 3, 6), (T, 37, 64, 0, 2), (N, 120, 100, 2, 3)):  # (the last two: the band kernel)
         @case
         def gbmv(b, dt=dt, trans=trans, m=m, n=n, kl=kl, ku=ku):
             M = banded(rng.standard_normal((m, n)), kl, ku).astype(dt).astype(np.float64)

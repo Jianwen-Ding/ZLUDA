@@ -577,6 +577,90 @@ def ger2(p, t):
     return s
 
 
+def bmv(p, t):
+    """banded y = alpha op(A) x + beta y without a dense copy: one thread per row i of op(A) (grid stride), the sum over
+    its band j in [i - lo, i + hi] (clamped to the columns). A(r, c) (A's own coordinates: (i, j), or (j, i) with
+    mode bit 16 transposed) is a[off + r - c + c lda] in LAPACK band storage: general (off = ku); bit 1 symmetric
+    (r, c swapped into the stored triangle, bit 4 upper; off = k upper, 0 lower); bit 2 triangular (0 outside the
+    stored triangle, 1 on the diagonal with bit 8 unit). y is not read when bf is 0"""
+    return """    gpu.func @{p}bmv(%rows: i32, %cols: i32, %mode: i32, %lo: i32, %hi: i32, %off: i32, %alpha: {t}, %a: memref<?x{t}, 1>, %lda: i32, %x: memref<?x{t}, 1>, %xo: i32, %xi: i32, %beta: {t}, %bf: i32, %y: memref<?x{t}, 1>, %yo: i32, %yi: i32) kernel {{
+{gid}      %c0 = arith.constant 0 : i32
+      %c1 = arith.constant 1 : i32
+      %m1 = arith.constant 1 : i32
+      %m2 = arith.constant 2 : i32
+      %m4 = arith.constant 4 : i32
+      %m8 = arith.constant 8 : i32
+      %m16 = arith.constant 16 : i32
+      %zero = arith.constant 0.0 : {t}
+      %one = arith.constant 1.0 : {t}
+      %true = arith.constant true
+      %b1 = arith.andi %mode, %m1 : i32
+      %sym = arith.cmpi ne, %b1, %c0 : i32
+      %b2 = arith.andi %mode, %m2 : i32
+      %tri = arith.cmpi ne, %b2, %c0 : i32
+      %b4 = arith.andi %mode, %m4 : i32
+      %up = arith.cmpi ne, %b4, %c0 : i32
+      %b8 = arith.andi %mode, %m8 : i32
+      %unit = arith.cmpi ne, %b8, %c0 : i32
+      %b16 = arith.andi %mode, %m16 : i32
+      %tr = arith.cmpi ne, %b16, %c0 : i32
+      %rb = arith.cmpi ne, %bf, %c0 : i32
+      %cm1 = arith.subi %cols, %c1 : i32
+      scf.for %r0 = %i to %rows step %stride : i32 {{
+        %jl0 = arith.subi %r0, %lo : i32
+        %jlo = arith.maxsi %jl0, %c0 : i32
+        %jh0 = arith.addi %r0, %hi : i32
+        %jh1 = arith.minsi %jh0, %cm1 : i32
+        %jend = arith.addi %jh1, %c1 : i32
+        %acc = scf.for %j = %jlo to %jend step %c1 iter_args(%s = %zero) -> ({t}) : i32 {{
+          %r = arith.select %tr, %j, %r0 : i32
+          %c = arith.select %tr, %r0, %j : i32
+          // symmetric: into the stored triangle
+          %rgt = arith.cmpi sgt, %r, %c : i32
+          %rlt = arith.cmpi slt, %r, %c : i32
+          %wrong = arith.select %up, %rgt, %rlt : i1
+          %sw = arith.andi %sym, %wrong : i1
+          %rr = arith.select %sw, %c, %r : i32
+          %cc = arith.select %sw, %r, %c : i32
+          // triangular: outside the stored triangle 0, a unit diagonal 1
+          %outt = arith.andi %tri, %wrong : i1
+          %dg = arith.cmpi eq, %r, %c : i32
+          %ud0 = arith.andi %tri, %unit : i1
+          %ud = arith.andi %ud0, %dg : i1
+          %noload0 = arith.ori %outt, %ud : i1
+          %ld = arith.xori %noload0, %true : i1
+          %v = scf.if %ld -> ({t}) {{
+            %d0 = arith.subi %rr, %cc : i32
+            %d1 = arith.addi %off, %d0 : i32
+            %cl = arith.muli %cc, %lda : i32
+            %ai = arith.addi %d1, %cl : i32
+            %ax = arith.index_cast %ai : i32 to index
+            %av = memref.load %a[%ax] : memref<?x{t}, 1>
+            scf.yield %av : {t}
+          }} else {{
+            %cv = arith.select %ud, %one, %zero : {t}
+            scf.yield %cv : {t}
+          }}
+{ixj}          %xv = memref.load %x[%ixj] : memref<?x{t}, 1>
+          %s1 = math.fma %v, %xv, %s : {t}
+          scf.yield %s1 : {t}
+        }}
+{iyr}        %as = arith.mulf %alpha, %acc : {t}
+        %w = scf.if %rb -> ({t}) {{
+          %yv = memref.load %y[%iyr] : memref<?x{t}, 1>
+          %w1 = math.fma %beta, %yv, %as : {t}
+          scf.yield %w1 : {t}
+        }} else {{
+          scf.yield %as : {t}
+        }}
+        memref.store %w, %y[%iyr] : memref<?x{t}, 1>
+      }}
+      gpu.return
+    }}
+""".format(p=p, t=t, gid=gid(), ixj=idx("ixj", "xo", "j", "xi").replace("      %", "          %"),
+           iyr=idx("iyr", "yo", "r0", "yi").replace("      %", "        %"))
+
+
 def geam(p, t):
     """C = alpha A~ + beta op(B) elementwise (mode bit 6 clear) or C = alpha A~ * op(B) (bit 6, dgmm: B a vector
     with a zero stride), m x n; C(i, j) = c[co + i crs + j ccs]; with mode bit 7 only i <= j is written, bit 8 only
@@ -1743,7 +1827,7 @@ def expfull(p, t):
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
-        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, ger2, geam, expfull, trsv, gemv_n, gemv_ntri, gemv_t):
+        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, ger2, bmv, geam, expfull, trsv, gemv_n, gemv_ntri, gemv_t):
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):

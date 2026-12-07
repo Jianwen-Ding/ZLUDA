@@ -1180,8 +1180,38 @@ unsafe fn symv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, n: c_int, k: 
         gemv_launch_tri(n, n, al, a as u64, 1, lda, 0, x as u64, incx, 0, be, y as u64, incy, 0, 1, t1)?;
         return gemv_launch_tri(n, n, al, a as u64, lda, 1, 0, x as u64, incx, 0, T::from_f64(1.0), y as u64, incy, 0, 1, t2);
     }
+    if kind == G_BAND && band_direct(2 * k + 1, n) {
+        let up = uplo == FILL_UPPER;
+        return bmv_launch(n, n, 1 | if up { 4 } else { 0 }, k, k, if up { k } else { 0 }, al, a as u64, lda, x as u64, incx, be,
+                          y as u64, incy);
+    }
     let t = expand::<T>(n, n, kind | smode(true, uplo, 0), a as u64, lda, k, k)?;
     gemv_launch(n, n, al, t.0, 1, n, 0, x as u64, incx, 0, be, y as u64, incy, 0, 1)
+}
+
+/// Banded y = alpha op(A) x + beta y on the band storage itself ({p}bmv: one thread per row over its band; mode bits
+/// 1 symmetric, 2 triangular, 4 upper, 8 unit, 16 transposed; lo / hi the band of op(A) below / above the diagonal,
+/// off the storage offset of A's diagonal)
+#[allow(clippy::too_many_arguments)]
+unsafe fn bmv_launch<T: Elem>(rows: i32, cols: i32, mode: i32, lo: i32, hi: i32, off: i32, al: T, a: u64, lda: i32, x: u64,
+                              incx: i32, be: T, y: u64, incy: i32) -> R {
+    if rows <= 0 {
+        return Ok(());
+    }
+    let (xo, xi) = vec_of(cols, incx);
+    let (yo, yi) = vec_of(rows, incy);
+    let bf = (be.to_f64() != 0.0) as i32;
+    launch(&format!("{}bmv", T::P), [grid1(rows, 256), 1, 1], [256, 1, 1], &[
+        i32v(rows), i32v(cols), i32v(mode), i32v(lo), i32v(hi), i32v(off), Arg::Value(al.bytes()), Arg::Addr(a), i32v(lda),
+        Arg::Addr(x), i32v(xo), i32v(xi), Arg::Value(be.bytes()), i32v(bf), Arg::Addr(y), i32v(yo), i32v(yi),
+    ])
+}
+
+/// The band kernel where the band (w elements per row) is at most 1/8 of the row: wider ones loop too long per
+/// thread, and the dense copy's GEMV wins (1024, kl = ku = 64: gbmv 62.5 dense vs 67.8 band; ZLUDA_BLAS_BAND_EXPAND=1
+/// always the dense copy)
+fn band_direct(w: i32, cols: i32) -> bool {
+    w as i64 * 8 <= cols as i64 && std::env::var("ZLUDA_BLAS_BAND_EXPAND").as_deref() != Ok("1")
 }
 
 /// gbmv: y = alpha op(A) x + beta y for A m x n banded (kl, ku)
@@ -1195,8 +1225,13 @@ unsafe fn gbmv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, kl:
     if m == 0 || n == 0 {
         return Ok(());
     }
-    let t = expand::<T>(m, n, G_BAND, a as u64, lda, kl, ku)?;
     let (rows, cols) = if trans == OP_N { (m, n) } else { (n, m) };
+    // on the band storage (a dense copy and a GEMV otherwise; 4096, kl = ku = 16: 757.1 -> 20.0 us)
+    if band_direct(kl + ku + 1, cols) {
+        let (lo, hi, md) = if trans == OP_N { (kl, ku, 0) } else { (ku, kl, 16) };
+        return bmv_launch(rows, cols, md, lo, hi, ku, al, a as u64, lda, x as u64, incx, be, y as u64, incy);
+    }
+    let t = expand::<T>(m, n, G_BAND, a as u64, lda, kl, ku)?;
     let (rs, cs) = strides(trans, m);
     gemv_launch(rows, cols, al, t.0, rs, cs, 0, x as u64, incx, 0, be, y as u64, incy, 0, 1)
 }
@@ -1227,6 +1262,13 @@ unsafe fn trmv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int,
         let tri = match (lower, unit) { (true, false) => 1, (true, true) => 2, (false, false) => 3, (false, true) => 4 };
         let be = if unit { T::from_f64(1.0) } else { T::default() };
         return gemv_launch_tri(n, n, T::from_f64(1.0), a as u64, rs, cs, 0, xc.0, 1, 0, be, x as u64, incx, 0, 1, tri);
+    }
+    if kind == G_BAND && band_direct(k + 1, n) {
+        let up = uplo == FILL_UPPER;
+        let md = 2 | if up { 4 } else { 0 } | if diag == DIAG_UNIT { 8 } else { 0 } | if trans != OP_N { 16 } else { 0 };
+        let xc = vec_copy::<T>(n, x as u64, incx)?;
+        return bmv_launch(n, n, md, k, k, if up { k } else { 0 }, T::from_f64(1.0), a as u64, lda, xc.0, 1, T::default(),
+                          x as u64, incx);
     }
     let t = expand::<T>(n, n, kind | smode(false, uplo, diag), a as u64, lda, k, k)?;
     let xc = vec_copy::<T>(n, x as u64, incx)?;

@@ -193,8 +193,8 @@ unsafe fn generate(g: curandGenerator_t, out: *mut c_void, n: usize, kind: Out, 
     Ok(())
 }
 
-/// The f64 kernels' log table (gen_kernels.py log64t): (1 / c, -log(1 / c)) for the centre c of each of the 128
-/// slices z - 0.6875 in [k 2^-7 (bits), ...) of [0.6875, 1.375), uploaded once
+/// The f64 kernels' table, uploaded once: for log (gen_kernels.py log64t) (1 / c, -log(1 / c)) at the centre c of each
+/// of the 128 bit slices of [0.6875, 1.375); then (cos, sin) of 2 pi j / 256 (box_muller64)
 fn log_table() -> Result<u64, curandStatus_t> {
     static T: OnceLock<Option<u64>> = OnceLock::new();
     T.get_or_init(|| unsafe {
@@ -205,6 +205,12 @@ fn log_table() -> Result<u64, curandStatus_t> {
             let invc = 1.0 / c;
             b.extend_from_slice(&invc.to_le_bytes());
             b.extend_from_slice(&(-invc.ln()).to_le_bytes());
+        }
+        // then (cos, sin) of 2 pi j / 256 (box_muller64's angles)
+        for j in 0..256 {
+            let (sn, cs) = (std::f64::consts::TAU * j as f64 / 256.0).sin_cos();
+            b.extend_from_slice(&cs.to_le_bytes());
+            b.extend_from_slice(&sn.to_le_bytes());
         }
         let p = agx::alloc(b.len() as u64).ok()?;
         let (h, n) = agx::host_pointer(p)?;

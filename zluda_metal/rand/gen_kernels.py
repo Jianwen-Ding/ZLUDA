@@ -192,12 +192,6 @@ def box_muller(t, u, v, a, b):
 """.format(t=t, u=u, v=v, a=a, b=b)
 
 
-S_K = (-1.66666666666666324348e-01, 8.33333333332248946124e-03, -1.98412698298579493134e-04,
-       2.75573137070700676789e-06, -2.50507602534068634195e-08, 1.58969099521155010221e-10)
-C_K = (4.16666666666666019037e-02, -1.38888888888741095749e-03, 2.48015872894767294178e-05,
-       -2.75573143513906633035e-07, 2.08757232129817482790e-09, -1.13596475577881948265e-11)
-
-
 def log64t(x, o):
     """%o = log(%x) for a normal positive f64 through the host's 128-entry table %ltab (src/rand.rs log_table: 1 / c
     and -log(1 / c) at the centre c of each 2^-7 slice of z in [0.6875, 1.375)): x = 2^k z, r = z / c - 1
@@ -247,55 +241,54 @@ def log64t(x, o):
 
 
 def box_muller64(u, vs, a, b):
-    """%a, %b = two f64 normals of %u (in (0, 1]) and the uniform (vs + 1) 2^-53 (vs: its 53-bit integer): the angle
-    2 pi (vs + 1) 2^-53 reduced exactly in integers to quadrant q and |theta| <= pi / 4, then fdlibm's kernel sin and
-    cos polynomials (__kernel_sin / __kernel_cos, |error| < 1 ulp there; multiplies and adds as fdlibm, 872.8 -> 858.8 us
-    over fma): no general range reduction"""
+    """%a, %b = two f64 normals of %u (in (0, 1]) and the uniform (vs + 1) 2^-53 (vs: its 53-bit integer m - 1): the
+    angle 2 pi m 2^-53 split exactly in integers into the nearest of 256 table angles 2 pi j / 256 and a remainder
+    b, |b| <= pi / 256; sin / cos as sin(t_j + b) from the host's table (%ltab[256 + 2 j]: cos, sin; src/rand.rs
+    log_table) and b's short polynomials (sin to b^5, cos to b^4: < 5e-15). Was fdlibm's quadrant reduction and
+    degree-13 kernels (579.3 -> 573.8 us)"""
     w = [log64t("%" + u, a + "_l"), """        %{a}_l2 = arith.mulf %{a}_l, %m2 : f64
         %{a}_r = math.sqrt %{a}_l2 : f64
         %{a}_m = arith.addi %{vs}, %one64 : i64
-        %{a}_q0 = arith.shrui %{a}_m, %c51 : i64
-        %{a}_rm = arith.andi %{a}_m, %mask51 : i64
-        %{a}_up = arith.cmpi uge, %{a}_rm, %half51 : i64
-        %{a}_q1 = arith.addi %{a}_q0, %one64 : i64
-        %{a}_q = arith.select %{a}_up, %{a}_q1, %{a}_q0 : i64
-        %{a}_rs = arith.subi %{a}_rm, %full51 : i64
-        %{a}_ri = arith.select %{a}_up, %{a}_rs, %{a}_rm : i64
+        %{a}_hh = arith.constant 17592186044416 : i64
+        %{a}_mh = arith.addi %{a}_m, %{a}_hh : i64
+        %{a}_c45 = arith.constant 45 : i64
+        %{a}_j = arith.shrui %{a}_mh, %{a}_c45 : i64
+        %{a}_js = arith.shli %{a}_j, %{a}_c45 : i64
+        %{a}_ri = arith.subi %{a}_m, %{a}_js : i64
+        %{a}_c255 = arith.constant 255 : i64
+        %{a}_jj = arith.andi %{a}_j, %{a}_c255 : i64
+        %{a}_j2 = arith.shli %{a}_jj, %one64 : i64
+        %{a}_c256 = arith.constant 256 : i64
+        %{a}_tc = arith.addi %{a}_j2, %{a}_c256 : i64
+        %{a}_ts = arith.addi %{a}_tc, %one64 : i64
+        %{a}_tci = arith.index_cast %{a}_tc : i64 to index
+        %{a}_tsi = arith.index_cast %{a}_ts : i64 to index
+        %{a}_cj = memref.load %ltab[%{a}_tci] : memref<?xf64, 1>
+        %{a}_sj = memref.load %ltab[%{a}_tsi] : memref<?xf64, 1>
         %{a}_rf = arith.sitofp %{a}_ri : i64 to f64
         %{a}_x = arith.mulf %{a}_rf, %pi52 : f64
-        %{a}_t2 = arith.mulf %{a}_x, %{a}_x : f64
-""".format(a=a, u=u, vs=vs)]
-    # sin: x + x z (S1 + z (S2 + ... + z S6)); cos: 1 - z / 2 + z^2 (C1 + z (C2 + ... + z C6))
-    w.append("        %{a}_sp5 = arith.constant {c:.20e} : f64\n".format(a=a, c=S_K[5]))
-    for k in range(4, -1, -1):
-        w.append("        %{a}_sk{k} = arith.constant {c:.20e} : f64\n        %{a}_sp{k}_p = arith.mulf %{a}_t2, %{a}_sp{k1} : f64        %{a}_sp{k} = arith.addf %{a}_sp{k}_p, %{a}_sk{k} : f64\n".format(a=a, k=k, k1=k + 1, c=S_K[k]))
-    w.append("        %{a}_cp5 = arith.constant {c:.20e} : f64\n".format(a=a, c=C_K[5]))
-    for k in range(4, -1, -1):
-        w.append("        %{a}_ck{k} = arith.constant {c:.20e} : f64\n        %{a}_cp{k}_p = arith.mulf %{a}_t2, %{a}_cp{k1} : f64        %{a}_cp{k} = arith.addf %{a}_cp{k}_p, %{a}_ck{k} : f64\n".format(a=a, k=k, k1=k + 1, c=C_K[k]))
-    w.append("""        %{a}_xz = arith.mulf %{a}_x, %{a}_t2 : f64
-        %{a}_sn_p = arith.mulf %{a}_xz, %{a}_sp0 : f64
-        %{a}_sn = arith.addf %{a}_sn_p, %{a}_x : f64
-        %{a}_hz = arith.mulf %{a}_t2, %halfd : f64
-        %{a}_w = arith.subf %oned, %{a}_hz : f64
-        %{a}_zz = arith.mulf %{a}_t2, %{a}_t2 : f64
-        %{a}_cs_p = arith.mulf %{a}_zz, %{a}_cp0 : f64
-        %{a}_cs = arith.addf %{a}_cs_p, %{a}_w : f64
-        %{a}_q3 = arith.andi %{a}_q, %three64 : i64
-        %{a}_odd0 = arith.andi %{a}_q3, %one64 : i64
-        %{a}_odd = arith.cmpi ne, %{a}_odd0, %zero64 : i64
-        %{a}_cneg = arith.cmpi eq, %{a}_q3, %one64 : i64
-        %{a}_cneg2 = arith.cmpi eq, %{a}_q3, %two64 : i64
-        %{a}_cn = arith.ori %{a}_cneg, %{a}_cneg2 : i1
-        %{a}_sneg = arith.cmpi uge, %{a}_q3, %two64 : i64
-        %{a}_c0 = arith.select %{a}_odd, %{a}_sn, %{a}_cs : f64
-        %{a}_s0 = arith.select %{a}_odd, %{a}_cs, %{a}_sn : f64
-        %{a}_c0n = arith.negf %{a}_c0 : f64
-        %{a}_s0n = arith.negf %{a}_s0 : f64
-        %{a}_c = arith.select %{a}_cn, %{a}_c0n, %{a}_c0 : f64
-        %{a}_s = arith.select %{a}_sneg, %{a}_s0n, %{a}_s0 : f64
+        %{a}_x2 = arith.mulf %{a}_x, %{a}_x : f64
+        %{a}_s5 = arith.constant {s5:.20e} : f64
+        %{a}_s3 = arith.constant {s3:.20e} : f64
+        %{a}_sa = arith.mulf %{a}_x2, %{a}_s5 : f64
+        %{a}_sb = arith.addf %{a}_sa, %{a}_s3 : f64
+        %{a}_xx2 = arith.mulf %{a}_x, %{a}_x2 : f64
+        %{a}_sc = arith.mulf %{a}_xx2, %{a}_sb : f64
+        %{a}_sinb = arith.addf %{a}_sc, %{a}_x : f64
+        %{a}_c4 = arith.constant {c4:.20e} : f64
+        %{a}_ca = arith.mulf %{a}_x2, %{a}_c4 : f64
+        %{a}_cb = arith.subf %{a}_ca, %halfd : f64
+        %{a}_cc = arith.mulf %{a}_x2, %{a}_cb : f64
+        %{a}_cosb = arith.addf %{a}_cc, %oned : f64
+        %{a}_p1 = arith.mulf %{a}_cj, %{a}_cosb : f64
+        %{a}_p2 = arith.mulf %{a}_sj, %{a}_sinb : f64
+        %{a}_c = arith.subf %{a}_p1, %{a}_p2 : f64
+        %{a}_p3 = arith.mulf %{a}_sj, %{a}_cosb : f64
+        %{a}_p4 = arith.mulf %{a}_cj, %{a}_sinb : f64
+        %{a}_s = arith.addf %{a}_p3, %{a}_p4 : f64
         %{a}_z = arith.mulf %{a}_r, %{a}_c : f64
         %{b}_z = arith.mulf %{a}_r, %{a}_s : f64
-""".format(a=a, b=b))
+""".format(a=a, b=b, u=u, vs=vs, s5=1.0 / 120, s3=-1.0 / 6, c4=1.0 / 24)]
     return "".join(w)
 
 

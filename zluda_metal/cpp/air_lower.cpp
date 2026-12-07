@@ -178,8 +178,66 @@ static void lap(const char *what)
 // ---------------------------------------------------------------------------
 // Pass pipeline helpers
 // ---------------------------------------------------------------------------
+// Inlining from the kernels down, simplifying between levels (ZLUDA_AIR_TOPDOWN_INLINE=0: off): AlwaysInliner works
+// bottom-up, so the helper library's generic fallbacks (cvt.inc's xcvt, 3400 instructions) were first inlined into
+// every cvt_* wrapper and those into every call site, then the constant control word folded all but one path away
+// (27 conversions: ~110k instructions cloned, 63 of the module's 117 ms). Here a kernel's direct calls are inlined, the
+// kernel is simplified (SROA, EarlyCSE, InstCombine, SimplifyCFG), and the calls that remain are inlined in the next
+// round; dead helpers then go before the module's cleanup. Whatever is left after the rounds (recursion) goes to
+// AlwaysInliner as before.
+static void topDownInline(Module &m)
+{
+    const char *e = getenv("ZLUDA_AIR_TOPDOWN_INLINE");
+    if (e && *e == '0')
+        return;
+    LoopAnalysisManager lam;
+    FunctionAnalysisManager fam;
+    CGSCCAnalysisManager cgam;
+    ModuleAnalysisManager mam;
+    PassBuilder pb;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    FunctionPassManager fpm;
+    fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
+    fpm.addPass(EarlyCSEPass());
+    fpm.addPass(InstCombinePass());
+    fpm.addPass(SimplifyCFGPass());
+    std::vector<Function *> kernels;
+    for (Function &f : m)
+        if (!f.isDeclaration() && f.getCallingConv() == CallingConv::AMDGPU_KERNEL)
+            kernels.push_back(&f);
+    for (Function *k : kernels)
+        for (int round = 0; round < 16; round++)
+        {
+            std::vector<CallBase *> calls;
+            for (Instruction &i : instructions(*k))
+                if (auto *cb = dyn_cast<CallBase>(&i))
+                    if (Function *callee = cb->getCalledFunction();
+                        callee && callee != k && !callee->isDeclaration() && callee->hasFnAttribute(Attribute::AlwaysInline))
+                        calls.push_back(cb);
+            if (calls.empty())
+                break;
+            bool any = false;
+            for (CallBase *cb : calls)
+            {
+                InlineFunctionInfo ifi;
+                any |= InlineFunction(*cb, ifi).isSuccess();
+            }
+            if (!any)
+                break;
+            fam.invalidate(*k, PreservedAnalyses::none());
+            fpm.run(*k, fam);
+        }
+    GlobalDCEPass().run(m, mam);
+}
+
 void runCleanup(Module &m, bool inlineAll, bool inferAddressSpaces)
 {
+    if (inlineAll)
+        topDownInline(m);
     LoopAnalysisManager lam;
     FunctionAnalysisManager fam;
     CGSCCAnalysisManager cgam;

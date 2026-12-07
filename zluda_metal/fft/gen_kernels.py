@@ -29,6 +29,8 @@ that and the user's layout. src/fft.rs launches them.
   gen_kernels.py > kernels.mlir   (build.sh runs it)
 """
 import math
+import os
+import re
 
 
 TYPES = {"s": "f32", "d": "f64"}
@@ -1068,6 +1070,11 @@ def scatter(p, t):
         "      %c2 = arith.constant 2 : i32\n", "      %c2 = arith.constant 2 : i32\n      %true = arith.constant true\n", 1)
 
 
+# f64: math.fma as mulf + addf (each a soft-float operation; the fma's 106-bit product and variable addend cost
+# more than the two)
+FMA64 = re.compile(r"^( *)(%[\w.]+) = math.fma (%[\w.#]+), (%[\w.#]+), (%[\w.#]+) : f64$", re.M)
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
@@ -1093,7 +1100,10 @@ def main():
         out.append(smix(p, t, (2, 3, 4, 5), "5"))
         out.append(bluestein(p, t))
     out.append(ftr())
-    print("".join(out))
+    src = "".join(out)
+    if os.environ.get("ZLUDA_FFT_GEN_F64_FMA") != "1":
+        src = FMA64.sub(r"\1\2_fm = arith.mulf \3, \4 : f64\n\1\2 = arith.addf \2_fm, \5 : f64", src)
+    print(src)
 
 
 main()

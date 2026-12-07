@@ -242,6 +242,61 @@ def log64t(x, o):
     return "".join(w)
 
 
+def exp64t(x, o):
+    """%o = exp(%x) for an f64 through the host's table %ltab[65664 + j] = 2^(j / 8192) (src/rand.rs log_table):
+    n = round(x 8192 / ln2) (by adding 1.5 2^52), x = n ln2 / 8192 + r (ln2 / 8192 in two parts, the first of 29
+    bits: n times it exact), |r| < 4.3e-5, exp x = 2^(n >> 13) T[n & 8191] (1 + r + r^2 / 2 + r^3 / 6) (truncation
+    < 2e-19), the power of two added to the exponent field; |x| >= 700 (and NaN) math.exp's, in a branch of their own
+    (math.exp's general expansion: lognormal_d 1047.9 -> 569.9 us)"""
+    return """        %{o}_xb = arith.bitcast {x} : f64 to i64
+        %{o}_am = arith.constant 9223372036854775807 : i64
+        %{o}_ax = arith.andi %{o}_xb, %{o}_am : i64
+        %{o}_lim = arith.constant 4649368480934526976 : i64
+        %{o}_ok = arith.cmpi ult, %{o}_ax, %{o}_lim : i64
+        %{o} = scf.if %{o}_ok -> (f64) {{
+          %{o}_il = arith.constant 11818.557774962388 : f64
+          %{o}_sh = arith.constant 6755399441055744.0 : f64
+          %{o}_t0 = arith.mulf {x}, %{o}_il : f64
+          %{o}_kd = arith.addf %{o}_t0, %{o}_sh : f64
+          %{o}_kb = arith.bitcast %{o}_kd : f64 to i64
+          %{o}_sb = arith.constant 4843621399236968448 : i64
+          %{o}_ni = arith.subi %{o}_kb, %{o}_sb : i64
+          %{o}_nd = arith.subf %{o}_kd, %{o}_sh : f64
+          %{o}_l1 = arith.constant 8.461269271720084e-05 : f64
+          %{o}_l2 = arith.constant 2.2224560528615066e-13 : f64
+          %{o}_a1 = arith.mulf %{o}_nd, %{o}_l1 : f64
+          %{o}_r0 = arith.subf {x}, %{o}_a1 : f64
+          %{o}_a2 = arith.mulf %{o}_nd, %{o}_l2 : f64
+          %{o}_r = arith.subf %{o}_r0, %{o}_a2 : f64
+          %{o}_r2 = arith.mulf %{o}_r, %{o}_r : f64
+          %{o}_c6 = arith.constant {c6!r} : f64
+          %{o}_q0 = arith.mulf %{o}_r, %{o}_c6 : f64
+          %{o}_q = arith.addf %{o}_q0, %halfd : f64
+          %{o}_rq = arith.mulf %{o}_r2, %{o}_q : f64
+          %{o}_t = arith.addf %{o}_rq, %{o}_r : f64
+          %{o}_jm = arith.constant 8191 : i64
+          %{o}_j = arith.andi %{o}_ni, %{o}_jm : i64
+          %{o}_c13 = arith.constant 13 : i64
+          %{o}_k = arith.shrsi %{o}_ni, %{o}_c13 : i64
+          %{o}_tb = arith.constant 65664 : i64
+          %{o}_ti = arith.addi %{o}_j, %{o}_tb : i64
+          %{o}_tx = arith.index_cast %{o}_ti : i64 to index
+          %{o}_T = memref.load %ltab[%{o}_tx] : memref<?xf64, 1>
+          %{o}_Tt = arith.mulf %{o}_T, %{o}_t : f64
+          %{o}_p = arith.addf %{o}_T, %{o}_Tt : f64
+          %{o}_pb = arith.bitcast %{o}_p : f64 to i64
+          %{o}_c52 = arith.constant 52 : i64
+          %{o}_ks = arith.shli %{o}_k, %{o}_c52 : i64
+          %{o}_rb = arith.addi %{o}_pb, %{o}_ks : i64
+          %{o}_res = arith.bitcast %{o}_rb : i64 to f64
+          scf.yield %{o}_res : f64
+        }} else {{
+          %{o}_e = math.exp {x} : f64
+          scf.yield %{o}_e : f64
+        }}
+""".format(x=x, o=o, c6=1.0 / 6)
+
+
 def box_muller64(u, vs, a, b):
     """%a, %b = two f64 normals of %u (in (0, 1]) and the uniform (vs + 1) 2^-53 (vs: its 53-bit integer m - 1): the
     angle 2 pi m 2^-53 split exactly in integers into the nearest of 16384 table angles 2 pi j / 16384 and a
@@ -319,6 +374,9 @@ def dist(t, names, mode):
             w.append("        %{n}_sm = arith.mulf %{n}_z, %sd : f64\n        %{n}_sz = arith.addf %{n}_sm, %mean : f64\n".format(n=nm))
         else:
             w.append("        %{n}_sz = math.fma %{n}_z, %sd, %mean : {t}\n".format(n=nm, t=t))
+        if mode == 2 and t == "f64":
+            w.append(exp64t("%" + nm + "_sz", nm + "_o"))
+            continue
         w.append(("        %{n}_o = math.exp %{n}_sz : {t}\n" if mode == 2 else
                   "        %{n}_o = arith.addf %{n}_sz, %zero : {t}\n").format(n=nm, t=t))
     return "".join(w)

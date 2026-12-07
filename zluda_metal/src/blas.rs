@@ -837,7 +837,9 @@ unsafe fn expand<T: Elem>(rows: i32, cols: i32, mode: i32, a: u64, lda: i32, kl:
     let t = Tmp::new(elems(rows, cols)? as u64 * std::mem::size_of::<T>() as u64)?;
     // full storage: the dedicated kernel without geam's band / packed / general index work (ZLUDA_BLAS_EXPFULL=0
     // disables)
-    if mode & 3 == G_FULL && rows == cols && rows > 0 && std::env::var("ZLUDA_BLAS_EXPFULL").as_deref() != Ok("0") {
+    // (packed too: spmv / tpmv 1024 66.4 / 67.5 us with geam's expansion; ZLUDA_BLAS_EXPPACKED=0 disables)
+    let kind_ok = mode & 3 == G_FULL || (mode & 3 == G_PACKED && std::env::var("ZLUDA_BLAS_EXPPACKED").as_deref() != Ok("0"));
+    if kind_ok && rows == cols && rows > 0 && std::env::var("ZLUDA_BLAS_EXPFULL").as_deref() != Ok("0") {
         let gy = ((rows as u32).div_ceil(4)).clamp(1, 1024);
         launch(&format!("{}expfull", T::P), [(rows as u32).div_ceil(64), gy, 1], [64, 4, 1], &[
             i32v(rows), i32v(mode), Arg::Addr(a), i32v(lda), Arg::Addr(t.0),

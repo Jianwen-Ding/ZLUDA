@@ -1775,7 +1775,8 @@ def lt_epilogue(t):
 def expfull(p, t):
     """{p}expfull: the n x n dense copy (ld n) of a full-storage structured A (lda), mode bits as geam's: 4 symmetric
     (the other triangle mirrored), else triangular (the other triangle zero; 32 unit diagonal, not read); 16 upper.
-    The general geam's band / packed / general index work left out (1024^2: 47-49 -> 27 us)"""
+    Kind 3 (mode & 3): packed storage instead (lda unused). The general geam's band / general index work left out
+    (1024^2: 47-49 -> 27 us)"""
     return """    gpu.func @{p}expfull(%n: i32, %mode: i32, %a: memref<?x{t}, 1>, %lda: i32, %c: memref<?x{t}, 1>) kernel {{
 {g2d}      %true = arith.constant true
       %c0 = arith.constant 0 : i32
@@ -1790,6 +1791,10 @@ def expfull(p, t):
       %up = arith.cmpi ne, %b16, %c0 : i32
       %b32 = arith.andi %mode, %m32 : i32
       %unit = arith.cmpi ne, %b32, %c0 : i32
+      %one_i = arith.constant 1 : i32
+      %m3 = arith.constant 3 : i32
+      %kind = arith.andi %mode, %m3 : i32
+      %pk = arith.cmpi eq, %kind, %m3 : i32
       %inm = arith.cmpi slt, %i, %n : i32
       scf.if %inm {{
         scf.for %j = %j0 to %n step %js : i32 {{
@@ -1805,7 +1810,17 @@ def expfull(p, t):
             %si = arith.select %intri, %i, %j : i32
             %sj = arith.select %intri, %j, %i : i32
             %o0 = arith.muli %sj, %lda : i32
-            %o1 = arith.addi %o0, %si : i32
+            %o1f = arith.addi %o0, %si : i32
+            // packed: upper si + sj (sj + 1) / 2, lower si + sj (2 n - sj - 1) / 2
+            %sj1 = arith.addi %sj, %one_i : i32
+            %n2 = arith.addi %n, %n : i32
+            %n2s = arith.subi %n2, %sj : i32
+            %n2s1 = arith.subi %n2s, %one_i : i32
+            %pf = arith.select %up, %sj1, %n2s1 : i32
+            %pm = arith.muli %sj, %pf : i32
+            %ph = arith.shrsi %pm, %one_i : i32
+            %o1p = arith.addi %si, %ph : i32
+            %o1 = arith.select %pk, %o1p, %o1f : i32
             %oi = arith.index_cast %o1 : i32 to index
             %lv = memref.load %a[%oi] : memref<?x{t}, 1>
             scf.yield %lv : {t}

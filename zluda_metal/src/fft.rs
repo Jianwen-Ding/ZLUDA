@@ -848,9 +848,11 @@ unsafe fn run_pass_v(pre: &str, double: bool, q: &Pass, total: i64, cur: u64, ds
     if r == -3 {
         let nt = total / n;
         // contiguous short transforms: C per workgroup (a power of two dividing the count; C n within the buffer
-        // about ZLUDA_FFT_MIX_CT (128) threads): 75 x 256 22.3 -> 11.0 us, 12 x 1024 37.5 -> 8.4)
+        // about ZLUDA_FFT_MIX_CT (512) threads): 75 x 256 22.3 -> 11.0 us, 12 x 1024 37.5 -> 8.4)
         let rmin0 = (0..(ns >> 32)).map(|i| (ns >> (5 * i)) & 31).min().unwrap_or(2);
-        let ct = env_i64("ZLUDA_FFT_MIX_CT", 128);
+        // (512, one transform above 512 points: 360 x 256 31.8 -> 20.3 us, 120 x 512 27.3 -> 14.9, 100 x 1024
+        // 28.7 -> 19.6; 1000 and 768 points slower at two per workgroup, 16.4 -> 19.4 and 16.0 -> 18.7)
+        let ct = env_i64("ZLUDA_FFT_MIX_CT", if n > 512 { 1 } else { 512 });
         let cap = if s == 1 { ((small_max(double) / 2) / n).min(ct * rmin0 / n).max(1) } else { 1 };
         let cap = env_i64("ZLUDA_FFT_MIX_C", cap).max(1);
         let c = pow2_floor(cap.min(nt & -nt));

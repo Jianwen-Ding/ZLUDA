@@ -19,6 +19,8 @@ Conventions (src/blas.rs launches them):
 
   gen_kernels.py > kernels.mlir   (build.sh runs it)
 """
+import os
+import re
 
 TYPES = {"s": "f32", "d": "f64"}
 
@@ -2032,6 +2034,11 @@ def expfull(p, t):
 """.format(p=p, t=t, g2d=g2d())
 
 
+# f64: math.fma as mulf + addf (each a soft-float operation; the fma's 106-bit product and variable addend cost
+# more than the two)
+FMA64 = re.compile(r"^( *)(%[\w.]+) = math.fma (%[\w.#]+), (%[\w.#]+), (%[\w.#]+) : f64$", re.M)
+
+
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
@@ -2069,7 +2076,10 @@ def main():
     for t in ("f32", "f64", "f16", "bf16"):
         out.append(lt_epilogue(t))
     out.append(ftr())
-    print("".join(out))
+    src = "".join(out)
+    if os.environ.get("ZLUDA_BLAS_GEN_F64_FMA") != "1":
+        src = FMA64.sub(r"\1\2_fm = arith.mulf \3, \4 : f64\n\1\2 = arith.addf \2_fm, \5 : f64", src)
+    print(src)
 
 
 main()

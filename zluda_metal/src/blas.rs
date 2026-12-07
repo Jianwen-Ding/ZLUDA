@@ -1297,14 +1297,16 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     let name = format!("{}gemm", T::P);
     let nblk = (n + NB - 1) / NB;
     let x = el(x, xo as i64);
-    // Many column vectors (f32): the diagonal blocks inverted up front by one batched solve against identities, so
-    // each block step is a GEMM (Y_q = alpha_q inv(M_qq) X_q into a scratch, then the right-looking update) instead
+    // Many column vectors (f32, from 16: 512 x 16 528.1 -> 163.5 us): the diagonal blocks inverted up front by one
+    // batched solve against identities, so each block step is a GEMM (Y_q = alpha_q inv(M_qq) X_q into a scratch, then the right-looking update) instead
     // of a sequential solve; Y copied back at the end (ZLUDA_BLAS_TRSM_INV=0 disables)
     // (row vectors, right-side solves, the same with X^T: Y^T_q = X^T_q inv(M_qq)^T)
     let colv = xi == 1;
-    // (one vector, any increment: the same with GEMVs; ZLUDA_BLAS_TRSV_INV=0 disables)
-    let one_v = nvec == 1 && std::env::var("ZLUDA_BLAS_TRSV_INV").as_deref() != Ok("0");
-    if ((((colv || xb == 1) && nvec >= 32) && T::P == "s") || one_v) && std::env::var("ZLUDA_BLAS_TRSM_INV").as_deref() != Ok("0") {
+    // (a few vectors, any layout: batched GEMVs; f32 below 16 vectors, where the GEMMs are slower, f64 up to 16:
+    // trsm 512 x 4 s 709.3 -> 154.7 us, d 1470.7 -> 350.7; ZLUDA_BLAS_TRSV_INV=0 disables)
+    let gv = if T::P == "s" { 15 } else { 16 };
+    let one_v = nvec <= gv && std::env::var("ZLUDA_BLAS_TRSV_INV").as_deref() != Ok("0");
+    if ((((colv || xb == 1) && nvec >= 16) && T::P == "s") || one_v) && std::env::var("ZLUDA_BLAS_TRSM_INV").as_deref() != Ok("0") {
         let (nfull, tail) = (n / NB, n % NB);
         let nslot = nfull + (tail > 0) as i32;
         let sw = NB as i64 * NB as i64;
@@ -1337,10 +1339,12 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
             let m1 = T::from_f64(-1.0).bytes();
             if one_v {
                 // y_q = alpha_q inv(M_qq) x_q; x_r = alpha_q x_r - M(r, q) y_q
+                // (a few vectors: batched GEMVs, vector v at x + v xb, Y n x nvec ld n)
                 let yq = el(y.0, b0 as i64);
-                gemv_launch(kb, kb, al, wq, 1, NB, 0, el(x, b0 as i64 * xi as i64), xi, 0, T::default(), yq, 1, 0, 1)?;
+                gemv_launch(kb, kb, al, wq, 1, NB, 0, el(x, b0 as i64 * xi as i64), xi, xb as i64, T::default(), yq, 1, n as i64, nvec)?;
                 if r1 > r0 {
-                    gemv_launch(r1 - r0, kb, T::from_f64(-1.0), mblk, rs, cs, 0, yq, 1, 0, al, el(x, r0 as i64 * xi as i64), xi, 0, 1)?;
+                    gemv_launch(r1 - r0, kb, T::from_f64(-1.0), mblk, rs, cs, 0, yq, 1, n as i64, al, el(x, r0 as i64 * xi as i64), xi,
+                                xb as i64, nvec)?;
                 }
             } else if colv {
                 // Y (n x nvec, ld n)
@@ -1362,7 +1366,9 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
                 }
             }
         }
-        return if colv && !one_v {
+        return if one_v {
+            geam_launch::<T>(n, nvec, 0, one, y.0, 0, 1, n, 0, 0, T::default(), y.0, 0, 0, 0, x, 0, xi, xb)
+        } else if colv {
             geam_launch::<T>(n, nvec, 0, one, y.0, 0, 1, n, 0, 0, T::default(), y.0, 0, 0, 0, x, 0, 1, xb)
         } else {
             geam_launch::<T>(nvec, n, 0, one, y.0, 0, 1, nvec, 0, 0, T::default(), y.0, 0, 0, 0, x, 0, 1, xi)

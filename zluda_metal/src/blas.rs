@@ -1304,7 +1304,7 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     let colv = xi == 1;
     // (one vector, any increment: the same with GEMVs; ZLUDA_BLAS_TRSV_INV=0 disables)
     let one_v = nvec == 1 && std::env::var("ZLUDA_BLAS_TRSV_INV").as_deref() != Ok("0");
-    if (((colv || xb == 1) && nvec >= 32) || one_v) && T::P == "s" && std::env::var("ZLUDA_BLAS_TRSM_INV").as_deref() != Ok("0") {
+    if ((((colv || xb == 1) && nvec >= 32) && T::P == "s") || one_v) && std::env::var("ZLUDA_BLAS_TRSM_INV").as_deref() != Ok("0") {
         let (nfull, tail) = (n / NB, n % NB);
         let nslot = nfull + (tail > 0) as i32;
         let sw = NB as i64 * NB as i64;

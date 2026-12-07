@@ -1132,7 +1132,10 @@ unsafe fn gemv_launch_tri<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32,
     let (xo, xi) = vec_of(cols, incx);
     let (yo, yi) = vec_of(rows, incy);
     // a SIMD group per row where rows are contiguous or few, else 32 rows (lanes) by 8 column groups per block
-    let (name, grid, block) = if cs == 1 || rows < 64 || std::env::var_os("ZLUDA_BLAS_GEMV_T").is_some() {
+    // (few short rows go to gemv_t, unless short columns over many batches fill the GPU with gemv_n blocks:
+    // 16 x 16 x 8192 89.6 -> 45.8 us, but 32 x 512 x 256 51.2 -> 68.6 stays)
+    let small_n = cols < 128 && (rows as i64 + 31) / 32 * batch as i64 >= 64;
+    let (name, grid, block) = if cs == 1 || (rows < 64 && !small_n) || std::env::var_os("ZLUDA_BLAS_GEMV_T").is_some() {
         ("gemv_t", [(rows as u32).div_ceil(8).min(8192), batch as u32, 1], [256, 1, 1])
     } else {
         (if tri == 0 { "gemv_n" } else { "gemv_ntri" }, [(rows as u32).div_ceil(32).min(4096), batch as u32, 1], [32, match gemv_groups() { 0 => gemv_dy::<T>(rows, cols, batch), g => g }, 1])

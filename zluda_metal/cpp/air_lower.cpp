@@ -514,7 +514,9 @@ static void canonicalizeFoldedNaNs(Module &m)
 // (cvt.inc cvt_fast: cvt.f32.f16, cvt.rn.f16.f32), is then the same value, and as a select of a constant it hides
 // the conversion from the backend's analysis: an fma of a converted half kept a compare-select for each operand.
 // The select is dropped where its condition is x's NaN test, or the NaN test of the conversion's operand (a
-// conversion's result is NaN exactly where its operand is). (ZLUDA_AIR_KEEP_CVT_NAN=1 keeps them.)
+// conversion's result is NaN exactly where its operand is). Fast mode drops them too: its NaN results keep the
+// hardware's bit patterns (compile.rs FpMode), so the select only costs a compare-select per converted value.
+// (ZLUDA_AIR_KEEP_CVT_NAN=1 keeps them.)
 static void dropBackendCanonicalNaNs(Module &m)
 {
     if (getenv("ZLUDA_AIR_KEEP_CVT_NAN"))
@@ -3928,7 +3930,7 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     }
     lap("pointer-recovery");
     canonicalizeFoldedNaNs(m);
-    if (g_portable_air && !g_fp_fast)
+    if (g_portable_air)
         dropBackendCanonicalNaNs(m);
     if (getenv("ZLUDA_AIR_DEBUG_RECOVERED"))
         m.print(errs(), nullptr);

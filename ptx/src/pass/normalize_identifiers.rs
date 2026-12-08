@@ -37,26 +37,14 @@ fn run_method<'input, 'b>(
     let name = resolver.add_or_get_in_current_scope_untyped(method.func_directive.name.text())?;
     resolver.start_scope();
     let (return_arguments, input_arguments) = run_function_decl(resolver, method.func_directive)?;
-    resolver.implicit_registers = Some((resolver.scopes.len() - 1, Vec::new()));
     let body = method
         .body
         .map(|statements| {
-            let mut body = Vec::with_capacity(statements.len());
-            run_statements(resolver, &mut body, statements)?;
-            let implicit = resolver
-                .implicit_registers
-                .as_mut()
-                .map(|(_, registers)| std::mem::take(registers))
-                .unwrap_or_default();
-            let mut result = implicit
-                .into_iter()
-                .map(Statement::Variable)
-                .collect::<Vec<_>>();
-            result.extend(body);
+            let mut result = Vec::with_capacity(statements.len());
+            run_statements(resolver, &mut result, statements)?;
             Ok::<_, TranslateError>(result)
         })
         .transpose()?;
-    resolver.implicit_registers = None;
     resolver.end_scope();
     Ok(Function {
         return_arguments,
@@ -156,7 +144,6 @@ fn run_statements<'input, 'b>(
                 run_statements(resolver, result, block)?;
                 resolver.end_scope();
             }
-            ast::Statement::Loc(loc) => result.push(Statement::Loc(loc)),
         }
     }
     Ok(())
@@ -164,82 +151,67 @@ fn run_statements<'input, 'b>(
 
 fn run_instruction<'input, 'b>(
     resolver: &mut ScopedResolver<'input, 'b>,
-    mut instruction: ast::Instruction<ast::ParsedOperand<&'input str>>,
+    instruction: ast::Instruction<ast::ParsedOperand<&'input str>>,
 ) -> Result<ast::Instruction<ast::ParsedOperand<SpirvWord>>, TranslateError> {
-    // The optional operand of cp.async after cp-size is src-size or, for a
-    // predicate, ignore-src
-    if let ast::Instruction::CpAsync {
-        data,
-        arguments:
-            ast::CpAsyncArgs {
-                src_size: Some(ast::ParsedOperand::Reg(name)),
-                ..
-            },
-    } = &mut instruction
-    {
-        data.ignore_src = matches!(
-            resolver.get_type(name),
-            Some(ast::Type::Scalar(ast::ScalarType::Pred))
-        );
+    ast::visit_map(instruction, &mut ResolveOperands(resolver))
+}
+
+/// Resolves operand names. `%tid.x` where a scalar register named `%tid` shadows the special
+/// register (PTX-formalization's tests declare `.reg .b32 %tid`) names the special register.
+struct ResolveOperands<'r, 'input, 'b>(&'r mut ScopedResolver<'input, 'b>);
+
+impl<'r, 'input, 'b> ResolveOperands<'r, 'input, 'b> {
+    fn shadowed_sreg(&self, name: &str) -> Option<SpirvWord> {
+        if self.0.scopes.len() < 2 {
+            return None;
+        }
+        let inner = self
+            .0
+            .scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.name_to_ident.get(name).map(|id| (scope, *id)))?;
+        let outer = *self.0.scopes[0].name_to_ident.get(name)?;
+        if inner.1 == outer {
+            return None;
+        }
+        let inner_type = &inner.0.ident_map.get(&inner.1)?.type_space;
+        let outer_type = &self.0.scopes[0].ident_map.get(&outer)?.type_space;
+        match (inner_type, outer_type) {
+            (Some((ast::Type::Scalar(_), _)), Some((ast::Type::Vector(..), _))) => Some(outer),
+            _ => None,
+        }
     }
-    ast::visit_map(instruction, &mut Normalize { resolver })
 }
 
-struct Normalize<'a, 'input, 'b> {
-    resolver: &'a mut ScopedResolver<'input, 'b>,
-}
-
-impl<'a, 'input, 'b>
-    ast::VisitorMap<ast::ParsedOperand<&'input str>, ast::ParsedOperand<SpirvWord>, TranslateError>
-    for Normalize<'a, 'input, 'b>
+impl<'r, 'input, 'b> ast::VisitorMap<ast::ParsedOperand<&'input str>, ast::ParsedOperand<SpirvWord>, TranslateError>
+    for ResolveOperands<'r, 'input, 'b>
 {
     fn visit(
         &mut self,
-        operand: ast::ParsedOperand<&'input str>,
+        args: ast::ParsedOperand<&'input str>,
         type_space: Option<(&ast::Type, ast::StateSpace)>,
         is_dst: bool,
         relaxed_type_check: bool,
     ) -> Result<ast::ParsedOperand<SpirvWord>, TranslateError> {
-        match operand {
-            // A register may shadow a special register that is still used
-            // as a vector: `.reg .b32 %tid; mov.u32 %tid, %tid.x;`
-            ast::ParsedOperand::VecMember(name, index) => Ok(ast::ParsedOperand::VecMember(
-                self.resolver.get_vector(name)?,
-                index,
-            )),
-            operand => {
-                // The elements of a vector operand ({%a, %b}) have the scalar
-                // type of the vector
-                let element_type = match (&operand, type_space) {
-                    (ast::ParsedOperand::VecPack(_), Some((ast::Type::Vector(_, scalar), space))) => {
-                        Some((ast::Type::Scalar(*scalar), space))
-                    }
-                    _ => None,
-                };
-                let resolver = &mut *self.resolver;
-                (&mut |name: &'input str, type_space: Option<(&ast::Type, ast::StateSpace)>, _, _| {
-                    match &element_type {
-                        Some((type_, space)) => resolver.get_or_declare(name, Some((type_, *space))),
-                        None => resolver.get_or_declare(name, type_space),
-                    }
-                })
-                    .visit(operand, type_space, is_dst, relaxed_type_check)
+        if let ast::ParsedOperand::VecMember(name, index) = args {
+            if let Some(sreg) = self.shadowed_sreg(name) {
+                return Ok(ast::ParsedOperand::VecMember(sreg, index));
             }
         }
+        let resolver = &mut *self.0;
+        let mut f = |name: &'input str, _: Option<(&ast::Type, ast::StateSpace)>, _, _| resolver.get(name);
+        ast::VisitorMap::visit(&mut f, args, type_space, is_dst, relaxed_type_check)
     }
 
     fn visit_ident(
         &mut self,
-        name: &'input str,
-        type_space: Option<(&ast::Type, ast::StateSpace)>,
-        _: bool,
-        _: bool,
+        args: &'input str,
+        _type_space: Option<(&ast::Type, ast::StateSpace)>,
+        _is_dst: bool,
+        _relaxed_type_check: bool,
     ) -> Result<SpirvWord, TranslateError> {
-        // the return values a call leaves out (see `call` in ptx_parser)
-        if name.starts_with("%__discarded_return") {
-            return self.resolver.get_or_declare(name, type_space);
-        }
-        self.resolver.get(&name)
+        self.0.get(args)
     }
 }
 
@@ -262,24 +234,6 @@ fn run_multivariable<'input, 'b>(
                     info: run_variable_info(resolver, info.clone())?,
                     name: ident,
                 }));
-            }
-        }
-        ptx_parser::MultiVariable::NamedList { info, names } => {
-            for (name, count) in names {
-                let names = match count {
-                    Some(count) => (0..count)
-                        .map(|i| Cow::Owned(format!("{}{}", name, i)))
-                        .collect::<Vec<_>>(),
-                    None => vec![Cow::Borrowed(name)],
-                };
-                for name in names {
-                    let ident =
-                        resolver.add(name, Some((info.v_type.clone(), info.state_space)))?;
-                    result.push(Statement::Variable(ast::Variable {
-                        info: run_variable_info(resolver, info.clone())?,
-                        name: ident,
-                    }));
-                }
             }
         }
         ptx_parser::MultiVariable::Names { info, names } => {
@@ -308,14 +262,6 @@ fn run_array_init<'input, 'b>(
             ast::RegOrImmediate::SymOffset(name, off, mask) => {
                 Ok(ast::RegOrImmediate::SymOffset(resolver.get(name)?, *off, *mask))
             }
-            ast::RegOrImmediate::RegOffset(name, offset) => {
-                Ok(ast::RegOrImmediate::RegOffset(resolver.get(name)?, *offset))
-            }
-            ast::RegOrImmediate::MaskedAddress(name, offset, shift) => {
-                Ok(ast::RegOrImmediate::MaskedAddress(resolver.get(name)?, *offset, *shift))
-            }
-            // registers are not initializer values
-            ast::RegOrImmediate::VecMember(..) => Err(error_mismatched_type()),
         })
         .collect::<Result<Vec<_>, _>>()?)
 }

@@ -19,8 +19,9 @@ fn run_directive<'input>(
     Ok(match directive {
         var @ Directive2::Variable(..) => var,
         Directive2::Method(method) => {
-            // kernels too: `mov.u64 %rd, kernel` takes the address of the entry point
-            functions.insert(method.name);
+            if !method.is_kernel() {
+                functions.insert(method.name);
+            }
             Directive2::Method(run_method(functions, method)?)
         }
     })

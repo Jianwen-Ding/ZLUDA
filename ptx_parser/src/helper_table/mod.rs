@@ -236,15 +236,5 @@ pub(crate) fn lower<'i>(opcode: &str, ops: Vec<HOp<'i>>) -> R<'i> {
 /// does not match the ISA there): tried before the grammar (helpers::preempt_instruction).
 pub(crate) fn preempts(opcode: &str) -> bool {
     let (base, m) = split(opcode);
-    float::preempts(opcode, base, &m) || misc::preempts(opcode, base, &m) || NATIVE_ONLY.contains(&base)
+    float::preempts(opcode, base, &m) || misc::preempts(opcode, base, &m)
 }
-
-/// Instructions the native (AIR route) grammar parses that the Metal route has always lowered here: the
-/// helpers go first, the grammar still takes what they do not know.
-const NATIVE_ONLY: &[&str] = &[
-    "alloca", "applypriority", "clmad", "clusterlaunchcontrol", "cnot", "discard", "elect", "fence", "fns",
-    "getctarank", "isspacep", "ldu", "lop3", "mad24", "mapa", "mbarrier", "movmatrix", "prefetchu", "red",
-    "setmaxnreg", "slct", "stackrestore", "stacksave", "stmatrix", "szext", "testp", "vabsdiff", "vabsdiff2",
-    "vabsdiff4", "vadd", "vadd2", "vadd4", "vavrg2", "vavrg4", "vmad", "vmax", "vmax2", "vmax4", "vmin", "vmin2",
-    "vmin4", "vset", "vset2", "vset4", "vshl", "vshr", "vsub", "vsub2", "vsub4", "wgmma", "wmma", "xorsign",
-];

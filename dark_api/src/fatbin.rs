@@ -5,7 +5,6 @@ use flate2::read::ZlibDecoder;
 use std::io::{self, Read};
 use std::{borrow::Cow, ptr};
 
-#[derive(Debug)]
 pub enum ParseError {
     NullPointer(&'static str),
     UnexpectedBinaryField {
@@ -35,7 +34,6 @@ impl ParseError {
     }
 }
 
-#[derive(Debug)]
 pub enum FatbinError {
     ParseFailure(ParseError),
     Lz4DecompressionFailure,

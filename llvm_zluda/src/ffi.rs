@@ -46,16 +46,7 @@ extern "C" {
         B: LLVMBuilderRef,
         Ty: LLVMTypeRef,
         AddrSpace: u32,
-        Name: *const std::ffi::c_char,
-    ) -> LLVMValueRef;
-
-    pub fn LLVMZludaBuildArrayAlloca(
-        B: LLVMBuilderRef,
-        Ty: LLVMTypeRef,
-        AddrSpace: u32,
-        ArraySize: LLVMValueRef,
-        Align: u32,
-        Name: *const std::ffi::c_char,
+        Name: *const i8,
     ) -> LLVMValueRef;
 
     pub fn LLVMZludaBuildAtomicRMW(
@@ -63,7 +54,7 @@ extern "C" {
         op: LLVMZludaAtomicRMWBinOp,
         PTR: LLVMValueRef,
         Val: LLVMValueRef,
-        scope: *const std::ffi::c_char,
+        scope: *const i8,
         ordering: LLVMAtomicOrdering,
     ) -> LLVMValueRef;
 
@@ -72,7 +63,7 @@ extern "C" {
         Ptr: LLVMValueRef,
         Cmp: LLVMValueRef,
         New: LLVMValueRef,
-        scope: *const std::ffi::c_char,
+        scope: *const i8,
         SuccessOrdering: LLVMAtomicOrdering,
         FailureOrdering: LLVMAtomicOrdering,
     ) -> LLVMValueRef;
@@ -82,100 +73,26 @@ extern "C" {
     pub fn LLVMZludaBuildFence(
         B: LLVMBuilderRef,
         ordering: LLVMAtomicOrdering,
-        scope: *const std::ffi::c_char,
-        Name: *const std::ffi::c_char,
+        scope: *const i8,
+        Name: *const i8,
     ) -> LLVMValueRef;
 
     pub fn LLVMZludaSetAtomic(
         AtomicInst: LLVMValueRef,
         Ordering: LLVMAtomicOrdering,
-        SSID: *const std::ffi::c_char,
+        SSID: *const i8,
     );
 
-    #[cfg(feature = "amdgpu")]
     pub fn LLVMZludaLinkWithLLD(
         inputs: u32,
-        input_paths: *const *const std::ffi::c_char,
-        output_path: *const std::ffi::c_char,
-        error_message: *mut *mut std::ffi::c_char,
+        input_paths: *const *const i8,
+        output_path: *const i8,
+        error_message: *mut *mut i8,
     ) -> i32;
 
     pub fn LLVMZludaParseCommandLineOptions(
         argc: i32,
-        argv: *const *const std::ffi::c_char,
-        error_message: *mut *mut std::ffi::c_char,
+        argv: *const *const i8,
+        error_message: *mut *mut i8,
     ) -> bool;
-
-    pub fn LLVMZludaLinkUsedDefinitions(
-        dest: LLVMModuleRef,
-        data: *const std::ffi::c_char,
-        size: usize,
-        name: *const std::ffi::c_char,
-        error: *mut *mut std::ffi::c_char,
-    ) -> bool;
-
-    pub fn LLVMZludaUpgradeFunctionAttributes(module: LLVMModuleRef);
-
-    pub fn LLVMZludaAgxLowerAddressSpaces(module: LLVMModuleRef) -> bool;
-
-    pub fn LLVMZludaAgxCanonicalizeFoldedNaNs(module: LLVMModuleRef);
-
-    pub fn LLVMZludaAgxKeepGlobals(module: LLVMModuleRef);
-
-    /// The object of an assembly listing made by the target machine (see lib.cpp); 0 on success.
-    pub fn LLVMZludaAssembleObject(
-        tm: llvm_sys::target_machine::LLVMTargetMachineRef,
-        asm: *const std::ffi::c_char,
-        size: usize,
-        out: *mut llvm_sys::prelude::LLVMMemoryBufferRef,
-        error: *mut *mut std::ffi::c_char,
-    ) -> i32;
-
-    pub fn LLVMZludaAgxLowerClusters(module: LLVMModuleRef, error: *mut *mut std::ffi::c_char) -> i32;
-    pub fn LLVMZludaAgxSpillClusterShared(module: LLVMModuleRef, error: *mut *mut std::ffi::c_char) -> i32;
-
-    pub fn LLVMZludaAirInlineGlobalUsers(module: LLVMModuleRef) -> i32;
-    pub fn LLVMZludaAirSharedLayout(module: LLVMModuleRef) -> i32;
-    pub fn LLVMZludaAirDropPollBarriers(module: LLVMModuleRef);
-    pub fn LLVMZludaAirSharedLikeAgx(module: LLVMModuleRef) -> i32;
-    pub fn LLVMZludaAirAddress32Offsets(module: LLVMModuleRef) -> i32;
-    pub fn LLVMZludaAirTablesInGlobals(module: LLVMModuleRef, error: *mut *mut std::ffi::c_char) -> i32;
-    pub fn LLVMZludaSetAirPrimitives(air: i32);
-    pub fn LLVMZludaAirStaticRounding(module: LLVMModuleRef, strict: i32) -> i32;
-    pub fn LLVMZludaAirDropCompareFlushes(module: LLVMModuleRef) -> i32;
-    pub fn LLVMZludaAirDropMinMaxFixups(module: LLVMModuleRef, compares_flush: i32) -> i32;
-    pub fn LLVMZludaAirExpandDivisions(module: LLVMModuleRef) -> i32;
-    pub fn LLVMZludaAirCanonicalNaNs(module: LLVMModuleRef) -> i32;
-    pub fn LLVMZludaAirTextureSampleHint(module: LLVMModuleRef) -> i32;
-    pub fn LLVMZludaAirCompareFloatBits(module: LLVMModuleRef, functions: i32) -> i32;
-    pub fn LLVMZludaAirRangeReport(module: LLVMModuleRef) -> i32;
-    pub fn LLVMZludaAirKernelModule(module: LLVMModuleRef, name: *const std::ffi::c_char) -> LLVMModuleRef;
-    pub fn LLVMZludaPromoteDynamicPrivateLoads(module: LLVMModuleRef) -> i32;
-    pub fn LLVMZludaAirSaltKernels(module: LLVMModuleRef, length: u64);
-    pub fn LLVMZludaAirRemapAddressSpaces(module: LLVMModuleRef, error: *mut *mut std::ffi::c_char) -> i32;
-    pub fn LLVMZludaAirFunctionPointers(module: LLVMModuleRef, error: *mut *mut std::ffi::c_char) -> i32;
-    pub fn LLVMZludaAirGlobalsToBuffer(
-        module: LLVMModuleRef,
-        json: *mut *mut std::ffi::c_char,
-        error: *mut *mut std::ffi::c_char,
-    ) -> i32;
-}
-
-// The AGX target is not part of upstream LLVM, so llvm-sys has no bindings
-// for its initialization functions.
-#[cfg(feature = "agx")]
-extern "C" {
-    pub fn LLVMInitializeAGXTargetInfo();
-    pub fn LLVMInitializeAGXTarget();
-    pub fn LLVMInitializeAGXTargetMC();
-    pub fn LLVMInitializeAGXAsmPrinter();
-    pub fn LLVMInitializeAGXAsmParser();
-}
-
-// The AIR target (not upstream either), for the experimental PTX -> AIR -> AGX path.
-#[cfg(all(feature = "agx", zluda_air))]
-extern "C" {
-    pub fn LLVMInitializeAIRTargetInfo();
-    pub fn LLVMInitializeAIRTarget();
-    pub fn LLVMInitializeAIRTargetMC();
 }

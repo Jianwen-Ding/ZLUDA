@@ -87,24 +87,16 @@ fn insert_implicit_conversions_impl<'input>(
     let is_mov = matches!(stmt, ExpandedStatement::Instruction(ast::Instruction::Mov { .. }));
     let is_helper =
         is_mov || matches!(stmt, ExpandedStatement::Instruction(ast::Instruction::Helper { .. }));
-    // isspacep's address is 32-bit under .address_size 32 (widened where it is emitted)
-    let isspacep32 = is_32bit && matches!(stmt, ExpandedStatement::Instruction(ast::Instruction::Isspacep { .. }));
     let statement = stmt.visit_map::<SpirvWord, TranslateError>(
         &mut |operand,
               type_state: Option<(&ast::Type, ast::StateSpace)>,
-              is_dst: bool,
+              is_dst,
               relaxed_type_check| {
             let (instr_type, instruction_space) = match type_state {
                 None => return Ok(operand),
                 Some(t) => t,
             };
             let (operand_type, operand_space) = resolver.get_typed(operand)?;
-            if isspacep32
-                && !is_dst
-                && matches!(operand_type, ast::Type::Scalar(t) if t.size_of() == 4 && t.kind() != ast::ScalarKind::Float)
-            {
-                return Ok(operand);
-            }
             let conversion_fn = if relaxed_type_check {
                 if is_dst {
                     should_convert_relaxed_dst_wrapper
@@ -436,11 +428,6 @@ pub(crate) fn should_convert_relaxed_src_wrapper(
     (instruction_space, instruction_type): (ast::StateSpace, &ast::Type),
     _is_32bit: bool,
 ) -> Result<Option<ConversionKind>, TranslateError> {
-    // a .texref / .surfref / .samplerref variable where an instruction takes a handle (the AGX texture instructions
-    // read the handle out of it)
-    if matches!(operand_type, ast::Type::Texref) {
-        return Ok(None);
-    }
     if operand_space != instruction_space {
         return Err(error_mismatched_type());
     }

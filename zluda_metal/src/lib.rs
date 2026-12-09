@@ -7,6 +7,7 @@
 pub mod agx;
 pub mod blas;
 mod backend;
+mod remote;
 pub mod compile;
 pub mod cuda;
 pub mod device_rt;

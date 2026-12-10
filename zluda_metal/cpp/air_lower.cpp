@@ -261,6 +261,9 @@ static void clusterDimsOf(Function &f, unsigned d[3], bool *expl)
     *expl = true;
 }
 
+// the PTX program's own .shared variables (the others are the helper library's)
+static std::set<std::string> g_ptxShared;
+
 static void resolveCluster(Module &m)
 {
     LLVMContext &c = m.getContext();
@@ -317,6 +320,17 @@ static void resolveCluster(Module &m)
         block->setAlignment(Align(maxAlign));
         block->setMetadata("zluda.cluster", MDNode::get(c, {ConstantAsMetadata::get(ConstantInt::get(i32, stride)),
                                                            ConstantAsMetadata::get(ConstantInt::get(i32, C))}));
+        // the helper library's per-CTA variables in each copy (offset, bytes): zeroed at kernel entry
+        SmallVector<Metadata *, 8> helper;
+        for (size_t k = 0; k < vars.size(); k++)
+            if (!g_ptxShared.count(vars[k]->getName().str()))
+            {
+                helper.push_back(ConstantAsMetadata::get(ConstantInt::get(Type::getInt64Ty(c), offs[k])));
+                helper.push_back(ConstantAsMetadata::get(
+                    ConstantInt::get(Type::getInt64Ty(c), dl.getTypeAllocSize(vars[k]->getValueType()))));
+            }
+        if (!helper.empty())
+            block->setMetadata("zluda.helper", MDNode::get(c, helper));
         FunctionCallee tpos = m.getOrInsertFunction("__zluda_metal_thread_position_in_threadgroup", i32, i32);
         FunctionCallee tptg = m.getOrInsertFunction("__zluda_metal_threads_per_threadgroup", i32, i32);
         std::map<Function *, Value *> rankOf;
@@ -2049,11 +2063,12 @@ struct KernelInfo
     // Metal: the address of the per-CTA global memory in the parameters (perCtaBytes each), or UINT64_MAX
     uint64_t perCtaParamOffset = UINT64_MAX;
     uint64_t perCtaBytes = 0;
+    // .reqnctapercluster: the launch runs a cluster of C CTAs as one threadgroup (grid / dims, threadgroup z * C)
+    uint32_t cluster[3] = {1, 1, 1};
 };
 
 // names of the PTX module's .shared variables (before the helper library is linked): the static shared memory of
 // %total_smem_size counts these only
-static std::set<std::string> g_ptxShared;
 
 struct DeviceGlobal
 {
@@ -2413,7 +2428,14 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     w->addFnAttr(Attribute::NoUnwind);
     w->addFnAttr("frame-pointer", "none");
     if (body->hasFnAttribute("zluda-cluster-dims-agx"))
-        w->addFnAttr("agx-cluster-dims", body->getFnAttribute("zluda-cluster-dims-agx").getValueAsString());
+    {
+        StringRef dims = body->getFnAttribute("zluda-cluster-dims-agx").getValueAsString();
+        w->addFnAttr("agx-cluster-dims", dims);
+        SmallVector<StringRef, 3> parts;
+        dims.split(parts, ',');
+        for (unsigned d = 0; d < 3 && d < parts.size(); d++)
+            parts[d].trim().getAsInteger(10, info.cluster[d]);
+    }
     // .maxntid / .reqntid (the translator's "amdgpu-flat-work-group-size"="min,max"): the backend keeps the
     // kernel's registers within what max threads a threadgroup need (llvm/docs/AGXUsage.rst)
     if (body->hasFnAttribute("amdgpu-flat-work-group-size"))
@@ -2444,36 +2466,53 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     // at a barrier every thread reaches. The PTX program's own .shared variables stay undefined, as in CUDA.
     if (!g_portable_air && !getenv("ZLUDA_METAL_NO_TG_ZERO"))
     {
-        SmallVector<GlobalVariable *, 4> state;
+        // (every helper variable the module uses: helpers that are not inlined use state the body does not; in a
+        // cluster, the helper variables of each CTA's copy in __zluda_cta_shared)
+        struct Range
+        {
+            GlobalVariable *gv;
+            uint64_t offset, bytes;
+        };
+        SmallVector<Range, 4> state;
+        const DataLayout &sdl = m.getDataLayout();
         for (GlobalVariable &gv : m.globals())
-            if (gv.getAddressSpace() == air::Threadgroup && !isDynamicSharedGlobal(gv) &&
-                !g_ptxShared.count(gv.getName().str()) && gv.getName() != "__zluda_cta_shared")
-                for (User *u : gv.users())
-                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == body)
-                    {
-                        state.push_back(&gv);
-                        break;
-                    }
+        {
+            if (gv.getAddressSpace() != air::Threadgroup || isDynamicSharedGlobal(gv) || gv.use_empty())
+                continue;
+            if (gv.getName() == "__zluda_cta_shared")
+            {
+                MDNode *cl = gv.getMetadata("zluda.cluster"), *hm = gv.getMetadata("zluda.helper");
+                if (!cl || !hm)
+                    continue;
+                uint64_t stride = mdconst::extract<ConstantInt>(cl->getOperand(0))->getZExtValue();
+                uint64_t copies = mdconst::extract<ConstantInt>(cl->getOperand(1))->getZExtValue();
+                for (uint64_t r = 0; r < copies; r++)
+                    for (unsigned k = 0; k + 1 < hm->getNumOperands(); k += 2)
+                        state.push_back({&gv, r * stride + mdconst::extract<ConstantInt>(hm->getOperand(k))->getZExtValue(),
+                                         mdconst::extract<ConstantInt>(hm->getOperand(k + 1))->getZExtValue()});
+            }
+            else if (!g_ptxShared.count(gv.getName().str()))
+                state.push_back({&gv, 0, sdl.getTypeAllocSize(gv.getValueType())});
+        }
         if (!state.empty())
         {
-            const DataLayout &sdl = m.getDataLayout();
             Value *tid = w->getArg(1), *ntid = w->getArg(3);
             auto el = [&](Value *v, unsigned k) { return b.CreateExtractElement(v, (uint64_t)k); };
             Value *flat = b.CreateAdd(el(tid, 0), b.CreateMul(el(ntid, 0), b.CreateAdd(el(tid, 1), b.CreateMul(el(ntid, 1), el(tid, 2)))));
             Value *count = b.CreateMul(el(ntid, 0), b.CreateMul(el(ntid, 1), el(ntid, 2)));
-            for (GlobalVariable *gv : state)
+            for (const Range &rg : state)
             {
-                uint64_t bytes = sdl.getTypeAllocSize(gv->getValueType());
-                bool words = bytes % 4 == 0 && gv->getAlign().valueOrOne().value() >= 4;
+                bool words = rg.bytes % 4 == 0 && rg.offset % 4 == 0;
                 Type *et = words ? b.getInt32Ty() : b.getInt8Ty();
-                uint64_t n = words ? bytes / 4 : bytes;
+                uint64_t n = words ? rg.bytes / 4 : rg.bytes;
+                Value *base = b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), rg.gv, rg.offset);
                 BasicBlock *pre = b.GetInsertBlock();
                 BasicBlock *loop = BasicBlock::Create(c, "zero.tg", w), *next = BasicBlock::Create(c, "zero.tg.done", w);
                 b.CreateCondBr(b.CreateICmpULT(flat, b.getInt32((uint32_t)n)), loop, next);
                 b.SetInsertPoint(loop);
                 PHINode *i = b.CreatePHI(b.getInt32Ty(), 2);
                 i->addIncoming(flat, pre);
-                b.CreateStore(ConstantInt::get(et, 0), b.CreateGEP(et, gv, b.CreateZExt(i, b.getInt64Ty())));
+                b.CreateStore(ConstantInt::get(et, 0), b.CreateGEP(et, base, b.CreateZExt(i, b.getInt64Ty())));
                 Value *in = b.CreateAdd(i, count);
                 i->addIncoming(in, loop);
                 b.CreateCondBr(b.CreateICmpULT(in, b.getInt32((uint32_t)n)), loop, next);
@@ -4477,6 +4516,8 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
             k.dyn_smem_param_offset = kernels[i].dynSmemParamOffset;
             k.percta_param_offset = kernels[i].perCtaParamOffset;
             k.percta_bytes = kernels[i].perCtaBytes;
+            for (int d = 0; d < 3; d++)
+                k.cluster[d] = kernels[i].cluster[d];
             const std::string &bc = kernelAir[i];
             k.air_len = bc.size();
             k.air = (uint8_t *)malloc(bc.size());

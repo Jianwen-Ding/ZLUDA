@@ -32,6 +32,7 @@ pub struct ZludaAirKernel {
     pub dyn_smem_param_offset: u64,
     pub percta_param_offset: u64,
     pub percta_bytes: u64,
+    pub cluster: [u32; 3],
 }
 
 #[repr(C)]

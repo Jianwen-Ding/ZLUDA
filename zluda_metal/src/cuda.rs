@@ -990,7 +990,14 @@ pub(crate) unsafe fn prepare_launch(
         ));
     }
     if f.info.static_shared + shared_mem_bytes as u64 > g.device.max_threadgroup_memory {
-        return Err(CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES);
+        let cluster: u32 = f.info.cluster.iter().product();
+        return Err(report(
+            format!("{} bytes of shared memory{} exceed the device's {} bytes of threadgroup memory",
+                    f.info.static_shared + shared_mem_bytes as u64,
+                    if cluster > 1 { format!(" (the {cluster} CTAs of a cluster run as one threadgroup)") } else { String::new() },
+                    g.device.max_threadgroup_memory),
+            CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES,
+        ));
     }
     if f.kernel.agx().is_some() && occupancy::blocks_per_sm(f, threads as u32, shared_mem_bytes) == 0 {
         return Err(report(format!("a block of {threads} threads needs more registers than a core has"),
@@ -1064,6 +1071,31 @@ pub(crate) unsafe fn prepare_launch(
     Ok(KernelLaunch { f: func as usize, grid, block, shared: shared_mem_bytes, params })
 }
 
+/// The tensor-memory helpers' state in the per-CTA memory starts zeroed at every launch (their allocation table
+/// and locks; ptx/lib/metal_impl/tensor.inc: a 4 KiB page at TN_STATE_OFF in each TN_PERCTA region of a CTA's
+/// cluster). The rest of the region (wgmma scratch, tensor memory) is undefined at launch, as in CUDA. A kernel with
+/// wgmma alone has a scratch area only (not a multiple of TN_PERCTA).
+const TN_STATE_OFF: u64 = 1024 * 4 * 128;
+const TN_STATE_BYTES: u64 = 4096;
+const TN_PERCTA: u64 = TN_STATE_OFF + 4096 + 512 * 1024 * 4 + 512 * 256 * 4 + 256 * 512 * 4 + 8192 * 4;
+unsafe fn clear_percta_state(f: &Function, l: &KernelLaunch) {
+    let Some((off, bytes)) = f.info.percta else { return };
+    if bytes == 0 || bytes % TN_PERCTA != 0 {
+        return;
+    }
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&l.params[off as usize..off as usize + 8]);
+    let base = u64::from_ne_bytes(a);
+    let ctas: u64 = l.grid.iter().map(|&g| g as u64).product();
+    let Some((host, len)) = backend::host_pointer(base) else { return };
+    for region in 0..ctas * (bytes / TN_PERCTA) {
+        let at = region * TN_PERCTA + TN_STATE_OFF;
+        if at + TN_STATE_BYTES <= len {
+            ptr::write_bytes(host.add(at as usize), 0, TN_STATE_BYTES as usize);
+        }
+    }
+}
+
 /// Run a prepared launch on the device (in stream order, `cuda/stream.rs`): a fault of the kernel becomes the
 /// context's sticky error
 pub(crate) unsafe fn run_kernel(l: &KernelLaunch) -> CUresult {
@@ -1073,11 +1105,25 @@ pub(crate) unsafe fn run_kernel(l: &KernelLaunch) -> CUresult {
     } else {
         0
     };
+    // a kernel with .reqnctapercluster runs a cluster of C CTAs as one threadgroup: the grid divided by the cluster
+    // dims, the threadgroup's z (and its dynamic shared memory) multiplied by C (the AGX backend does it itself)
+    let (grid, block, dynamic_shared) = match f.info.cluster {
+        cd if cd.iter().product::<u32>() > 1 && f.kernel.agx().is_none() => {
+            if (0..3).any(|d| l.grid[d] % cd[d] != 0) {
+                return report(format!("grid {:?} is not a multiple of the cluster dims {:?}", l.grid, cd),
+                              CUDA_ERROR_INVALID_VALUE);
+            }
+            let n: u32 = cd.iter().product();
+            ([0, 1, 2].map(|d| l.grid[d] / cd[d]), [l.block[0], l.block[1], l.block[2] * n], dynamic_shared * n)
+        }
+        _ => (l.grid, l.block, dynamic_shared),
+    };
     let token = match crate::device_rt::before_launch(&f.devrt) {
         Ok(t) => t,
         Err(e) => return report(e, CUDA_ERROR_OUT_OF_MEMORY),
     };
-    let r = launch_result(f.kernel.launch(l.grid, l.block, &l.params, dynamic_shared));
+    clear_percta_state(f, l);
+    let r = launch_result(f.kernel.launch(grid, block, &l.params, dynamic_shared));
     crate::device_rt::after_launch(&f.devrt, token);
     check_fault_record(f.fault, &f.info.name);
     r
@@ -1174,8 +1220,8 @@ pub unsafe extern "system" fn cuLaunchKernelEx(
             }
             4 => {
                 let d = [a.value[0] as u32, (a.value[0] >> 32) as u32, a.value[1] as u32];
-                let own = (*(l.f as *const Function)).kernel.agx().and_then(|k| k.record().cluster);
-                if d.iter().product::<u32>() > 1 && own != Some(d) {
+                let own = (*(l.f as *const Function)).info.cluster;
+                if d.iter().product::<u32>() > 1 && own != d {
                     return report("launch-time thread block clusters are not supported".into(),
                                   CUDA_ERROR_NOT_SUPPORTED);
                 }

@@ -334,18 +334,28 @@ ZLUDA_AGX_AIR2AGX=../../llvm-project/build/bin/llvm-air2agx \
 
 ## Limitations / status
 
-* **Not yet validated on Apple hardware.** Everything above is tested on Linux
-  through the shim. The AIR follows the conventions observable in Metal
-  bitcode, but Apple's AIR reader may require an older bitcode flavour (Metal
-  toolchains historically consumed typed-pointer, LLVM-5-era bitcode, as the
-  open-source Metal.jl project handles with a bitcode downgrader), and the
-  `.metallib` header/tag values come from public reverse-engineering notes.
-  Expect that loading on a real device needs adjustments in `metallib.cpp`
-  and possibly a downgrade step after `air_lower.cpp`.
-* No fp64 (Metal has none): such kernels are rejected with a clear error.
-* Textures/surfaces, cooperative groups beyond warps and one-block grids, tensor core
-  (`mma`, `ldmatrix`) instructions and cubin/fatbin images are not supported;
-  modules must be loaded as PTX text.
+* **Apple hardware.** `ZLUDA_METAL_BACKEND=air` runs kernels on a real Apple GPU (tested on an M2 Max)
+  through an AIR execution service (`src/remote.rs`). Metal's AIR reader needs the bitcode flavour of the AIR
+  writer in our LLVM fork (`llc -march=air -air-output=air -air-prelowered`, found as `llc-air` on `PATH` or
+  through `ZLUDA_METAL_AIR_WRITER`), which also legalizes what Metal's compiler does not take: `switch`,
+  `fneg`, `freeze`, bfloat arithmetic (computed in float) and doubles. The end-to-end suite (`tests/e2e`)
+  passes on the GPU and on the Linux shim; the PTX conformance corpus has not yet been rerun in full on the GPU.
+* **Doubles** are emulated in software on Apple GPUs (the writer's soft-f64, bit-exact, `.rn/.rz/.rm/.rp`
+  included): correct but slow. The CUDA math library's single-precision functions do not use doubles
+  (`cudart/libdevice`, checked by `tests/float_only_check.sh`), except the Bessel, gamma, `erfinv`/`erfcinv`,
+  `erfcx` and `normcdf` families.
+* **64-bit atomics** (Metal's are 32-bit) take a lock from a 1024-entry table hashed by address: correct, not
+  lock-free, and not atomic with respect to 32-bit atomics on the same word.
+* **Threadgroup memory** is undefined at launch on Metal, as `.shared` is in CUDA. The helper library's own
+  state in it (mbarrier table, named barriers) is zeroed at kernel entry. `ZLUDA_SW_POISON_TG=1` makes the shim
+  fill threadgroup memory with garbage, to catch kernels that rely on zeroed shared memory before they reach a GPU.
+* **mbarrier** `try_wait` gives up (returns false, which PTX allows) after 4096 polls without any mbarrier
+  progress, so a kernel waiting on a phase that never completes ends instead of hanging the GPU.
+* **Matrix instructions** (`mma`, `ldmatrix`, `wgmma`, `tcgen05`) are emulated by the helper library with exact
+  arithmetic, not mapped to Apple's SIMD-group matrix hardware yet: correct but slow. `wgmma`/`tcgen05` use
+  per-CTA global memory allocated by the launch (3.7 MB per CTA for tensor memory).
+* Textures and surfaces work through both the driver and the runtime API (sampled in software); cubin/fatbin
+  images are not supported: modules must be loaded as PTX text.
 * Kernels of different streams do not run concurrently (the device executes one kernel at a time).
 * AGX pipeline, texture code size: texture fetches are the helper library's software sampler
   (`ptx/lib/metal_impl/texture.inc`, the formalization's filtering computed in emulated binary64), inlined at
@@ -353,5 +363,5 @@ ZLUDA_AGX_AIR2AGX=../../llvm-project/build/bin/llvm-air2agx \
   `tex-mip.ptx`, 35 fetches in one kernel, becomes 7.4 MB of AGX IR and takes 10 s at -O3 (8.3 MB and 21 s before each fetch read its descriptor words once and each sample its level's first texel once, 10.8 MB and 24 s before its descriptor and texel reads stopped being volatile; 3.3 MB and 2.5 s in fast mode, whose sampler computes in binary32) (too large for
   `opt_check.py --per-pass`, which prints the module after every pass). Ways out: outlined sampler calls once
   leaf calls are validated on hardware, or a binary32 / hardware-sampler path for fast mode.
-* On the software device, warp-level operations inside divergent code where
-  only part of a SIMD group participates can deadlock.
+* The software device runs every thread on its own host thread: a SIMD-group operation completes once no lane
+  of the group is running, with the lanes waiting at the same call site (`linux_shim/sw_exec.cpp`).

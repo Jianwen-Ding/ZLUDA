@@ -43,6 +43,9 @@ typedef struct ZludaAirKernel
     // each CTA, CTA x + nx (y + ny z) first), or UINT64_MAX
     uint64_t percta_param_offset;
     uint64_t percta_bytes;
+    // .reqnctapercluster (1, 1, 1 without): a cluster of C CTAs runs as one threadgroup, the grid divided by these
+    // dims and the threadgroup's z multiplied by C
+    uint32_t cluster[3];
 } ZludaAirKernel;
 
 // A writable module-scope `.global` variable, emulated as a slice of a

@@ -12,7 +12,7 @@ pub(super) fn preempts(_opcode: &str, base: &str, m: &[&str]) -> bool {
         || matches!(base, "add" | "sub" | "min" | "max" | "neg" | "abs")
             && m.iter().any(|x| matches!(*x, "u8x4" | "s8x4" | "u16x2" | "s16x2"))
         || base == "dp4a" && m.len() == 2 && m[0] != m[1]
-        || (base == "bar" || base == "barrier") && m.contains(&"red")
+        || (base == "bar" || base == "barrier") && (m.contains(&"red") || m.contains(&"arrive"))
         || base == "mov" && (m.contains(&"v4") || m.contains(&"v2") || m == ["u32"] || m == ["b32"] || m == ["s32"])
 }
 
@@ -79,6 +79,17 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
                 .src(b.op.clone(), ScalarType::U32)
                 .src(o.op.clone(), ScalarType::S32)
                 .build()
+        }
+        "cnot" => {
+            // cnot.type d, a;  d = (a == 0) ? 1 : 0  (PTX ISA 9.7.9.5, .b16 .b32 .b64)
+            let [d, a] = ops else { return err("cnot operands") };
+            let (name, t) = match m {
+                ["b16"] => ("cnot_b16", ScalarType::B16),
+                ["b32"] => ("cnot_b32", ScalarType::B32),
+                ["b64"] => ("cnot_b64", ScalarType::B64),
+                _ => return err("cnot type"),
+            };
+            Call::new(name).dst(d.op.clone(), t).src(a.op.clone(), t).build()
         }
         "bmsk" => {
             let [d, a, b] = ops else { return err("bmsk operands") };
@@ -152,6 +163,11 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
                 .src(c.op.clone(), ScalarType::B64)
                 .imm(m.contains(&"hi") as u64)
                 .build()
+        }
+        "bar" | "barrier" if m.contains(&"arrive") => {
+            // bar{.cta}.arrive a, b;  barrier{.cta}.arrive{.aligned} a, b;  (the thread count is required)
+            let [a, b] = ops else { return err("bar.arrive operands") };
+            Call::new("nbar_arrive").src(a.op.clone(), ScalarType::U32).src(b.op.clone(), ScalarType::U32).build()
         }
         "bar" | "barrier" if m.contains(&"red") => {
             // bar{.cta}.red.popc{.aligned}.u32 d, a{, b}, {!}c;  bar{.cta}.red.op{.aligned}.pred p, a{, b}, {!}c;

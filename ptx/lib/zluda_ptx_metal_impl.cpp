@@ -65,6 +65,16 @@ extern "C"
     float __zluda_ieee_sqrt_f32(float);
     float __zluda_ieee_fma_f32(float, float, float);
 
+    // true when the target has no binary64 (the Metal path; the AGX path emulates it): air_lower.cpp replaces it with
+    // the constant before inlining, so a helper's binary64 branch below `if (__zluda_no_f64())` is removed
+    __attribute__((const)) bool __zluda_no_f64(void);
+    // true when the module has a bar.arrive (air_lower.cpp, like __zluda_no_f64): an arrival does not wait, so every
+    // CTA barrier of the module is the software one of metal_impl/warp.inc, whatever its thread count
+    __attribute__((const)) bool __zluda_bar_arrive(void);
+    // true when the SIMD groups of a threadgroup run concurrently (the Metal path: a waiting thread polls; the AGX
+    // model runs them one after the other up to a barrier, so a wait yields with threadgroup barriers there)
+    __attribute__((const)) bool __zluda_simd_concurrent(void);
+
     // Binary32 operations whose operands and results are never subnormal (proven, or checked exhaustively, by
     // the helper using them): every denormal mode gives the IEEE result, so air_lower.cpp
     // (lowerNoDenormalHelperCalls) emits the plain operation (llvm.sqrt for the root), rounding to nearest, without
@@ -137,7 +147,14 @@ extern "C"
     // ---------------------------------------------------------------------
     // Synchronization
     // ---------------------------------------------------------------------
-    void FUNC(bar_sync)(uint32_t) { air_wg_barrier(3, 1); }
+    void __zluda_ptx_impl_bar_sync_count(uint32_t id, uint32_t count);
+    void FUNC(bar_sync)(uint32_t id)
+    {
+        if (__zluda_bar_arrive())
+            __zluda_ptx_impl_bar_sync_count(id, 0);
+        else
+            air_wg_barrier(3, 1);
+    }
 
     static uint32_t ballot32(bool value) { return (uint32_t)air_simd_ballot(value); }
 

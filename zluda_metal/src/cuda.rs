@@ -37,6 +37,9 @@ pub type CUdevice = c_int;
 pub type CUdeviceptr = u64;
 
 pub use errors::*;
+// (for the integration tests: tests/pipeline.rs drives the driver API in-process)
+pub use context::{cuCtxCreate_v2, cuCtxDestroy_v2};
+pub use memory::{cuMemAlloc_v2, cuMemFree_v2, cuMemcpyDtoH_v2, cuMemcpyHtoD_v2};
 
 /// Compute capability reported to applications
 const CC_MAJOR: c_int = 8;

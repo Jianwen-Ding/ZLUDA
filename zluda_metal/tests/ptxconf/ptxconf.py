@@ -362,6 +362,40 @@ def ulps(g, w, ty):
     return abs(ordered(g) - ordered(w))
 
 
+def parse_expect_mods(mods):
+    """modifiers of .expect: .anynan, .tol ULP REL ABS (an element within ULP units in the last place of the
+    expected value, or within REL relative or ABS absolute error, matches)"""
+    anynan, tol = False, None
+    for mm in re.finditer(r"\.(anynan|tol)\b((?:\s+[\w.+-]+){0,3})", mods or ""):
+        if mm.group(1) == "anynan":
+            anynan = True
+        else:
+            u, r, a = (float(x) for x in mm.group(2).split())
+            tol = (u, r, a)
+    return anynan, tol
+
+
+def expect_ok(g, w, ty, anynan, tol):
+    if g == w:
+        return True
+    eb, mb = FMT[ty]
+    emask = ((1 << eb) - 1) << mb
+    isnan = lambda x: (x & emask) == emask and x & ((1 << mb) - 1)
+    if isnan(w):
+        return anynan and bool(isnan(g))
+    if tol is None or isnan(g):
+        return False
+    if (g & emask) == emask or (w & emask) == emask:  # infinities must match exactly
+        return False
+    u, r, a = tol
+    gf, wf = fval(g, ty), fval(w, ty)
+    bias = (1 << (eb - 1)) - 1
+    e = max(math.frexp(abs(wf))[1] - 1, 1 - bias) if wf else 1 - bias
+    ulp = 2.0 ** (e - mb)
+    # the expected value is the correctly rounded result: allow half an ulp for its own rounding
+    return abs(gf - wf) <= max(u * ulp, r * abs(wf), a) + 0.5 * ulp
+
+
 def run_program(path, lib):
     approx, approx_int = [], False
     text = open(path, errors="replace").read()
@@ -504,10 +538,12 @@ def run_program(path, lib):
                 if r != 0 or cuda.cuCtxSynchronize() != 0:
                     return {"status": "LAUNCH", "detail": "%s (CUresult %d): %s" % (name, r, cuda.last_error()[-1500:])}
             elif d == "expect":
-                m = re.match(r"(\w+)\s+\.(\w+)\s*(?:@\s*(\w+))?\s*=\s*(\{.*\})\s*$", body, re.S)
+                m = re.match(r"(\w+)\s+\.(\w+)\s*(?:@\s*(\w+))?\s*((?:\.(?:anynan|tol\s+[\w.+-]+\s+[\w.+-]+\s+[\w.+-]+)\s*)*)"
+                             r"=\s*(\{.*\})\s*$", body, re.S)
                 if not m:
                     raise Unsupported("expect syntax")
-                name, ty, off, init = m.groups()
+                name, ty, off, mods, init = m.groups()
+                anynan, tol = parse_expect_mods(mods)
                 want = [parse_value(v, ty) for v in split_list(init)]
                 o = int(off, 0) * SIZES[ty] if off else 0
                 n = len(want) * SIZES[ty]
@@ -521,6 +557,10 @@ def run_program(path, lib):
                     got = cuda.read(gp.value + o, n)
                 gv = [int.from_bytes(got[i * SIZES[ty]:(i + 1) * SIZES[ty]], "little") for i in range(len(want))]
                 nexp += 1
+                if (anynan or tol) and ty in FLOAT_TYPES:
+                    # .anynan: an expected NaN matches any NaN (the ISA leaves the payload unspecified);
+                    # .tol: the ISA's error bound of an .approx instruction (see expect_ok)
+                    gv = [w if expect_ok(g, w, ty, anynan, tol) else g for g, w in zip(gv, want)]
                 if gv != want:
                     bad = [(i, hex(g), hex(w)) for i, (g, w) in enumerate(zip(gv, want)) if g != w]
                     if FAST and all(close(g, w, ty) for g, w in zip(gv, want) if g != w):

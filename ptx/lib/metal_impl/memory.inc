@@ -10,8 +10,35 @@
 // thread can make progress) after MB_TIMEOUT_ROUNDS rounds without any mbarrier state change.
 
     // ---------------------------------------------------------------- lane serialisation
+    // The lanes of a SIMD group take turns, and each holds the CTA's lock (threadgroup memory, zero at launch, the
+    // owner's thread index + 1) for its turn: SIMD groups run concurrently on a GPU (and on the Linux device), so
+    // serialising within a SIMD group alone would let two of them interleave their read-modify-write sequences. A
+    // turn inside another one (a helper calling another under MEM_SERIAL) already owns the lock.
     static inline uint32_t mem_lane() { return __zluda_metal_thread_index_in_simdgroup(); }
     static inline uint32_t mem_active() { return (uint32_t)air_simd_ballot(true); }
+    static SHARED_SPACE uint32_t mem_lock;
+    static inline uint32_t mem_owner_id()
+    {
+        return 1u + __zluda_metal_thread_position_in_threadgroup(0) +
+               __zluda_metal_threads_per_threadgroup(0) * (__zluda_metal_thread_position_in_threadgroup(1) +
+                                                           __zluda_metal_threads_per_threadgroup(1) *
+                                                               __zluda_metal_thread_position_in_threadgroup(2));
+    }
+    static inline bool mem_lock_take()
+    {
+        uint32_t me = mem_owner_id();
+        if (__atomic_load_n(&mem_lock, __ATOMIC_ACQUIRE) == me)
+            return false;
+        uint32_t free_ = 0;
+        while (!__atomic_compare_exchange_n(&mem_lock, &free_, me, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            free_ = 0;
+        return true;
+    }
+    static inline void mem_lock_give(bool taken)
+    {
+        if (taken)
+            __atomic_store_n(&mem_lock, 0u, __ATOMIC_RELEASE);
+    }
 #define MEM_SERIAL(...)                                     \
     {                                                       \
         uint32_t mem_m_ = mem_active();                     \
@@ -20,7 +47,9 @@
         {                                                   \
             if ((uint32_t)__builtin_ctz(mem_m_) == mem_me_) \
             {                                               \
+                bool mem_taken_ = mem_lock_take();          \
                 __VA_ARGS__                                 \
+                mem_lock_give(mem_taken_);                  \
             }                                               \
             mem_m_ &= mem_m_ - 1;                           \
         }                                                   \
@@ -33,6 +62,7 @@
     // assumed zero at launch.
 #define MB_SLOTS 32
 #define MB_TIMEOUT_ROUNDS 24
+#define MB_POLL_IDLE (1u << 22)
     struct MbSlot
     {
         uint32_t key;
@@ -57,7 +87,7 @@
                 return (volatile SHARED_SPACE MbSlot *)&__zluda_cluster_mb_words[8 * i];
         return nullptr;
     }
-    static inline void mb_bump() { *(volatile SHARED_SPACE uint32_t *)&__zluda_cluster_mb_epoch = *(volatile SHARED_SPACE uint32_t *)&__zluda_cluster_mb_epoch + 1u; }
+    static inline void mb_bump() { __atomic_fetch_add(&__zluda_cluster_mb_epoch, 1u, __ATOMIC_RELEASE); }
     // mbCheck: the phase completes when the pending count and the tx-count are both zero
     static inline void mb_check(volatile SHARED_SPACE MbSlot *s)
     {
@@ -176,6 +206,23 @@
         bool done = mb_done(a, v, ctrl, &rp);
         uint32_t rounds = 0;
         uint32_t epoch = *(volatile SHARED_SPACE uint32_t *)&__zluda_cluster_mb_epoch;
+        if (__zluda_simd_concurrent())
+        {
+            // the other SIMD groups make progress meanwhile: test_wait observes once, try_wait polls until the phase
+            // completes or (its time limit, PTX ISA 9.7.13.15.16) no mbarrier changed state for MB_POLL_IDLE polls
+            uint32_t idle = 0;
+            while (!done && (ctrl & 2) && idle < MB_POLL_IDLE)
+            {
+                done = mb_done(a, v, ctrl, &rp);
+                uint32_t e = __atomic_load_n(&__zluda_cluster_mb_epoch, __ATOMIC_ACQUIRE);
+                if (e != epoch)
+                    idle = 0, epoch = e;
+                else
+                    idle++;
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            return MbWait{(uint32_t)done, done ? rp : 0u};
+        }
         // test_wait yields once (a later observation is a legal schedule); try_wait until the time limit
         uint32_t limit = (ctrl & 2) ? MB_TIMEOUT_ROUNDS : 1;
         while ((uint32_t)air_simd_ballot(!done) != 0 && rounds < limit)
@@ -355,6 +402,9 @@
     {
         if (ff_nan(a, f) || ff_nan(b, f))
             return ff_canon(f);
+        // (Metal has no binary64: the exact integer addition, rounded to nearest even)
+        if (__zluda_no_f64())
+            return f_elem(a, b, 0, (uint32_t)(f == 0 ? T_F32 : f == 1 ? T_F16 : T_BF16) << 4);
         return d_to_ff(ff_to_d(a, f) + ff_to_d(b, f), f);
     }
     // PTX min / max: one NaN gives the other operand, two give the canonical NaN; -0 < +0
@@ -394,6 +444,33 @@
             return o | b;
         if (op == 8)
             return (o ^ b) & msk;
+        if (c == 9 && __zluda_no_f64())
+        {
+            // (Metal has no binary64: integer arithmetic)
+            if (op == 1)
+                return f_elem(o, b, 0, (uint32_t)T_F64 << 4);
+            if (op == 2 || op == 3)
+            {
+                bool nx = (o & ~(1ull << 63)) > 0x7FF0000000000000ull, ny = (b & ~(1ull << 63)) > 0x7FF0000000000000ull;
+                if (nx && ny)
+                    return o | b | (1ull << 51);
+                if (nx)
+                    return b;
+                if (ny)
+                    return o;
+                int64_t x = (int64_t)(o & ~(1ull << 63)), y = (int64_t)(b & ~(1ull << 63));
+                if (o >> 63)
+                    x = -x;
+                if (b >> 63)
+                    y = -y;
+                if (x < y)
+                    return op == 2 ? o : b;
+                if (y < x)
+                    return op == 2 ? b : o;
+                return op == 2 ? (o | b) : (o & b);
+            }
+            return o;
+        }
         if (c == 9)
         {
             double x = __builtin_bit_cast(double, o), y = __builtin_bit_cast(double, b);
@@ -1047,15 +1124,16 @@
             return f32_ftz(red_elem(1, 7, f32_ftz(o), f32_ftz(b), 4));
         return red_elem(op, code, o, b, eb);
     }
+    // (atomic: a compare-exchange loop on the element, whichever threads, SIMD groups or CTAs use it; PTX ISA
+    // 9.7.13.5 atom, 9.7.13.6 red)
 #define ATOM_IMPL(BITS, T, SFX, SPACE)                                                                     \
     T FUNC(atom##BITS##_##SFX)(SPACE T * a, T b, T c, uint32_t ctrl)                                    \
     {                                                                                                     \
-        T r = 0;                                                                                          \
-        MEM_SERIAL({                                                                                      \
-            volatile SPACE T *p = (volatile SPACE T *)a;                                                  \
-            r = *p;                                                                                       \
-            *p = (T)rmw_elem(ctrl, r, b, c, BITS / 8);                                                    \
-        })                                                                                                \
+        T r = __atomic_load_n(a, __ATOMIC_RELAXED);                                                       \
+        while (!__atomic_compare_exchange_n(a, &r, (T)rmw_elem(ctrl, r, b, c, BITS / 8), true,             \
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED))                          \
+        {                                                                                                 \
+        }                                                                                                 \
         return r;                                                                                         \
     }
     ATOM_IMPL(16, uint16_t, g, GLOBAL_SPACE)
@@ -1073,15 +1151,15 @@
     U32x##N##_##SFX FUNC(atom_v##N##_##SFX)(SPACE uint32_t * a, U32x##N##_##SFX b, uint32_t ctrl)         \
     {                                                                                                       \
         U32x##N##_##SFX r;                                                                                  \
-        MEM_SERIAL({                                                                                        \
-            volatile SPACE uint32_t *p = (volatile SPACE uint32_t *)a;                                      \
-            _Pragma("clang loop unroll(full)") for (int i = 0; i < N; i++)                                  \
+        _Pragma("clang loop unroll(full)") for (int i = 0; i < N; i++)                                      \
+        {                                                                                                   \
+            uint32_t o = __atomic_load_n(a + i, __ATOMIC_RELAXED);                                          \
+            while (!__atomic_compare_exchange_n(a + i, &o, (uint32_t)rmw_elem(ctrl, o, b[i], 0, 4), true,  \
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED))                        \
             {                                                                                               \
-                uint32_t o = p[i];                                                                          \
-                r[i] = o;                                                                                   \
-                p[i] = (uint32_t)rmw_elem(ctrl, o, b[i], 0, 4);                                             \
             }                                                                                               \
-        })                                                                                                  \
+            r[i] = o;                                                                                       \
+        }                                                                                                   \
         return r;                                                                                           \
     }
     ATOMV_IMPL(2, g, GLOBAL_SPACE)

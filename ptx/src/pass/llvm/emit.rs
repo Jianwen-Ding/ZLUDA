@@ -2465,10 +2465,14 @@ impl<'a> MethodEmitContext<'a> {
         arguments: ptx_parser::CvtArgs<SpirvWord>,
     ) -> Result<(), TranslateError> {
         let clamped = self.emit_saturate_integer(from, to, arguments.src)?;
-        let resize_fn = if to.layout().size() >= from.layout().size() {
-            LLVMBuildSExtOrBitCast
-        } else {
+        // the clamped value is in the destination's range; widening keeps the source's signedness (cvt.sat.s32.u8
+        // of 0x80 is 128, not -128)
+        let resize_fn = if to.layout().size() < from.layout().size() {
             LLVMBuildTrunc
+        } else if from.kind() == ptx_parser::ScalarKind::Unsigned {
+            LLVMBuildZExtOrBitCast
+        } else {
+            LLVMBuildSExtOrBitCast
         };
         let to_llvm = get_scalar_type(self.context, to);
         self.resolver.with_result(arguments.dst, |dst| unsafe {

@@ -320,6 +320,7 @@ Tests and tools (no NVIDIA or Apple tool anywhere: PTX is hand written or from c
 
 | Tool | What |
 | --- | --- |
+| `tests/airsuite/run.py` | the AIR pipeline suite on the Metal backend: ~750 hand-written and generated PTX programs (`gen.py`: every instruction variant against `refmodel.py`, the ISA's semantics in Python), each run on the software Metal device and its AIR verified and checked structurally; see `tests/airsuite/README.md` |
 | `tests/device/test_device.py` | device runtime: printf, malloc / free, clocks, limits, special registers, cooperative launches |
 | `tests/ptxconf/ptxconf.py` | PTX-formalization's harness programs (`.buffer`/`.launch`/`.expect`, `.tensormap`), every `.expect` checked bit for bit; `triage.py` ranks blockers |
 | `tests/stress/gen.sh OUT` | a large generated suite (the formalization's ISA generators with new seeds, 512 cases per launch, ~880 programs, with `stress/gen/gen_sincos.py` and `gen_transc.py`: `sin` / `cos` / `ex2` / `lg2` / `rsqrt` / `sqrt` / `rcp` `.approx` against the model, where the hardware's approximations differ); `stress/gen/gen_tanh.py` adds exact `tanh.approx` cases |

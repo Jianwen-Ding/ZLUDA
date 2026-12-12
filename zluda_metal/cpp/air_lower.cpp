@@ -1617,6 +1617,8 @@ static bool g_portable_air = false;
 static bool g_fp_fast = false;
 // and binary32 denormals flushed (ZLUDA_FP_MODE=fast-ftz)
 static bool g_fp_ftz = false;
+// Metal path: the module's binary32 denormal mode (!air.compile_options), see metalDenormalModes
+static bool g_metal_denorms_enable = false;
 
 // Maps an LLVM / AMDGPU intrinsic call onto AIR. Returns true when handled.
 bool lowerIntrinsic(CallInst *ci)
@@ -1981,10 +1983,19 @@ bool lowerIntrinsic(CallInst *ci)
     // subnormals with !agx.keep-denormals)
     if (g_portable_air && (name.starts_with("llvm.minimumnum.") || name.starts_with("llvm.maximumnum.")))
         return false;
-    if (name.starts_with("llvm.minimumnum."))
-        return airMath("fmin", 2);
-    if (name.starts_with("llvm.maximumnum."))
-        return airMath("fmax", 2);
+    if (name.starts_with("llvm.minimumnum.") || name.starts_with("llvm.maximumnum."))
+    {
+        // PTX min / max (PTX ISA 9.7.3.11-12, 9.7.4.7-8): a NaN operand is ignored, and "+0.0 > -0.0". AIR's
+        // fmin / fmax ignore NaNs but may return either zero, so equal operands (only +0 / -0 differ in their bits)
+        // are combined explicitly: min ORs the bits (-0 wins), max ANDs them (+0 wins).
+        bool isMax = name.starts_with("llvm.maximumnum.");
+        Value *a = arg(0), *c = arg(1);
+        Value *m = callAir(b, (std::string(isMax ? "air.fmax." : "air.fmin.") + airTypeSuffix(rt)), rt, {a, c});
+        Type *it = rt->getWithNewType(IntegerType::get(rt->getContext(), rt->getScalarSizeInBits()));
+        Value *ai = b.CreateBitCast(a, it), *ci = b.CreateBitCast(c, it);
+        Value *bits = isMax ? b.CreateAnd(ai, ci) : b.CreateOr(ai, ci);
+        return replace(b.CreateSelect(b.CreateFCmpOEQ(a, c), b.CreateBitCast(bits, rt), m));
+    }
     // lifetime markers of a newer clang (one pointer operand) that LLVM 18 does not recognize
     if (name.starts_with("llvm.lifetime."))
         return replace(nullptr);
@@ -2401,6 +2412,13 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     for (unsigned i = 0; i < info.params.size(); i++)
         args.push_back(b.CreateConstInBoundsGEP1_64(b.getInt8Ty(), w->getArg(0), info.params[i].offset));
     CallInst *call = b.CreateCall(body, args);
+    // (a body with mixed floating-point modes is strictfp: the wrapper must match for the inliner; the
+    // attribute goes with the other target attributes in stripTargetAttributes)
+    if (body->hasFnAttribute(Attribute::StrictFP))
+    {
+        w->addFnAttr(Attribute::StrictFP);
+        call->addFnAttr(Attribute::StrictFP);
+    }
     b.CreateRetVoid();
     InlineFunctionInfo ifi;
     InlineResult ir = InlineFunction(*call, ifi);
@@ -2617,7 +2635,8 @@ void addModuleMetadata(Module &m)
     m.addModuleFlag(Module::Max, "air.max_read_write_textures", 8);
     m.addModuleFlag(Module::Max, "air.max_samplers", 16);
     auto *opts = m.getOrInsertNamedMetadata("air.compile_options");
-    opts->addOperand(MDNode::get(c, {mds(c, "air.compile.denorms_disable")}));
+    opts->addOperand(MDNode::get(
+        c, {mds(c, g_metal_denorms_enable ? "air.compile.denorms_enable" : "air.compile.denorms_disable")}));
     opts->addOperand(MDNode::get(c, {mds(c, "air.compile.fast_math_disable")}));
     opts->addOperand(MDNode::get(c, {mds(c, "air.compile.framebuffer_fetch_enable")}));
     m.getOrInsertNamedMetadata("air.version")->addOperand(MDNode::get(c, {mdi(c, 2), mdi(c, 6), mdi(c, 0)}));
@@ -3520,9 +3539,13 @@ static void lowerIEEEHelperCalls(Module &m)
             r = b.CreateIntrinsic(Intrinsic::fma, {a0->getType()}, {a0, ci->getArgOperand(1), ci->getArgOperand(2)});
         else
             fail("unknown IEEE helper operation " + n.str());
-        if (g_portable_air && !g_fp_ftz)
-            if (auto *ri = dyn_cast<Instruction>(r))
+        if (auto *ri = dyn_cast<Instruction>(r))
+        {
+            if (g_portable_air && !g_fp_ftz)
                 ri->setMetadata("agx.keep-denormals", keep);
+            // the Metal path's denormal mode (metalDenormalModes): an IEEE operation in any kernel mode
+            ri->setMetadata("zluda.ieee", keep);
+        }
         ci->replaceAllUsesWith(r);
         ci->eraseFromParent();
     }
@@ -3562,6 +3585,141 @@ static void lowerNoDenormalHelperCalls(Module &m)
             fail("unknown no-denormal helper operation " + n.str());
         ci->replaceAllUsesWith(r);
         ci->eraseFromParent();
+    }
+}
+
+// ---- Binary32 denormal modes on the Metal path ----
+// PTX gives each binary32 instruction its own denormal behaviour: subnormals are kept, or with .ftz flushed to a zero
+// of the same sign, operands and result (PTX ISA 9.7.3 Floating-Point Instructions). ZLUDA expresses .ftz as the
+// kernel's "denormal-fp-math-f32" attribute (preserve-sign for a kernel whose binary32 instructions are all .ftz) and
+// AMDGPU mode register writes (llvm.amdgcn.s.setreg of the denormal field) around the others. AIR has one denormal
+// mode per module (!air.compile_options: air.compile.denorms_disable flushes binary32 subnormals, denorms_enable
+// keeps them). A module whose binary32 operations all flush is declared denorms_disable; any operation that keeps
+// subnormals (an IEEE-mode instruction, or a helper's __zluda_ieee_* operation) makes it denorms_enable, and the
+// operations in .ftz regions then flush their binary32 operands and result explicitly (exact integer operations).
+// The same forward dataflow as resolveFPModes gives each instruction its mode.
+static bool isMetalF32ModeOp(Instruction &i)
+{
+    if (isF32Op(i))
+        return true;
+    // the approximate AMDGPU operations (rcp, rsq, sqrt, exp2, log, sin, cos) lowered to AIR math later
+    if (auto *ci = dyn_cast<CallInst>(&i))
+        if (Function *f = ci->getCalledFunction())
+            return f->getName().starts_with("llvm.amdgcn.") && ci->getType()->getScalarType()->isFloatTy();
+    return false;
+}
+
+static Value *flushF32(IRBuilder<> &b, Value *x)
+{
+    Type *t = x->getType();
+    Type *it = t->getWithNewType(b.getInt32Ty());
+    Value *bits = b.CreateBitCast(x, it);
+    Value *isSub = b.CreateICmpEQ(b.CreateAnd(bits, ConstantInt::get(it, 0x7F800000)), ConstantInt::get(it, 0));
+    Value *r = b.CreateSelect(isSub, b.CreateAnd(bits, ConstantInt::get(it, 0x80000000u)), bits);
+    return b.CreateBitCast(r, t);
+}
+
+static void metalDenormalModes(Module &m)
+{
+    struct Region
+    {
+        std::vector<Instruction *> ftz;
+        bool ieee = false;
+    } all;
+    for (Function &f : m)
+    {
+        if (f.isDeclaration() || f.getCallingConv() != CallingConv::AMDGPU_KERNEL)
+            continue;
+        bool entry = true;
+        if (Attribute a = f.getFnAttribute("denormal-fp-math-f32"); a.isValid())
+            entry = !a.getValueAsString().starts_with("preserve-sign") &&
+                    !a.getValueAsString().starts_with("positive-zero");
+        std::map<BasicBlock *, bool> in;
+        std::vector<BasicBlock *> work{&f.getEntryBlock()};
+        in[&f.getEntryBlock()] = entry;
+        std::set<BasicBlock *> done;
+        while (!work.empty())
+        {
+            BasicBlock *bb = work.back();
+            work.pop_back();
+            if (!done.insert(bb).second)
+                continue;
+            bool ieee = in[bb];
+            for (Instruction &i : *bb)
+            {
+                if (auto *ci = dyn_cast<CallInst>(&i))
+                    if (Function *callee = ci->getCalledFunction(); callee && callee->getName() == "llvm.amdgcn.s.setreg")
+                    {
+                        auto *hw = dyn_cast<ConstantInt>(ci->getArgOperand(0));
+                        auto *v = dyn_cast<ConstantInt>(ci->getArgOperand(1));
+                        if (hw && v && hw->getZExtValue() == 6401) // denormal field
+                            ieee = (v->getZExtValue() & 3) != 0;
+                        continue;
+                    }
+                if (!isMetalF32ModeOp(i))
+                    continue;
+                if (i.getMetadata("zluda.ieee") || ieee)
+                    all.ieee = true;
+                else
+                    all.ftz.push_back(&i);
+            }
+            for (BasicBlock *s : successors(bb))
+                if (!in.count(s))
+                {
+                    in[s] = ieee;
+                    work.push_back(s);
+                }
+        }
+    }
+    g_metal_denorms_enable = all.ieee;
+    if (!all.ieee)
+        return; // every binary32 operation flushes: the module's denorms_disable does it
+    for (Instruction *i : all.ftz)
+    {
+        IRBuilder<> b(i);
+        auto isF32 = [](Type *t) { return t->getScalarType()->isFloatTy(); };
+        for (Use &u : i->operands())
+            if (isF32(u->getType()) && !isa<Function>(u.get()))
+                u.set(flushF32(b, u.get()));
+        if (isF32(i->getType()))
+        {
+            std::vector<Use *> uses;
+            for (Use &u : i->uses())
+                uses.push_back(&u);
+            b.SetInsertPoint(i->getNextNode());
+            Value *r = flushF32(b, i);
+            for (Use *u : uses)
+                u->set(r);
+        }
+    }
+}
+
+// PTX abs / neg on f16 and bf16 change the sign bit only (subnormals are kept): integer operations, whatever the
+// device's half precision arithmetic does with subnormals.
+static void halfSignOps(Module &m)
+{
+    std::vector<Instruction *> work;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+        {
+            Type *t = i.getType()->getScalarType();
+            if (!(t->isHalfTy() || t->isBFloatTy()))
+                continue;
+            if (isa<UnaryOperator>(i) && i.getOpcode() == Instruction::FNeg)
+                work.push_back(&i);
+            else if (auto *ii = dyn_cast<IntrinsicInst>(&i); ii && ii->getIntrinsicID() == Intrinsic::fabs)
+                work.push_back(&i);
+        }
+    for (Instruction *i : work)
+    {
+        IRBuilder<> b(i);
+        Type *t = i->getType();
+        Type *it = t->getWithNewType(b.getInt16Ty());
+        Value *x = b.CreateBitCast(i->getOperand(0), it);
+        Value *r = i->getOpcode() == Instruction::FNeg ? b.CreateXor(x, ConstantInt::get(it, 0x8000))
+                                                       : b.CreateAnd(x, ConstantInt::get(it, 0x7FFF));
+        i->replaceAllUsesWith(b.CreateBitCast(r, t));
+        i->eraseFromParent();
     }
 }
 
@@ -3628,6 +3786,46 @@ static void faultReporting(Module &m)
 
 void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals &globals)
 {
+    // __zluda_no_f64() (zluda_ptx_metal_impl.cpp): Metal has no binary64, the AGX path emulates it. A constant before
+    // inlining, so the helpers' binary64 branches are removed on the Metal path.
+    if (Function *nf = m.getFunction("__zluda_no_f64"))
+    {
+        Constant *v = ConstantInt::get(nf->getReturnType(), g_portable_air ? 0 : 1);
+        for (User *u : make_early_inc_range(nf->users()))
+            if (auto *ci = dyn_cast<CallInst>(u))
+            {
+                ci->replaceAllUsesWith(v);
+                ci->eraseFromParent();
+            }
+    }
+    // __zluda_simd_concurrent(): SIMD groups run concurrently on the Metal path (the AGX model runs them in turn)
+    if (Function *sc = m.getFunction("__zluda_simd_concurrent"))
+    {
+        Constant *v = ConstantInt::get(sc->getReturnType(), g_portable_air ? 0 : 1);
+        for (User *u : make_early_inc_range(sc->users()))
+            if (auto *ci = dyn_cast<CallInst>(u))
+            {
+                ci->replaceAllUsesWith(v);
+                ci->eraseFromParent();
+            }
+    }
+    // __zluda_bar_arrive(): whether a kernel of the module arrives at a barrier without waiting (bar.arrive)
+    if (Function *ba = m.getFunction("__zluda_bar_arrive"))
+    {
+        Function *arrive = m.getFunction("__zluda_ptx_impl_nbar_arrive");
+        bool used = false;
+        if (arrive)
+            for (User *u : arrive->users())
+                if (auto *ci = dyn_cast<CallInst>(u))
+                    used |= !ci->getFunction()->getName().starts_with("__zluda_ptx_impl_");
+        Constant *v = ConstantInt::get(ba->getReturnType(), used ? 1 : 0);
+        for (User *u : make_early_inc_range(ba->users()))
+            if (auto *ci = dyn_cast<CallInst>(u))
+            {
+                ci->replaceAllUsesWith(v);
+                ci->eraseFromParent();
+            }
+    }
     lowerIEEEHelperCalls(m);
     // a PTX body that falls off its end returns
     for (Function &f : m)
@@ -3742,6 +3940,11 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     if (g_portable_air)
         portableFPModes(m);
     lowerNoDenormalHelperCalls(m);
+    if (!g_portable_air)
+    {
+        metalDenormalModes(m);
+        halfSignOps(m);
+    }
     lap("fp-modes");
 
     // ---- Phase 2: AIR address spaces ----

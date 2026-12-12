@@ -314,6 +314,10 @@
         }
         return 0xFFFFFFFFu;
     }
+    // cnot: the logical negation with C semantics, 1 or 0 (PTX ISA 9.7.9.5)
+    uint16_t FUNC(cnot_b16)(uint16_t a) { return a == 0 ? 1 : 0; }
+    uint32_t FUNC(cnot_b32)(uint32_t a) { return a == 0 ? 1u : 0u; }
+    uint64_t FUNC(cnot_b64)(uint64_t a) { return a == 0 ? 1ull : 0ull; }
     uint32_t FUNC(bmsk_b32)(uint32_t a, uint32_t b, uint32_t clampm)
     {
         uint32_t a1 = a & 31, b1 = b & 31;

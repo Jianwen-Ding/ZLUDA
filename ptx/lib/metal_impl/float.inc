@@ -1088,7 +1088,8 @@
         *e = ND_ADD(ND_SUB(a, ND_SUB(s, bb)), ND_SUB(b, bb));
         return s;
     }
-    static inline bool f_lg2_fast(int E, int i, float m, float *out)
+    // any: return the value even when it cannot be shown correctly rounded (its error is below 2^-40 relative)
+    static inline bool f_lg2_fast(int E, int i, float m, float *out, bool any = false)
     {
         float inv = F_LG2_INV[i];
         float p = ND_MUL(m, inv);
@@ -1122,7 +1123,7 @@
         float v = ND_ADD(s2, low);
         float d = ND_ADD(ND_SUB(s2, v), low);
         float dl = ND_MUL(__builtin_fabsf(v), 0x1p-40f);
-        if (ND_ADD(v, ND_ADD(d, dl)) != v || ND_ADD(v, ND_SUB(d, dl)) != v)
+        if (!any && (ND_ADD(v, ND_ADD(d, dl)) != v || ND_ADD(v, ND_SUB(d, dl)) != v))
             return false;
         *out = v;
         return true;
@@ -1199,6 +1200,12 @@
         if (f_lg2_fast(E, i, m, &v))
             return __builtin_bit_cast(uint32_t, v);
 #endif
+        // no binary64 (Metal): the fast path's value, within 2^-40 relative of log2 x (lg2.approx: 2^-22)
+        if (__zluda_no_f64())
+        {
+            f_lg2_fast(E, i, m, &v, true);
+            return __builtin_bit_cast(uint32_t, v);
+        }
         return f_lg2_exact(E, i, m);
     }
 
@@ -1321,12 +1328,13 @@
         float cml = ND_FMA(zl, -0.5f, ND_MUL(ND_MUL(zh, zh), ND_FMA(zh, -0x1.6c16c2p-10f, 0x1.555556p-5f)));
         return SinCosRed{k, sh, srh, srl, cmh, cml};
     }
-    static inline bool f_sincos_fin(const SinCosRed &q, bool iscos, float *out)
+    // any: return the value even when it cannot be shown correctly rounded (its absolute error is far below 2^-30)
+    static inline bool f_sincos_fin(const SinCosRed &q, bool iscos, float *out, bool any = false)
     {
         int k = q.k;
         float sh = q.sh, srh = q.srh, srl = q.srl, cmh = q.cmh, cml = q.cml;
         int js = (k + (iscos ? 16 : 0)) & 63, jc = (js + 16) & 63;
-        if ((js & 31) == 0 && k != 0 && __builtin_fabsf(sh) < 0x1p-14f)
+        if (!any && (js & 31) == 0 && k != 0 && __builtin_fabsf(sh) < 0x1p-14f)
             return false;
         float Sl, Sh = f_tab_pair(F_SIN_64, js, &Sl), Cl, Ch = f_tab_pair(F_SIN_64, jc, &Cl);
         float a1 = ND_MUL(Sh, cmh);
@@ -1340,14 +1348,14 @@
         float v = ND_ADD(bb2, lo);
         float d = ND_ADD(ND_SUB(bb2, v), lo);
         float dl = ND_MUL(__builtin_fabsf(v), 0x1p-40f);
-        if (ND_ADD(v, ND_ADD(d, dl)) != v || ND_ADD(v, ND_SUB(d, dl)) != v)
+        if (!any && (ND_ADD(v, ND_ADD(d, dl)) != v || ND_ADD(v, ND_SUB(d, dl)) != v))
             return false;
         *out = v;
         return true;
     }
-    static inline bool f_sincos_fast(float ax, bool iscos, float *out)
+    static inline bool f_sincos_fast(float ax, bool iscos, float *out, bool any = false)
     {
-        return f_sincos_fin(f_sincos_red(ax), iscos, out);
+        return f_sincos_fin(f_sincos_red(ax), iscos, out, any);
     }
 #undef ND_ADD
 #undef ND_SUB
@@ -1371,6 +1379,42 @@
                 return __builtin_bit_cast(uint32_t, v) ^ (issin ? a & 0x80000000u : 0);
         }
 #endif
+        if (__zluda_no_f64())
+        {
+            // no binary64 (Metal): within the ISA's error bounds rather than correctly rounded (sin / cos.approx.f32:
+            // absolute error 2^-20.5 on [-2 pi, 2 pi], 2^-14.7 on [-100 pi, 100 pi], nothing promised beyond)
+            uint32_t ua = a & 0x7FFFFFFFu;
+            if (ua >= 0x7F800000u)
+                return 0x7FFFFFFF;
+            if (ua < 0x39800000u)
+                return issin ? (ftz && ua < 0x00800000u ? a & 0x80000000u : a) : 0x3F800000u;
+            float v;
+            if (ua < 0x45800000u) // |x| < 4096: the fast path's Cody-Waite reduction keeps its products exact
+            {
+                f_sincos_fast(__builtin_bit_cast(float, ua), !issin, &v, true);
+                return __builtin_bit_cast(uint32_t, v) ^ (issin ? a & 0x80000000u : 0);
+            }
+            // Payne-Hanek in integers, the reduced argument in binary32
+            XF xr = xdec_t(a, T_F32, ftz);
+            uint64_t y = ph_reduce(xr.m, xr.e);
+            int q = (int)(y >> 62);
+            int64_t f = (int64_t)(y & ((1ull << 62) - 1));
+            if (f >= (1ll << 61))
+            {
+                f -= 1ll << 62;
+                q = (q + 1) & 3;
+            }
+            float r = (float)f * 0x1p-62f * 1.57079632679489661923f;
+            int k = issin ? q : (q + 1) & 3;
+            f_sincos_fast(__builtin_fabsf(r), k & 1, &v, true);
+            if (!(k & 1) && r < 0.0f)
+                v = -v;
+            if (k & 2)
+                v = -v;
+            if (issin && xr.s)
+                v = -v;
+            return __builtin_bit_cast(uint32_t, v);
+        }
         XF x = xdec_t(a, T_F32, ftz);
         if (x.c != XF_FIN)
             return 0x7FFFFFFF;

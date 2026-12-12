@@ -1,0 +1,232 @@
+{
+ "gen/cmp/selp_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/add_rm_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/add_rn_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/add_rp_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/add_rz_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/copysign_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/div_rm_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/div_rn_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/div_rp_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/div_rz_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/fma_rm_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/fma_rn_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/fma_rp_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/fma_rz_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/mad_rn_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/mul_rm_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/mul_rn_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/mul_rp_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/mul_rz_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/neg_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/rcp_rm_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/rcp_rn_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/rcp_rp_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/rcp_rz_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_eq_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_equ_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_ge_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_geu_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_gt_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_gtu_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_le_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_leu_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_lt_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_ltu_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_nan_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_ne_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_neu_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/setp_num_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/sqrt_rm_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/sqrt_rn_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/sqrt_rp_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/sqrt_rz_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/sub_rm_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/sub_rn_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/sub_rp_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ },
+ "gen/f64/sub_rz_f64.ptx": {
+  "air": "COMPILE",
+  "reason": "Metal has no binary64 (the AGX backend emulates it; no f64 lowering on the Metal path yet)",
+  "run": "COMPILE"
+ }
+}

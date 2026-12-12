@@ -11,6 +11,14 @@
 // threadgroup barriers and SIMD-group operations (shuffle, ballot) behave as on
 // a GPU with 32-wide SIMD groups. Threadgroups of a dispatch run one after the
 // other.
+//
+// SIMD-group operations follow the SIMT model: an operation is executed by the
+// lanes that reach it together, the active lanes. A lane waits at one until
+// every lane of its SIMD group has stopped: at a SIMD-group operation, at a
+// threadgroup barrier, or at the end of the kernel. The lanes stopped at the
+// same operation (the same call site in the JIT-compiled code) then execute
+// it with exactly those lanes active, as a GPU runs one side of a divergent
+// branch.
 
 #include "sw_exec.h"
 
@@ -42,6 +50,9 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#endif
 
 using namespace llvm;
 
@@ -69,8 +80,11 @@ struct DynBarrier
         expected = n;
         arrived = 0;
     }
+    std::function<void()> onRelease; // with m held, before the waiting threads resume
     void releaseLocked()
     {
+        if (onRelease)
+            onRelease();
         arrived = 0;
         generation++;
         cv.notify_all();
@@ -97,13 +111,101 @@ struct DynBarrier
 
 constexpr unsigned SIMD_WIDTH = 32;
 
+// SIMD-group operations of one SIMD group (see the execution model above)
 struct SimdGroup
 {
-    DynBarrier barrier;
-    uint32_t values[SIMD_WIDTH];
-    uint32_t predicates[SIMD_WIDTH];
-    bool active[SIMD_WIDTH];
+    enum : uint8_t
+    {
+        RUNNING,
+        AT_OP,      // waiting at a SIMD-group operation
+        AT_BARRIER, // waiting at a threadgroup barrier
+        EXITED
+    };
+    enum : uint32_t
+    {
+        OP_BARRIER,
+        OP_BALLOT,
+        OP_SHUFFLE
+    };
+    std::mutex m;
+    std::condition_variable cv;
     unsigned size = 0;
+    uint8_t state[SIMD_WIDTH];
+    uintptr_t site[SIMD_WIDTH];
+    uint32_t op[SIMD_WIDTH], value[SIMD_WIDTH], arg[SIMD_WIDTH];
+    uint64_t result[SIMD_WIDTH];
+    uint64_t done[SIMD_WIDTH];
+
+    void reset()
+    {
+        std::lock_guard<std::mutex> l(m);
+        for (unsigned i = 0; i < size; i++)
+            state[i] = RUNNING;
+    }
+    // with m held: once no lane runs, execute the operation of the lowest waiting lane with every lane waiting
+    // at the same one active
+    void tryExecute()
+    {
+        int first = -1;
+        for (unsigned i = 0; i < size; i++)
+        {
+            if (state[i] == RUNNING)
+                return;
+            if (state[i] == AT_OP && first < 0)
+                first = int(i);
+        }
+        if (first < 0)
+            return;
+        uint64_t active = 0, ballot = 0;
+        for (unsigned i = 0; i < size; i++)
+            if (state[i] == AT_OP && site[i] == site[first] && op[i] == op[first])
+            {
+                active |= uint64_t(1) << i;
+                if (value[i])
+                    ballot |= uint64_t(1) << i;
+            }
+        for (unsigned i = 0; i < size; i++)
+            if ((active >> i) & 1)
+            {
+                if (op[i] == OP_BALLOT)
+                    result[i] = ballot;
+                else if (op[i] == OP_SHUFFLE)
+                    // (from an inactive or nonexistent lane Metal leaves the value undefined: the lane's own)
+                    result[i] = (arg[i] < SIMD_WIDTH && ((active >> arg[i]) & 1)) ? value[arg[i]] : value[i];
+                else
+                    result[i] = 0;
+                state[i] = RUNNING;
+                done[i]++;
+            }
+        cv.notify_all();
+    }
+    uint64_t execute(unsigned lane, uint32_t o, uintptr_t callSite, uint32_t v, uint32_t a)
+    {
+        std::unique_lock<std::mutex> l(m);
+        state[lane] = AT_OP;
+        op[lane] = o;
+        site[lane] = callSite;
+        value[lane] = v;
+        arg[lane] = a;
+        uint64_t n = done[lane];
+        tryExecute();
+        cv.wait(l, [&] { return done[lane] != n; });
+        return result[lane];
+    }
+    void stop(unsigned lane, uint8_t s)
+    {
+        std::lock_guard<std::mutex> l(m);
+        state[lane] = s;
+        tryExecute();
+    }
+    // with the threadgroup barrier's lock held, at its release: its lanes run again
+    void resumeFromBarrier()
+    {
+        std::lock_guard<std::mutex> l(m);
+        for (unsigned i = 0; i < size; i++)
+            if (state[i] == AT_BARRIER)
+                state[i] = RUNNING;
+    }
 };
 
 struct GroupState
@@ -129,28 +231,25 @@ using namespace zsw;
 // Host functions the JIT-compiled AIR calls into
 extern "C"
 {
-    void zsw_tg_barrier() { t_ctx.group->tgBarrier.arriveAndWait(); }
-    void zsw_simd_barrier() { t_ctx.simd->barrier.arriveAndWait(); }
-    uint32_t zsw_simd_shuffle(uint32_t value, uint32_t srcLane)
+    // (the call site of a SIMD-group operation: the return address into the JIT-compiled kernel, where the
+    // air.* function is inlined)
+#define ZSW_SITE ((uintptr_t)__builtin_return_address(0))
+    __attribute__((noinline)) void zsw_tg_barrier()
     {
-        SimdGroup *s = t_ctx.simd;
-        s->values[t_ctx.lane] = value;
-        s->barrier.arriveAndWait();
-        uint32_t r = (srcLane < s->size && s->active[srcLane]) ? s->values[srcLane] : value;
-        s->barrier.arriveAndWait();
-        return r;
+        t_ctx.simd->stop(t_ctx.lane, SimdGroup::AT_BARRIER);
+        t_ctx.group->tgBarrier.arriveAndWait();
     }
-    uint64_t zsw_simd_ballot(uint32_t predicate)
+    __attribute__((noinline)) void zsw_simd_barrier()
     {
-        SimdGroup *s = t_ctx.simd;
-        s->predicates[t_ctx.lane] = predicate;
-        s->barrier.arriveAndWait();
-        uint64_t mask = 0;
-        for (unsigned i = 0; i < s->size; i++)
-            if (s->active[i] && s->predicates[i])
-                mask |= uint64_t(1) << i;
-        s->barrier.arriveAndWait();
-        return mask;
+        t_ctx.simd->execute(t_ctx.lane, SimdGroup::OP_BARRIER, ZSW_SITE, 0, 0);
+    }
+    __attribute__((noinline)) uint32_t zsw_simd_shuffle(uint32_t value, uint32_t srcLane)
+    {
+        return uint32_t(t_ctx.simd->execute(t_ctx.lane, SimdGroup::OP_SHUFFLE, ZSW_SITE, value, srcLane));
+    }
+    __attribute__((noinline)) uint64_t zsw_simd_ballot(uint32_t predicate)
+    {
+        return t_ctx.simd->execute(t_ctx.lane, SimdGroup::OP_BALLOT, ZSW_SITE, predicate != 0, 0);
     }
     float zsw_tanhf(float x) { return std::tanh(x); }
     double zsw_tanh(double x) { return std::tanh(x); }
@@ -440,7 +539,16 @@ void defineAirFunction(Function &f)
         if (base == "fma")
             return ret(b.CreateIntrinsic(Intrinsic::fma, {rt}, {arg(0), arg(1), arg(2)}));
         if (base == "fabs")
+        {
+            // fabs clears the sign bit; on 16-bit formats as an integer operation (the host's half / bfloat
+            // arithmetic goes through binary32 conversions that need not keep subnormals)
+            if (rt->getScalarSizeInBits() == 16)
+            {
+                Type *it = rt->getWithNewType(b.getInt16Ty());
+                return ret(b.CreateBitCast(b.CreateAnd(b.CreateBitCast(arg(0), it), ConstantInt::get(it, 0x7FFF)), rt));
+            }
             return unary(Intrinsic::fabs);
+        }
         if (base == "sqrt" || base == "fast_sqrt")
             return unary(Intrinsic::sqrt);
         if (base == "rsqrt" || base == "fast_rsqrt")
@@ -547,6 +655,9 @@ struct CompiledKernel
     std::string name;
     void (*entry)(void **bindings, const uint32_t *builtins) = nullptr;
     uint64_t staticThreadgroup = 0;
+    // !air.compile_options has air.compile.denorms_disable: binary32 subnormal operands and results of
+    // arithmetic are flushed to zero (the threads run with the host's flush-to-zero / denormals-are-zero)
+    bool flushDenormals = false;
 };
 
 namespace
@@ -644,6 +755,12 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
 
         auto result = std::make_shared<CompiledKernel>();
         result->name = fn.name;
+        if (NamedMDNode *opts = m->getNamedMetadata("air.compile_options"))
+            for (MDNode *o : opts->operands())
+                if (o->getNumOperands() == 1)
+                    if (auto *str = dyn_cast<MDString>(o->getOperand(0).get()))
+                        if (str->getString() == "air.compile.denorms_disable")
+                            result->flushDenormals = true;
         for (GlobalVariable &gv : m->globals())
             if (gv.getAddressSpace() == 3)
             {
@@ -803,18 +920,29 @@ bool dispatch(CompiledKernel &k, const DispatchArgs &args, std::string &error)
     std::condition_variable endCv;
     unsigned endArrived = 0;
     uint64_t endGeneration = 0;
+    state.tgBarrier.onRelease = [&]() {
+        for (auto &sg : state.simds)
+            sg->resumeFromBarrier();
+    };
     auto rearm = [&]() {
         state.tgBarrier.reset(unsigned(threads));
         for (auto &sg : state.simds)
-        {
-            sg->barrier.reset(sg->size);
-            for (unsigned l = 0; l < sg->size; l++)
-                sg->active[l] = true;
-        }
+            sg->reset();
     };
     rearm();
 
     auto worker = [&](unsigned flat) {
+        if (k.flushDenormals)
+        {
+#if defined(__x86_64__) || defined(__i386__)
+            _mm_setcsr(_mm_getcsr() | 0x8040); // FTZ (bit 15) and DAZ (bit 6)
+#elif defined(__aarch64__)
+            uint64_t fpcr;
+            __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+            fpcr |= 1ull << 24; // FZ: flush subnormal inputs and results
+            __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+#endif
+        }
         uint32_t b[BUILTIN_SLOTS] = {};
         b[TID + 0] = flat % tg[0];
         b[TID + 1] = (flat / tg[0]) % tg[1];
@@ -841,8 +969,7 @@ bool dispatch(CompiledKernel &k, const DispatchArgs &args, std::string &error)
                 b[GID + d] = b[CTAID + d] * tg[d] + b[TID + d];
             k.entry(bindings, b);
             // leave this group's barriers
-            sg->active[t_ctx.lane] = false;
-            sg->barrier.drop();
+            sg->stop(t_ctx.lane, SimdGroup::EXITED);
             state.tgBarrier.drop();
             std::unique_lock<std::mutex> l(endMutex);
             uint64_t gen = endGeneration;

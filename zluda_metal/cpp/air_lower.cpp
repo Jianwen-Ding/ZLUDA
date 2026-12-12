@@ -921,6 +921,11 @@ private:
             unsigned a = baseAddressSpace(x, visiting);
             return a == amd::Shared || a == amd::Private || a == ~1u ? a : ~0u;
         }
+        if (Value *x = addressTrunc(v))
+        {
+            unsigned a = baseAddressSpace(x, visiting);
+            return a == amd::Shared || a == amd::Private || a == ~1u ? a : ~0u;
+        }
         if (auto *bo = dyn_cast<BinaryOperator>(v))
         {
             if (bo->getOpcode() == Instruction::Add || bo->getOpcode() == Instruction::Sub ||
@@ -984,6 +989,17 @@ private:
         return z->getOperand(0);
     }
 
+    // `trunc i64 x to i32`: a threadgroup or thread address taken as a 64-bit integer (ptrtoint of a computed
+    // pointer, as the per-CTA copies of resolveCluster give) and kept in a 32-bit register; the truncation is the
+    // identity on those addresses (the checks of the caller keep it to those address spaces)
+    static Value *addressTrunc(Value *v)
+    {
+        auto *t = dyn_cast<TruncInst>(v);
+        if (!t || !t->getDestTy()->isIntegerTy(32) || !t->getSrcTy()->isIntegerTy(64))
+            return nullptr;
+        return t->getOperand(0);
+    }
+
     // `x & C` that keeps every bit x can have (a 32-bit pointer zero-extended, known alignment): x
     Value *identityAnd(Value *v)
     {
@@ -1039,6 +1055,13 @@ private:
             result = recover(x);
         }
         else if (Value *x = addressZExt(v))
+        {
+            SmallPtrSet<Value *, 16> visiting;
+            unsigned as = baseAddressSpace(v, visiting);
+            if (as == amd::Shared || as == amd::Private)
+                result = recover(x);
+        }
+        else if (Value *x = addressTrunc(v))
         {
             SmallPtrSet<Value *, 16> visiting;
             unsigned as = baseAddressSpace(v, visiting);
@@ -2043,6 +2066,11 @@ struct KernelInfo
     uint64_t globalsParamOffset = UINT64_MAX;
     // offset of the hidden u32 holding the launch's dynamic shared memory size (%dynamic_smem_size), or UINT64_MAX
     uint64_t dynSmemParamOffset = UINT64_MAX;
+    // .reqnctapercluster (1, 1, 1 without clusters): the launch runs a cluster as one threadgroup (resolveCluster)
+    unsigned clusterDims[3] = {1, 1, 1};
+    // bytes of per-CTA global memory each CTA has (wgmma scratch, tcgen05 tensor memory), 0 for none: on the Metal
+    // path the launch binds a device buffer of nCTA times this many bytes at buffer(1)
+    uint64_t perCtaBytes = 0;
 };
 
 // names of the PTX module's .shared variables (before the helper library is linked): the static shared memory of
@@ -2325,6 +2353,10 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     const DataLayout &dl = m.getDataLayout();
     KernelInfo info;
     info.name = body->getName().str();
+    {
+        bool expl;
+        clusterDimsOf(*body, info.clusterDims, &expl);
+    }
     body->setName(info.name + ".zluda_body");
     body->setCallingConv(CallingConv::C);
     body->setLinkage(GlobalValue::InternalLinkage);
@@ -2413,8 +2445,12 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
                 perCtaCalls.push_back(ci);
             }
     perCtaBytes = alignTo(perCtaBytes, 1024);
-    if (!perCtaCalls.empty() && !g_portable_air)
-        fail("kernel " + info.name + " needs per-CTA global memory, which only the AGX backend provides");
+    // (on the Metal path a cluster runs as one threadgroup, so its CTAs would share one region)
+    if (!perCtaCalls.empty() && !g_portable_air &&
+        info.clusterDims[0] * info.clusterDims[1] * info.clusterDims[2] > 1)
+        fail("kernel " + info.name + " needs per-CTA global memory in a cluster, which only the AGX backend provides");
+    if (!perCtaCalls.empty())
+        info.perCtaBytes = perCtaBytes;
 
     Type *i32 = Type::getInt32Ty(c);
     Type *v3 = FixedVectorType::get(i32, 3);
@@ -2644,8 +2680,45 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
             ci->eraseFromParent();
         }
     }
+    // __zluda_metal_shared_anchor(dynamic) (tensor.inc tn_shptr): on the Metal path a threadgroup pointer whose
+    // address the low bits of a matrix descriptor's address are matched against: the dynamic shared memory (1), or
+    // one of the kernel's static .shared variables (0); null when there is none, and on the AGX path, where a shared
+    // address is the offset in the threadgroup's window
+    if (Function *ph = m.getFunction("__zluda_metal_shared_anchor"))
+    {
+        GlobalVariable *anchor = nullptr;
+        if (!g_portable_air)
+            for (GlobalVariable &gv : m.globals())
+            {
+                if (gv.getAddressSpace() != air::Threadgroup || isDynamicSharedGlobal(gv) ||
+                    !(g_ptxShared.count(gv.getName().str()) || gv.getName() == "__zluda_cta_shared"))
+                    continue;
+                for (User *u : gv.users())
+                    if (auto *i = dyn_cast<Instruction>(u); i && i->getFunction() == w)
+                        anchor = &gv;
+                if (anchor)
+                    break;
+            }
+        SmallVector<CallInst *, 4> calls;
+        for (User *u : ph->users())
+            if (auto *ci = dyn_cast<CallInst>(u); ci && ci->getFunction() == w)
+                calls.push_back(ci);
+        for (CallInst *ci : calls)
+        {
+            auto *k = dyn_cast<ConstantInt>(ci->getArgOperand(0));
+            Value *v = Constant::getNullValue(ci->getType());
+            if (!g_portable_air && k && k->isOne() && dynShared)
+                v = dynShared;
+            else if (!g_portable_air && k && k->isZero() && anchor)
+                v = anchor;
+            ci->replaceAllUsesWith(v);
+            ci->eraseFromParent();
+        }
+    }
     if (dynShared)
     {
+        // (uses inside constant expressions, such as the address of an element at a constant offset, as well)
+        convertUsersOfConstantsToInstructions({dynShared});
         SmallVector<Use *, 8> uses;
         for (Use &u : dynShared->uses())
             if (auto *i = dyn_cast<Instruction>(u.getUser()))
@@ -4793,6 +4866,17 @@ static void softF64Function(Function &f)
     (void)i32;
 }
 
+// the helpers stay only where a kernel calls them (internal: the cleanup removes the rest)
+static void releaseSoftF64Helpers(Module &m)
+{
+    removeFromUsedLists(m, [](Constant *k) {
+        auto *f = dyn_cast<Function>(k);
+        return f && isSoftF64Helper(*f);
+    });
+    for (Function &f : m)
+        if (isSoftF64Helper(f) && !f.isDeclaration())
+            f.setLinkage(GlobalValue::InternalLinkage);
+}
 static void softF64(Module &m)
 {
     // global variables of binary64 types: the same bits as integers
@@ -4813,14 +4897,7 @@ static void softF64(Module &m)
     for (Function &f : m)
         if (!f.isDeclaration())
             softF64Function(f);
-    // the helpers stay only where a kernel calls them; declarations of binary64 functions go
-    removeFromUsedLists(m, [](Constant *k) {
-        auto *f = dyn_cast<Function>(k);
-        return f && isSoftF64Helper(*f);
-    });
-    for (Function &f : m)
-        if (isSoftF64Helper(f) && !f.isDeclaration())
-            f.setLinkage(GlobalValue::InternalLinkage);
+    releaseSoftF64Helpers(m);
     std::vector<Function *> dead;
     for (Function &f : m)
         if (f.isDeclaration() && f.use_empty() && typeHasDouble(f.getFunctionType()))
@@ -4941,6 +5018,22 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
         runCleanup(m, true, true);
         lap("soft-f64");
     }
+    else if (!g_portable_air)
+    {
+        // no binary64 left after inlining: the helpers kept for it go
+        releaseSoftF64Helpers(m);
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+            for (Function &f : make_early_inc_range(m))
+                if (f.hasLocalLinkage() && f.use_empty() && !f.isDeclaration())
+                {
+                    f.eraseFromParent();
+                    changed = true;
+                }
+        }
+    }
     resolveCluster(m);
     // the per-thread stack before PointerRecovery: alloca's integer results keep their local provenance (isspacep)
     resolveLocalStack(m);
@@ -5023,6 +5116,34 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     // a trap stops the thread (faultReporting has recorded it for the host): the unreachable after llvm.trap becomes
     // a return, which no optimization may remove (once the trap is gone, a lone unreachable would make the trapping
     // path undefined, and the Metal compiler free to delete it)
+    // exit in a .func (the translator's call to __zluda_metal_exit, followed by unreachable): once the function is
+    // inlined into its kernel, the kernel's return
+    for (Function &f : m)
+    {
+        SmallVector<CallInst *, 4> exits;
+        for (Instruction &i : instructions(f))
+            if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *callee = ci->getCalledFunction(); callee && callee->getName() == "__zluda_metal_exit")
+                    exits.push_back(ci);
+        if (exits.empty())
+            continue;
+        for (User *u : f.users())
+            if (isa<CallBase>(u))
+                fail("exit in function " + f.getName().str() + ", which is not inlined into its kernel");
+        for (CallInst *ci : exits)
+        {
+            // the rest of the block goes (successors lose the edge), then the return replaces the unreachable
+            changeToUnreachable(ci->getNextNode());
+            auto *u = cast<UnreachableInst>(ci->getNextNode());
+            IRBuilder<> rb(u);
+            if (f.getReturnType()->isVoidTy())
+                rb.CreateRetVoid();
+            else
+                rb.CreateRet(PoisonValue::get(f.getReturnType()));
+            u->eraseFromParent();
+            ci->eraseFromParent();
+        }
+    }
     for (Function &f : m)
     {
         SmallVector<UnreachableInst *, 4> us;
@@ -5306,8 +5427,9 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
                 if (Function *f = main->getFunction(std::string("__zluda_ptx_impl_") + n); f && f->isDeclaration())
                     f->setName(std::string("__zluda_ptx_impl_") + n + "_fast");
         std::string mainDL = main->getDataLayoutStr(), mainTriple = main->getTargetTriple();
-        // binary64 on the Metal path: the software implementation stays linked until softF64 has run
-        if (!g_portable_air && moduleUsesDouble(*main))
+        // binary64 on the Metal path: the software implementation stays linked until softF64 has run. Also for a
+        // module without binary64: library helpers can compute in binary64 (the correctly rounded f16 tanh / ex2)
+        if (!g_portable_air)
             addSoftF64Roots(*main);
         if (Linker::linkModules(*main, std::move(impl), Linker::LinkOnlyNeeded))
             fail("failed to link Metal implementation library");
@@ -5360,6 +5482,9 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
             k.static_shared = kernels[i].staticShared;
             k.globals_param_offset = kernels[i].globalsParamOffset;
             k.dyn_smem_param_offset = kernels[i].dynSmemParamOffset;
+            for (int d = 0; d < 3; d++)
+                k.cluster_dims[d] = kernels[i].clusterDims[d];
+            k.percta_bytes = kernels[i].perCtaBytes;
             std::string bc = writeBitcode(*extractKernel(*main, kernels[i].name));
             k.air_len = bc.size();
             k.air = (uint8_t *)malloc(bc.size());

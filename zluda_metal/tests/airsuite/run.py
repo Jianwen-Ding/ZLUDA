@@ -191,6 +191,15 @@ def main():
     def one(f):
         r = ptxconf.child(f, a.lib, a.timeout, env)
         out = {"run": r["status"], "run_detail": r["detail"]}
+        # `// expect-launch-error: REGEX`: the program's last launch must fail (trap), with an error matching REGEX;
+        # the .expect directives before it must hold
+        m = re.search(r"^//\s*expect-launch-error:\s*(.+?)\s*$", open(f, errors="replace").read(), re.M)
+        if m:
+            if r["status"] == "LAUNCH" and re.search(m.group(1), r["detail"]):
+                out = {"run": "PASS", "run_detail": "launch failed as expected: " + r["detail"][-200:]}
+            elif r["status"] in ("PASS", "LAUNCH"):
+                out = {"run": "FAIL", "run_detail": "expected a launch error /%s/, got %s: %s" % (
+                    m.group(1), r["status"], r["detail"][-200:])}
         if not a.no_air:
             try:
                 out.update(air_case(f, a.ptx2metallib))

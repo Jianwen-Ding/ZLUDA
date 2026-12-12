@@ -1052,7 +1052,42 @@ pub(crate) unsafe fn run_kernel(l: &KernelLaunch) -> CUresult {
         Ok(t) => t,
         Err(e) => return report(e, CUDA_ERROR_OUT_OF_MEMORY),
     };
-    let r = launch_result(f.kernel.launch(l.grid, l.block, &l.params, dynamic_shared));
+    // thread-block clusters on the Metal backend (the AGX backend does the same from its record): a cluster of C CTAs
+    // is one threadgroup (air_lower.cpp resolveCluster), the grid divided by the cluster dims, the threadgroup's z
+    // multiplied by C
+    let (grid, block, dynamic_shared) = match f.info.cluster {
+        Some(cd) if f.kernel.agx().is_none() => {
+            if (0..3).any(|d| cd[d] == 0 || l.grid[d] % cd[d] != 0) {
+                return report(format!("grid {:?} is not a multiple of the cluster dims {:?}", l.grid, cd),
+                              CUDA_ERROR_INVALID_CLUSTER_SIZE);
+            }
+            let n: u32 = cd.iter().product();
+            ([0, 1, 2].map(|d| l.grid[d] / cd[d]), [l.block[0], l.block[1], l.block[2] * n], dynamic_shared * n)
+        }
+        _ => (l.grid, l.block, dynamic_shared),
+    };
+    // per-CTA global memory (wgmma scratch, tcgen05 tensor memory) on the Metal backend: one region of
+    // f.info.percta_bytes per CTA, for this launch only
+    let mut percta = 0;
+    if f.info.percta_bytes != 0 && f.kernel.agx().is_none() {
+        let n = grid.iter().map(|&x| x as u64).product::<u64>();
+        match crate::backend::alloc(n.max(1) * f.info.percta_bytes) {
+            Ok(a) => percta = a,
+            Err(e) => {
+                crate::device_rt::after_launch(&f.devrt, token);
+                return report(format!("per-CTA memory of {}: {e}", f.info.name), CUDA_ERROR_OUT_OF_MEMORY);
+            }
+        }
+    }
+    let mut r = launch_result(f.kernel.launch(grid, block, &l.params, dynamic_shared, percta));
+    if percta != 0 {
+        if let Err(e) = crate::backend::synchronize() {
+            if r == CUDA_SUCCESS {
+                r = report(e, CUDA_ERROR_LAUNCH_FAILED);
+            }
+        }
+        crate::backend::free(percta);
+    }
     crate::device_rt::after_launch(&f.devrt, token);
     check_fault_record(f.fault, &f.info.name);
     r
@@ -1149,7 +1184,8 @@ pub unsafe extern "system" fn cuLaunchKernelEx(
             }
             4 => {
                 let d = [a.value[0] as u32, (a.value[0] >> 32) as u32, a.value[1] as u32];
-                let own = (*(l.f as *const Function)).kernel.agx().and_then(|k| k.record().cluster);
+                let lf = &*(l.f as *const Function);
+                let own = lf.kernel.agx().and_then(|k| k.record().cluster).or(lf.info.cluster);
                 if d.iter().product::<u32>() > 1 && own != Some(d) {
                     return report("launch-time thread block clusters are not supported".into(),
                                   CUDA_ERROR_NOT_SUPPORTED);

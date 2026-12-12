@@ -769,12 +769,19 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
             // query_cancel: the response is always the failure response (0)
             let Some(d) = ops.first() else { return err("clusterlaunchcontrol.query_cancel operands") };
             let t = if has(m, "pred") { ScalarType::Pred } else { ScalarType::B32 };
-            if let ast::ParsedOperand::VecPack(_) = d.op {
-                return err("clusterlaunchcontrol.query_cancel vector");
+            // get_first_ctaid.v4.b32.b128 {x, y, z, _}: the vector form (the ctaid of the failure response is undefined: 0)
+            if let ast::ParsedOperand::VecPack(v) = &d.op {
+                if v.len() != 4 {
+                    return err("clusterlaunchcontrol.query_cancel vector");
+                }
+                return Call::new("mem_zero32x4").dst_vec(d.op.clone(), 4, ScalarType::B32).build();
             }
             Call::new(if t == ScalarType::Pred { "mem_false" } else { "mem_zero32" }).dst(d.op.clone(), t).build()
         }
-        "griddepcontrol" | "setmaxnreg" => Call::new("mem_nop").build(),
+        // pmevent{.mask} a: a performance monitor event (no observable effect on the program)
+        "griddepcontrol" | "setmaxnreg" | "pmevent" => Call::new("mem_nop").build(),
+        // brkpt: "suspends execution"; with no debugger attached the kernel stops as trap does
+        "brkpt" if ops.is_empty() => Some(Ok(ast::Instruction::Trap {})),
         "ldu" => {
             let [d, a] = ops else { return err("ldu operands") };
             let Some(a) = addr(a) else { return err("ldu address") };

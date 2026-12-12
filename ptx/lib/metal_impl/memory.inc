@@ -210,9 +210,15 @@
         {
             // the other SIMD groups make progress meanwhile: test_wait observes once, try_wait polls until the phase
             // completes or (its time limit, PTX ISA 9.7.13.15.16) no mbarrier changed state for MB_POLL_IDLE polls
-            uint32_t idle = 0;
+            // Every 256 polls the waiting lanes meet at a SIMD-group operation: lanes of the same SIMD group that are
+            // behind them in the program (a predicated arrive or copy before the wait loop: on a GPU the divergent
+            // branch is run before the lanes reconverge at the loop) get their turn at their own SIMD-group operations
+            // (mem_serial's ballot) there; without it the polling lanes would never stop for them.
+            uint32_t idle = 0, polls = 0;
             while (!done && (ctrl & 2) && idle < MB_POLL_IDLE)
             {
+                if ((++polls & 255u) == 0 && (uint32_t)air_simd_ballot(true) == 0u)
+                    break;
                 done = mb_done(a, v, ctrl, &rp);
                 uint32_t e = __atomic_load_n(&__zluda_cluster_mb_epoch, __ATOMIC_ACQUIRE);
                 if (e != epoch)
@@ -1344,3 +1350,5 @@
     void FUNC(clc_try_cancel_g)(uint8_t *a, uint64_t *mb, uint32_t all) { __zluda_ptx_impl_clc_try_cancel((SHARED_SPACE uint8_t *)a, (SHARED_SPACE uint64_t *)mb, all); }
     bool FUNC(mem_false)() { return false; }
     uint32_t FUNC(mem_zero32)() { return 0; }
+    typedef uint32_t MemU4 __attribute__((ext_vector_type(4)));
+    MemU4 FUNC(mem_zero32x4)() { return MemU4{0, 0, 0, 0}; }

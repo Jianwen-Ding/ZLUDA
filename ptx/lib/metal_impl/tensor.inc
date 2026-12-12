@@ -81,18 +81,39 @@
         uint32_t off = a >= b ? (a - b) % st : a;
         return b + (uint32_t)r * st + off;
     }
+    // A descriptor holds bits 4-17 of a shared memory address. On the AGX path a shared address is the offset in the
+    // threadgroup's window and is used as it is (both anchors are null there). On the Metal path (air_lower.cpp
+    // resolves the anchors per kernel) the pointer is rebuilt from a known one whose address agrees in its low 18 bits:
+    // the dynamic shared memory when the address lies in it, else the static .shared variables (within 128 KiB of
+    // the anchor, one of them), so the access is a GEP from a threadgroup pointer, which Metal can express.
+    SHARED_SPACE uint8_t *__zluda_metal_shared_anchor(uint32_t dynamic);
+    uint32_t __zluda_metal_dynamic_smem_size();
+    MX_INL const SHARED_SPACE uint8_t *tn_shptr(uint32_t a)
+    {
+        SHARED_SPACE uint8_t *st = __zluda_metal_shared_anchor(0), *dy = __zluda_metal_shared_anchor(1);
+        if (dy)
+        {
+            uint32_t off = (a - (uint32_t)(uintptr_t)dy) & 0x3FFFFu;
+            if (off < __zluda_metal_dynamic_smem_size() || !st) return dy + off;
+        }
+        if (st) return st + (((int32_t)((a - (uint32_t)(uintptr_t)st) << 14)) >> 14);
+        return (const SHARED_SPACE uint8_t *)(uintptr_t)a;
+    }
+    // the full (32-bit) address of a descriptor's address
+    MX_INL uint32_t tn_shaddr(uint32_t a) { return (uint32_t)(uintptr_t)tn_shptr(a); }
     MX_INL uint32_t tn_rdsh(uint32_t a, int nb)
     {
-        if (nb == 1) return *(const SHARED_SPACE uint8_t *)(uintptr_t)a;
-        if (nb == 2) return *(const SHARED_SPACE uint16_t *)(uintptr_t)a;
-        return *(const SHARED_SPACE uint32_t *)(uintptr_t)a;
+        const SHARED_SPACE uint8_t *p = tn_shptr(a);
+        if (nb == 1) return *p;
+        if (nb == 2) return *(const SHARED_SPACE uint16_t *)p;
+        return *(const SHARED_SPACE uint32_t *)p;
     }
     // element (mn, k) of the tile of descriptor d (wgElem), w bits per element
     MX_INL uint32_t tn_elem(const TnDesc &d, bool km, int w, int mn, int k)
     {
         int bo = tn_eo(d.swz, km, 128 / w, mn, k, d.lbo * 8 / w, d.sbo * 8 / w) * w;
         int a = tn_swizzle(d.swz, d.start + (bo >> 3), d.base);
-        return (tn_rdsh(tn_smap((uint32_t)a, d.cta), w >= 8 ? w / 8 : 1) >> (bo & 7)) & mx_mask(w);
+        return (tn_rdsh(d.cta >= 0 ? tn_smap(tn_shaddr((uint32_t)a), d.cta) : (uint32_t)a, w >= 8 ? w / 8 : 1) >> (bo & 7)) & mx_mask(w);
     }
     // negation of float elements (imm-scale = -1): the sign bit
     MX_INL uint32_t tn_neg(int t, bool neg, uint32_t v)
@@ -583,6 +604,9 @@ extern "C++"
                 }
             }
         }
+        // tcgen05.st is warp-collective: the warp's store is one operation, complete (for tcgen05.wait::st and the
+        // loads of any lane after it) once every lane has written its cells
+        air_simdgroup_barrier(1, 1);
     }
 }
 #define TN_LDST(NV)                                                                                     \

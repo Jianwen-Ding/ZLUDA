@@ -122,6 +122,15 @@
         return TxS4{(uint16_t)r.x, (uint16_t)r.y, (uint16_t)r.z, (uint16_t)r.w};
     }
     TxL4 FUNC(mm_ld4_64)(uint64_t h, uint32_t ctrl) { return mm_ld(h, ctrl); }
+    // .v8 (16-bit and 8-bit element types only: .f16 .bf16 .e5m2x2 .e4m3x2 .e5m2 .e4m3, 8-bit ones in 16-bit registers)
+    typedef uint16_t MmS8 __attribute__((ext_vector_type(8)));
+    MmS8 FUNC(mm_ld8_16)(uint64_t h, uint32_t ctrl)
+    {
+        uint32_t eb = (ctrl >> 16) & 15;
+        TxL4 lo = mm_ld(h, ctrl), hi = mm_ld(h + 4 * eb, ctrl);
+        return MmS8{(uint16_t)lo.x, (uint16_t)lo.y, (uint16_t)lo.z, (uint16_t)lo.w,
+                    (uint16_t)hi.x, (uint16_t)hi.y, (uint16_t)hi.z, (uint16_t)hi.w};
+    }
 
     // multimem.st / red: st / red on each buffer (red: a read-modify-write of each element, compare-and-swap loops)
     static inline void mm_rmw(uint64_t addr, uint32_t eb, uint32_t ctrl, uint64_t v)
@@ -170,6 +179,12 @@
     void FUNC(mm_st_32)(uint64_t h, TxU4 v, uint32_t ctrl) { mm_st(h, TxL4{v.x, v.y, v.z, v.w}, ctrl); }
     void FUNC(mm_st_16)(uint64_t h, TxS4 v, uint32_t ctrl) { mm_st(h, TxL4{v.x, v.y, v.z, v.w}, ctrl); }
     void FUNC(mm_st_64)(uint64_t h, TxL4 v, uint32_t ctrl) { mm_st(h, v, ctrl); }
+    void FUNC(mm_st8_16)(uint64_t h, MmS8 v, uint32_t ctrl)
+    {
+        uint32_t eb = (ctrl >> 16) & 15;
+        mm_st(h, TxL4{v.s0, v.s1, v.s2, v.s3}, ctrl);
+        mm_st(h + 4 * eb, TxL4{v.s4, v.s5, v.s6, v.s7}, ctrl);
+    }
 
     // ---------------------------------------------------------------- fabric (ptx_mm.sail exec_fabric)
     // the logical endpoints of the .fabric harness directive: 16 entries of 8 words (id + 1, size, buffer count, up to 5

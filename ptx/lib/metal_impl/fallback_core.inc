@@ -161,31 +161,60 @@
         }
         return (uint32_t)v;
     }
-    // vmad: ctrl as video_scalar, plus po 18, neg a/b/c 19-21, shift 22-23 (1 = shr7, 2 = shr15)
+    // vmad: ctrl as video_scalar, plus po 18, neg a/b/c 19-21, shift 22-23 (1 = shr7, 2 = shr15). The ISA's
+    // pseudo-code (9.7.18.2) on a 128-bit tmp (hi, lo): tmp = ta * tb, complemented with lsb = 1 for a negated
+    // product (or c complemented for a negated c; .po: lsb = 1 alone), plus c (sign-extended when the result is
+    // signed) plus lsb, shifted right arithmetically, the low 64 bits clamped to the 32-bit range with .sat
     uint32_t FUNC(vmad)(uint32_t a, uint32_t b, uint32_t c, uint32_t ctrl)
     {
         bool as = (ctrl >> 5) & 1, bs = (ctrl >> 6) & 1, sat = (ctrl >> 7) & 1, po = (ctrl >> 18) & 1;
         bool na = (ctrl >> 19) & 1, nb = (ctrl >> 20) & 1, nc = (ctrl >> 21) & 1;
         int64_t ta = vsel((ctrl >> 10) & 15, as, a), tb = vsel((ctrl >> 14) & 15, bs, b);
         bool sf = as || bs || (na != nb) || nc;
-        int64_t p = ta * tb;
-        if (!po && na != nb)
-            p = ~p;
-        int64_t cr = (int64_t)c;
-        int64_t cc = (po || na != nb) ? cr : (nc ? ~cr : cr);
-        int64_t l = (po || na != nb || nc) ? 1 : 0;
-        int64_t c32 = cc & 0xFFFFFFFFll;
-        if (sf && (c32 >> 31))
-            c32 -= 0x100000000ll;
-        int64_t v = p + c32 + l;
+        // |ta|, |tb| < 2^32: the magnitude of the product fits in 64 bits
+        uint64_t mag = (uint64_t)(ta < 0 ? -ta : ta) * (uint64_t)(tb < 0 ? -tb : tb);
+        bool neg = (ta < 0) != (tb < 0) && mag != 0;
+        uint64_t lo = neg ? 0 - mag : mag;
+        int64_t hi = neg ? -1 : 0;
+        uint32_t cc = c;
+        uint64_t lsb = 0;
+        if (po)
+            lsb = 1;
+        else if (na != nb)
+        {
+            lo = ~lo;
+            hi = ~hi;
+            lsb = 1;
+        }
+        else if (nc)
+        {
+            cc = ~cc;
+            lsb = 1;
+        }
+        uint64_t clo = (sf && (cc >> 31)) ? (uint64_t)(int64_t)(int32_t)cc : (uint64_t)cc;
+        int64_t chi = (sf && (cc >> 31)) ? -1 : 0;
+        uint64_t s1 = lo + clo;
+        hi += chi + (s1 < lo);
+        uint64_t s2 = s1 + lsb;
+        hi += (s2 < s1);
+        lo = s2;
         uint32_t sh = (ctrl >> 22) & 3;
-        if (sh == 1)
-            v >>= 7;
-        else if (sh == 2)
-            v >>= 15;
+        int k = sh == 1 ? 7 : sh == 2 ? 15 : 0;
+        if (k)
+        {
+            lo = (lo >> k) | ((uint64_t)hi << (64 - k));
+            hi >>= k;
+        }
         if (sat)
-            v = clamp32(v, sf);
-        return (uint32_t)v;
+        {
+            if (sf)
+            {
+                int64_t v = (int64_t)lo;
+                return (uint32_t)(v < -2147483648ll ? -2147483648ll : v > 2147483647ll ? 2147483647ll : v);
+            }
+            return lo > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)lo;
+        }
+        return (uint32_t)lo;
     }
     static inline int64_t velem(bool sgn, uint32_t a, uint32_t b, uint32_t k, int w)
     {

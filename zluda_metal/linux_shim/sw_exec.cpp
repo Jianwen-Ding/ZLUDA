@@ -942,8 +942,11 @@ bool dispatch(CompiledKernel &k, const DispatchArgs &args, std::string &error)
         bindings[i] = args.buffers[i];
         if (args.threadgroupLength[i])
         {
-            tgMemory[i].assign(args.threadgroupLength[i], 0);
-            bindings[MAX_BUFFERS + i] = tgMemory[i].data();
+            // aligned as a threadgroup window's start (1024 bytes: .shared variables declared .align 1024, the
+            // 128-byte swizzle patterns of wgmma / tensor copies, which repeat every 1024 bytes of address)
+            tgMemory[i].assign(args.threadgroupLength[i] + 1024, 0);
+            bindings[MAX_BUFFERS + i] =
+                (void *)(((uintptr_t)tgMemory[i].data() + 1023) & ~(uintptr_t)1023);
         }
     }
     unsigned simdCount = unsigned((threads + SIMD_WIDTH - 1) / SIMD_WIDTH);

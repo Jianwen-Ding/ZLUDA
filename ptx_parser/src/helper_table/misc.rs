@@ -164,7 +164,7 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
                 .imm(m.contains(&"hi") as u64)
                 .build()
         }
-        "bar" | "barrier" if m.contains(&"arrive") => {
+        "bar" | "barrier" if m.contains(&"arrive") && !m.contains(&"cluster") => {
             // bar{.cta}.arrive a, b;  barrier{.cta}.arrive{.aligned} a, b;  (the thread count is required)
             let [a, b] = ops else { return err("bar.arrive operands") };
             Call::new("nbar_arrive").src(a.op.clone(), ScalarType::U32).src(b.op.clone(), ScalarType::U32).build()

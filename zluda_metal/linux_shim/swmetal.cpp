@@ -122,8 +122,11 @@ id devNewBuffer(id, SEL, uint64_t length, uint64_t options)
     BufferObj *b = make<BufferObj>(g_buffer);
     b->length = length;
     b->options = options;
-    size_t alloc = length ? (length + 255) & ~size_t(255) : 256;
-    b->memory = aligned_alloc(256, alloc);
+    // Metal's buffers of a page or more start on a page (the multimem windows of the conformance harness rely on
+    // it, ptx/lib/metal_impl/multimem.inc); smaller ones on 256 bytes (cuMemAlloc's guarantee)
+    size_t align = length >= 4096 ? 4096 : 256;
+    size_t alloc = length ? (length + align - 1) & ~(align - 1) : 256;
+    b->memory = aligned_alloc(align, alloc);
     if (!b->memory)
     {
         delete b;

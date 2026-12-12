@@ -897,6 +897,505 @@ def gen_cvt(rng):
              ["f64"], ["f64"], fs64, lambda a, rnd=rnd: R.f2f_int(a, "f64", rnd), SPEC_CVT)
 
 
+
+# --------------------------------------------------------------------------------------------- more instructions
+# The instructions the families above leave out (coverage.py): fns, the f64 .approx reciprocals, packed bf16,
+# f16 / bf16 transcendentals, mixed precision, packed comparisons, cvt.pack and the video instructions.
+
+def fns_ref(m, base, off):
+    """fns.b32 d, mask, base, offset (9.7.1.17): the |offset|-th set bit of mask counting from base (towards the most
+    significant bit for offset > 0, the least for offset < 0); offset 0: base itself if its bit is set; else all
+    ones"""
+    off = R.to_signed(off, 32)
+    if off == 0:
+        return base if (m >> base) & 1 else 0xFFFFFFFF
+    n, step, p = abs(off) - 1, 1 if off > 0 else -1, base
+    while 0 <= p < 32:
+        if (m >> p) & 1:
+            if n == 0:
+                return p
+            n -= 1
+        p += step
+    return 0xFFFFFFFF
+
+
+def approx64_ref(a, rsqrt):
+    """rcp / rsqrt .approx.ftz.f64 (9.7.3.14, 9.7.3.17): computed from the upper word of a (1.11.20, subnormals
+    flushed), the result's lower word zero. The value is checked against the exact result within a tolerance (the
+    computation itself is unspecified); the lower word separately"""
+    x = R.decode(a & 0xFFFFFFFF00000000, "f64", True)
+    if x.kind == "nan" or (rsqrt and x.sign and x.kind != "zero"):
+        return NAN, 0
+    if x.kind == "zero":
+        return R.encode_inf(x.sign, "f64"), 0
+    if x.kind == "inf":
+        return x.sign << 63, 0
+    import math
+    v = x.mag
+    r = 1 / v if not rsqrt else Fraction(1 / math.sqrt(v)) if v < 2 ** 1000 else Fraction(1) / Fraction(math.isqrt(int(v)))
+    if not rsqrt and x.sign:
+        r = -r
+    bits = R.round_frac(Fraction(r), "f64", "rn", True)[0]
+    if R.decode(bits, "f64", True).kind == "zero" or R.is_subnormal(bits, "f64"):
+        return None  # results at the subnormal boundary: which side the 20-bit rounding falls is unspecified
+    return bits, 0
+
+
+def transc_t(a, fn, t, ftz):
+    """the exact value of ex2 / tanh at type t (None where the result is not a finite nonzero value)"""
+    import math
+    x = R.decode(a, t, ftz)
+    if x.kind in ("nan", "inf"):
+        return None
+    v = float(x.value())
+    r = 2.0 ** v if fn == "ex2" else math.tanh(v)
+    if r == 0 or abs(r) >= float(R.max_finite(t)):
+        return None
+    if ftz and R.rounds_near_normal_boundary(Fraction(r), t):
+        return None
+    bits = R.round_frac(Fraction(r), t, "rn", ftz)[0]
+    if R.decode(bits, t).kind == "zero":
+        return None
+    return bits
+
+
+def sat01(r, t):
+    """.sat: clamp to [0.0, 1.0], NaN -> +0.0 (-0.0 left out: the ISA does not say which zero it gives)"""
+    if r is None:
+        return None
+    if r is NAN:
+        return 0
+    x = R.decode(r, t)
+    if x.kind == "zero":
+        return None if x.sign else r
+    if x.sign:
+        return 0
+    if x.kind == "inf" or x.mag >= 1:
+        return fbits(1, t)
+    return r
+
+
+def mixed_ref(op, ht, rnd, sat, *xs):
+    """mixed precision (9.7.5): the .f16 / .bf16 operands converted to .f32 (exactly), then one f32 operation"""
+    hs = xs[:-1]
+    if any(R.is_nan(h, ht) for h in hs) or R.is_nan(xs[-1], "f32"):
+        r = NAN
+    else:
+        fs = [R.f2f(h, ht, "f32") for h in hs]
+        if op == "add":
+            r = R.fadd(fs[0], xs[-1], "f32", rnd)
+        elif op == "sub":
+            r = R.fadd(fs[0], xs[-1], "f32", rnd, negate_b=True)
+        else:
+            r = R.ffma(fs[0], fs[1], xs[-1], "f32", rnd)
+    return sat01(r, "f32") if sat else r
+
+
+VSEL = {None: (0, 32), "b0": (0, 8), "b1": (8, 8), "b2": (16, 8), "b3": (24, 8), "h0": (0, 16), "h1": (16, 16)}
+
+
+def vpart(v, t, sel):
+    off, w = VSEL[sel]
+    x = (v >> off) & ((1 << w) - 1)
+    return R.to_signed(x, w) if t.startswith("s") else x
+
+
+def vclamp(v, signed, w):
+    lo, hi = (-(1 << (w - 1)), (1 << (w - 1)) - 1) if signed else (0, (1 << w) - 1)
+    return min(max(v, lo), hi)
+
+
+def vprimary(op, ta, tb, clamp=True):
+    if op == "vadd":
+        return ta + tb
+    if op == "vsub":
+        return ta - tb
+    if op == "vabsdiff":
+        return abs(ta - tb)
+    if op == "vmin":
+        return min(ta, tb)
+    if op == "vmax":
+        return max(ta, tb)
+    s = tb & 0xFFFFFFFF
+    s = min(s, 32) if clamp else s & 31
+    return ta << s if op == "vshl" else ta >> s
+
+
+ICMP = {"eq": lambda a, b: a == b, "ne": lambda a, b: a != b, "lt": lambda a, b: a < b, "le": lambda a, b: a <= b,
+        "gt": lambda a, b: a > b, "ge": lambda a, b: a >= b}
+
+
+def video_ref(op, dt, at, bt, sat, sec, asel, bsel, dsel, a, b, c, clamp=True, cmp=None):
+    """scalar video instructions (9.7.18.1, 9.7.18.2): the selected parts of a and b sign- or zero-extended, the
+    primary operation at full precision, saturation to the destination (or the destination part), then the secondary
+    operation with c or the merge into c"""
+    ta, tb = vpart(a, at, asel), vpart(b, bt, bsel)
+    if op == "vset":
+        tmp = int(ICMP[cmp](ta, tb))
+        signed = False
+    else:
+        tmp = vprimary(op, ta, tb, clamp)
+        signed = dt.startswith("s")
+    if dsel:
+        off, w = VSEL[dsel]
+        if sat and op != "vset":
+            tmp = vclamp(tmp, signed, w)
+        m = ((1 << w) - 1) << off
+        return (c & ~m & 0xFFFFFFFF) | ((tmp << off) & m)
+    if sat and op != "vset":
+        tmp = vclamp(tmp, signed, 32)
+    cv = R.to_signed(c, 32) if signed else c
+    if sec == "add":
+        tmp = tmp + cv
+    elif sec == "min":
+        tmp = min(tmp, cv)
+    elif sec == "max":
+        tmp = max(tmp, cv)
+    return tmp & 0xFFFFFFFF
+
+
+def simd_ref(op, n, dt, at, bt, sat, acc, asel, bsel, mask, a, b, c, cmp=None):
+    """SIMD video instructions (9.7.18.3): n lanes of 32/n bits; the source selectors pick lanes of the concatenation
+    {b, a} (default: a's lanes for a, b's lanes for b); each lane saturated to the destination lane; .add: c plus the
+    sum of the lanes in the mask; otherwise lanes outside the mask come from c"""
+    w = 32 // n
+    ab = a | (b << 32)
+
+    def el(t, k):
+        x = (ab >> (k * w)) & ((1 << w) - 1)
+        return R.to_signed(x, w) if t.startswith("s") else x
+    asel = asel or list(range(n))
+    bsel = bsel or list(range(n, 2 * n))
+    mask = mask if mask is not None else list(range(n))
+    total, r = 0, 0
+    for lane in range(n):
+        x, y = el(at, asel[lane]), el(bt, bsel[lane])
+        if op == "vset":
+            v = int(ICMP[cmp](x, y))
+        elif op == "vavrg":
+            v = (x + y + 1) >> 1 if x + y >= 0 else (x + y) >> 1
+        else:
+            v = vprimary(op, x, y)
+            if sat:
+                v = vclamp(v, dt.startswith("s"), w)
+        if acc:
+            if lane in mask:
+                total += v
+        else:
+            lv = v if lane in mask else (c >> (lane * w))
+            r |= (lv & ((1 << w) - 1)) << (lane * w)
+    return ((c + total) if acc else r) & 0xFFFFFFFF
+
+
+def selname(sel, kind):
+    """a SIMD selector list (lane 0 first) as its PTX suffix (highest lane first)"""
+    return "." + kind + "".join(str(k) for k in reversed(sel))
+
+
+def vmad_ref(dt, at, bt, sat, shift, asel, bsel, a, b, c, na=False, nb=False, nc=False, po=False):
+    """vmad.dtype.atype.btype{.po}{.sat}{.shr7,.shr15} d, {-}a, {-}b, {-}c (9.7.18.2), the ISA's pseudo-code: the
+    product of the selected parts at full precision; a negated product is complemented (lsb = 1), else a negated c
+    (lsb = 1); .po adds 1 alone; c sign-extended when the result is signed (a signed source or any negation); the
+    sum shifted right arithmetically, its low 64 bits clamped to the 32-bit range with .sat"""
+    ta, tb = vpart(a, at, asel), vpart(b, bt, bsel)
+    signed = at.startswith("s") or bt.startswith("s") or na != nb or nc
+    tmp, lsb = ta * tb, 0
+    if po:
+        lsb = 1
+    elif na != nb:
+        tmp, lsb = ~tmp, 1
+    elif nc:
+        c, lsb = c ^ 0xFFFFFFFF, 1
+    tmp = tmp + (R.to_signed(c, 32) if signed else c) + lsb
+    if shift:
+        tmp >>= shift
+    res = tmp & ((1 << 64) - 1)
+    if sat:
+        res = vclamp(R.to_signed(res, 64), True, 32) if signed else min(res, 0xFFFFFFFF)
+    return res & 0xFFFFFFFF
+
+
+def gen_more(rng):
+    spec_i = "9.7.1 Integer Arithmetic Instructions"
+    # fns
+    sp = int_specials("b32")
+    vecs = [(m, b, o) for m in sp[:12] for b in (0, 1, 7, 15, 16, 30, 31) for o in (0, 1, 2, 3, 0xFFFFFFFF, 0xFFFFFFFE, 5, 0xFFFFFFF0)]
+    vecs += [(rng.getrandbits(32), rng.randint(0, 31), rng.randint(-33, 33) & 0xFFFFFFFF) for _ in range(500)]
+    case("bits", "fns_b32", "fns.b32 (n-th set bit from base)", "fns.b32 {d0}, {a}, {b}, {c};", ["b32", "u32", "s32"],
+         ["b32"], vecs, fns_ref, spec_i + ", fns", version="7.8", target="sm_80")
+
+    # rcp / rsqrt .approx.ftz.f64: the value within 2^-19 of the exact result, the lower word zero
+    fs = float_specials("f64") + float_vals("f64", rng, 400)
+    for nm, rs in (("rcp", False), ("rsqrt", True)):
+        vec = [(x,) for x in fs if not rs or not x >> 63 or R.decode(x, "f64").kind in ("zero", "nan")]
+        case("approx", "%s_approx_ftz_f64" % nm, "%s.approx.ftz.f64 (from the upper word; lower word zero)" % nm,
+             "%s.approx.ftz.f64 {d0}, {a}; mov.b64 {{%%t0, %%t1}}, {d0}; mov.b32 {d1}, %%t0;" % nm, ["f64"],
+             ["f64", "u32"], vec, lambda a, rs=rs: approx64_ref(a, rs), SPEC_F + ", " + nm, tol=(0, 2 ** -19, 0))
+
+    # packed bf16
+    spec_h = "9.7.4 Half Precision Floating-Point Instructions"
+    t = "bf16"
+    sp = float_specials(t)
+    halves = list(zip(sp, reversed(sp))) + list(zip(float_vals(t, rng, 300), float_vals(t, rng, 300)))
+    packed = [h0 | (h1 << 16) for h0, h1 in halves]
+    two = list(zip(packed, packed[7:] + packed[:7])) + list(zip(packed, packed[::-1]))
+    three = [(a, b, c) for (a, b), c in zip(two, packed[3:] + packed[:3] + packed)]
+
+    def lanes(f, *xs):
+        r0, r1 = f(*[x & 0xFFFF for x in xs]), f(*[x >> 16 for x in xs])
+        if r0 is NAN or r1 is NAN or r0 is None or r1 is None:
+            return None
+        return r0 | (r1 << 16)
+    for op, f in [("add", lambda a, b: R.fadd(a, b, t)), ("sub", lambda a, b: R.fadd(a, b, t, negate_b=True)),
+                  ("mul", lambda a, b: R.fmul(a, b, t))]:
+        case("bf16", "%s_rn_bf16x2" % op, "%s.rn.bf16x2" % op, "%s.rn.bf16x2 {d0}, {a}, {b};" % op,
+             ["bf16x2", "bf16x2"], ["bf16x2"], two, lambda a, b, f=f: lanes(f, a, b), spec_h + ", " + op,
+             version="7.8", target="sm_90")
+    case("bf16", "fma_rn_bf16x2", "fma.rn.bf16x2", "fma.rn.bf16x2 {d0}, {a}, {b}, {c};", ["bf16x2"] * 3, ["bf16x2"],
+         three, lambda a, b, c: lanes(lambda x, y, z: R.ffma(x, y, z, t), a, b, c), spec_h + ", fma", version="7.8")
+    for op in ("min", "max"):
+        case("bf16", "%s_bf16x2" % op, "%s.bf16x2" % op, "%s.bf16x2 {d0}, {a}, {b};" % op, ["bf16x2", "bf16x2"],
+             ["bf16x2"], two, lambda a, b, op=op: lanes(lambda x, y: R.fminmax(x, y, t, op == "max"), a, b),
+             spec_h + ", " + op, version="7.8")
+
+    # f16 / bf16 transcendentals (within the ISA's maximum relative error)
+    for ht, ins_, fn, lo, hi, ftz, tol, sm in [
+            ("f16", "ex2.approx.f16", "ex2", -14.0, 15.9, False, (1, 2 ** -9.9, 0), "sm_75"),
+            ("bf16", "ex2.approx.ftz.bf16", "ex2", -126.0, 127.9, True, (1, 2 ** -7, 0), "sm_90"),
+            ("f16", "tanh.approx.f16", "tanh", -6.0, 6.0, False, (1, 2 ** -10.987, 0), "sm_75"),
+            ("bf16", "tanh.approx.bf16", "tanh", -6.0, 6.0, False, (1, 2 ** -8, 0), "sm_90")]:
+        vec = [(x,) for x in float_vals(ht, rng, 400, lo, hi)] + [(fbits(k, ht),) for k in range(-5, 6) if k]
+        case("approx", ins_.replace(".", "_"), ins_ + " (within the ISA's maximum error)",
+             ins_ + " {d0}, {a};", [ht], [ht], vec, lambda a, fn=fn, ht=ht, ftz=ftz: transc_t(a, fn, ht, ftz),
+             spec_h + ", " + fn, tol=tol, version="7.8", target=sm)
+        # the packed form: each half on its own
+        pk = [(vec[i][0] | (vec[-1 - i][0] << 16),) for i in range(len(vec))]
+        pt = ht + "x2"
+
+        def plane(a, fn=fn, ht=ht, ftz=ftz):
+            r0, r1 = transc_t(a & 0xFFFF, fn, ht, ftz), transc_t(a >> 16, fn, ht, ftz)
+            return None if r0 is None or r1 is None else ((r0, r1),)
+        case("approx", ins_.replace(".", "_").replace(ht, pt), ins_.replace(ht, pt) + " (within the maximum error)",
+             ins_.replace(ht, pt) + " {d0}, {a};", [pt], [pt], pk, plane, spec_h + ", " + fn, tol=tol, version="7.8",
+             target=sm)
+
+    # mixed precision: add / sub / fma .f32.{f16,bf16}
+    spec_m = "9.7.5 Mixed Precision Floating-Point Instructions"
+    for ht in ("f16", "bf16"):
+        hs = float_specials(ht) + float_vals(ht, rng, 200)
+        f32s = float_specials("f32") + float_vals("f32", rng, 200)
+        two = [(h, f) for h, f in zip(hs, f32s)] + [(h, f) for h, f in zip(hs, f32s[::-1])] + \
+              [(h, R.f2f(h2, ht, "f32") ^ 0x80000000) for h, h2 in zip(hs, hs) if not R.is_nan(h, ht)]
+        three = [(h, h2, f) for (h, f), h2 in zip(two, hs[5:] + hs[:5] + hs + hs)]
+        for rnd in RNDS:
+            for sat in (False, True):
+                m = ".sat" if sat else ""
+                for op in ("add", "sub"):
+                    case("mixed", "%s_%s%s_f32_%s" % (op, rnd, m.replace(".", "_"), ht),
+                         "%s.%s%s.f32.%s d, a (%s), c (f32)" % (op, rnd, m, ht, ht),
+                         "%s.%s%s.f32.%s {d0}, {a}, {b};" % (op, rnd, m, ht), [ht, "f32"], ["f32"], two,
+                         lambda a, c, op=op, rnd=rnd, sat=sat, ht=ht: mixed_ref(op, ht, rnd, sat, a, c),
+                         spec_m + ", " + op, version="8.6", target="sm_100")
+                case("mixed", "fma_%s%s_f32_%s" % (rnd, m.replace(".", "_"), ht),
+                     "fma.%s%s.f32.%s d, a, b (%s), c (f32)" % (rnd, m, ht, ht),
+                     "fma.%s%s.f32.%s {d0}, {a}, {b}, {c};" % (rnd, m, ht), [ht, ht, "f32"], ["f32"], three,
+                     lambda a, b, c, rnd=rnd, sat=sat, ht=ht: mixed_ref("fma", ht, rnd, sat, a, b, c),
+                     spec_m + ", fma", version="8.6", target="sm_100")
+
+    # packed comparisons: setp / set on f16x2 and bf16x2 (each half on its own; p / the low half for the low halves)
+    spec_c = "9.7.7 Half Precision Comparison Instructions"
+    for pt, sm in (("f16x2", "sm_80"), ("bf16x2", "sm_90")):
+        ht = pt[:-2]
+        sp = float_specials(ht)
+        hv = sp + float_vals(ht, rng, 200)
+        pk = [x | (y << 16) for x, y in zip(hv, hv[::-1])]
+        two = list(zip(pk, pk[3:] + pk[:3])) + [(x, x) for x in pk[:40]] + \
+              [(x, (x & 0xFFFF) | ((x & 0xFFFF) << 16)) for x in pk[:40]]
+        one_ = fbits(1, ht)
+        for op in ("eq", "lt", "ge", "neu", "gtu", "num", "nan"):
+            for ftz in ((False, True) if pt == "f16x2" else (False,)):
+                fz = ".ftz" if ftz else ""
+                hc = lambda a, b, s, op=op, ftz=ftz, ht=ht: R.fcmp(op, (a >> s) & 0xFFFF, (b >> s) & 0xFFFF, ht, ftz)
+                case("cmp", "setp_%s%s_%s" % (op, fz.replace(".", "_"), pt), "setp.%s%s.%s p|q, a, b" % (op, fz, pt),
+                     "setp.%s%s.%s {d0}|{d1}, {a}, {b};" % (op, fz, pt), [pt, pt], ["pred", "pred"], two,
+                     lambda a, b, hc=hc: (int(hc(a, b, 0)), int(hc(a, b, 16))), spec_c + ", setp", version="7.8",
+                     target=sm)
+                case("cmp", "set_%s%s_u32_%s" % (op, fz.replace(".", "_"), pt),
+                     "set.%s%s.u32.%s (0xffff / 0 per half)" % (op, fz, pt),
+                     "set.%s%s.u32.%s {d0}, {a}, {b};" % (op, fz, pt), [pt, pt], ["b32"], two,
+                     lambda a, b, hc=hc: (0xFFFF if hc(a, b, 0) else 0) | ((0xFFFF if hc(a, b, 16) else 0) << 16),
+                     spec_c + ", set", version="7.8", target=sm)
+                case("cmp", "set_%s%s_%s_%s" % (op, fz.replace(".", "_"), pt, pt),
+                     "set.%s%s.%s.%s (1.0 / 0.0 per half)" % (op, fz, pt, pt),
+                     "set.%s%s.%s.%s {d0}, {a}, {b};" % (op, fz, pt, pt), [pt, pt], ["b32"], two,
+                     lambda a, b, hc=hc, one_=one_: (one_ if hc(a, b, 0) else 0) | ((one_ if hc(a, b, 16) else 0) << 16),
+                     spec_c + ", set", version="7.8", target=sm)
+
+    # cvt.pack.sat: two saturated s32 values packed (with c's bits above them)
+    sp = int_specials("s32") + [0xFFFFFFFF - k for k in range(10)] + list(range(20))
+    vals = sp + int_vals("s32", rng, 200)
+    three = [(a, b, c) for a, b, c in zip(vals, vals[::-1], int_vals("b32", rng, len(vals)))]
+    three += [(a, b, 0xFFFFFFFF) for a, b in zip(vals[:40], vals[5:45])]
+    for ct in ("u2", "s2", "u4", "s4", "u8", "s8"):
+        w = int(ct[1:])
+
+        def pk3(a, b, c, w=w, sg=ct[0] == "s"):
+            sa = vclamp(R.to_signed(a, 32), sg, w) & ((1 << w) - 1)
+            sb = vclamp(R.to_signed(b, 32), sg, w) & ((1 << w) - 1)
+            return ((c << (2 * w)) | (sa << w) | sb) & 0xFFFFFFFF
+        case("cvt", "cvt_pack_sat_%s_s32_b32" % ct, "cvt.pack.sat.%s.s32.b32 d, a, b, c" % ct,
+             "cvt.pack.sat.%s.s32.b32 {d0}, {a}, {b}, {c};" % ct, ["s32", "s32", "b32"], ["b32"], three, pk3,
+             SPEC_CVT + ", cvt.pack", version="8.1", target="sm_80")
+    for ct in ("u16", "s16"):
+        def pk2(a, b, sg=ct[0] == "s"):
+            sa = vclamp(R.to_signed(a, 32), sg, 16) & 0xFFFF
+            sb = vclamp(R.to_signed(b, 32), sg, 16) & 0xFFFF
+            return (sa << 16) | sb
+        case("cvt", "cvt_pack_sat_%s_s32" % ct, "cvt.pack.sat.%s.s32 d, a, b" % ct,
+             "cvt.pack.sat.%s.s32 {d0}, {a}, {b};" % ct, ["s32", "s32"], ["b32"], [x[:2] for x in three], pk2,
+             SPEC_CVT + ", cvt.pack", version="8.1", target="sm_80")
+
+    gen_video(rng)
+
+
+def gen_video(rng):
+    spec = "9.7.18 Video Instructions"
+    sp = int_specials("b32") + [0x7F, 0x80, 0xFF80, 0x8000, 0x7FFF, 0x80000000, 0x7FFFFFFF, 0xFFFFFF80, 0xFF, 33, 32]
+    v = sp + int_vals("b32", rng, 120)
+    three = [(a, b, c) for a, b, c in zip(v, v[7:] + v[:7], v[::-1])] + [(a, a, b) for a, b in zip(v[:30], v[30:60])]
+    shifts = [(a, s, c) for a, c in zip(v[:40], v[40:80]) for s in (0, 1, 5, 31, 32, 33, 40, 0xFFFFFFFF)]
+    combos = [("u32", "u32", "u32"), ("s32", "s32", "s32"), ("s32", "u32", "s32"), ("u32", "s32", "u32")]
+    tag = lambda *xs: "_".join(x for x in xs if x)
+
+    def add(name, desc, instr, ref, vecs=three):
+        case("video", name, desc, instr, ["b32", "b32", "b32"], ["b32"], vecs, ref, spec, version="7.8",
+             target="sm_80")
+    for op in ("vadd", "vsub", "vabsdiff", "vmin", "vmax"):
+        for dt, at, bt in combos:
+            for sat in (False, True):
+                m = ".sat" if sat else ""
+                add(tag(op, dt, at, bt, "sat" if sat else ""), "%s.%s.%s.%s%s" % (op, dt, at, bt, m),
+                    "%s.%s.%s.%s%s {d0}, {a}, {b};" % (op, dt, at, bt, m),
+                    lambda a, b, c, op=op, dt=dt, at=at, bt=bt, sat=sat:
+                    video_ref(op, dt, at, bt, sat, None, None, None, None, a, b, c))
+        # part selectors
+        for asel, bsel, at, bt in (("b1", "h1", "s32", "u32"), ("h0", "b3", "u32", "s32"), ("b2", "b0", "s32", "s32")):
+            add(tag(op, "s32", at, bt, asel, bsel), "%s.s32.%s.%s d, a.%s, b.%s" % (op, at, bt, asel, bsel),
+                "%s.s32.%s.%s {d0}, {a}.%s, {b}.%s;" % (op, at, bt, asel, bsel),
+                lambda a, b, c, op=op, at=at, bt=bt, asel=asel, bsel=bsel:
+                video_ref(op, "s32", at, bt, False, None, asel, bsel, None, a, b, c))
+        # secondary operations
+        for sec in ("add", "min", "max"):
+            for dt, at, bt, sat in (("s32", "s32", "s32", True), ("u32", "u32", "u32", False)):
+                m = ".sat" if sat else ""
+                add(tag(op, dt, at, bt, "sat" if sat else "", sec), "%s.%s.%s.%s%s.%s d, a, b, c" % (op, dt, at, bt, m, sec),
+                    "%s.%s.%s.%s%s.%s {d0}, {a}, {b}, {c};" % (op, dt, at, bt, m, sec),
+                    lambda a, b, c, op=op, dt=dt, at=at, bt=bt, sat=sat, sec=sec:
+                    video_ref(op, dt, at, bt, sat, sec, None, None, None, a, b, c))
+        # merge into a part of c
+        for dsel, dt, sat in (("b2", "s32", True), ("h1", "u32", True), ("b0", "u32", False), ("h0", "s32", False)):
+            m = ".sat" if sat else ""
+            add(tag(op, dt, "s32", "s32", "sat" if sat else "", "d" + dsel),
+                "%s.%s.s32.s32%s d.%s, a, b, c (merge)" % (op, dt, m, dsel),
+                "%s.%s.s32.s32%s {d0}.%s, {a}, {b}, {c};" % (op, dt, m, dsel),
+                lambda a, b, c, op=op, dt=dt, sat=sat, dsel=dsel:
+                video_ref(op, dt, "s32", "s32", sat, None, None, None, dsel, a, b, c))
+    for op in ("vshl", "vshr"):
+        for dt, at in (("u32", "u32"), ("s32", "s32"), ("u32", "s32")):
+            for mode in ("clamp", "wrap"):
+                for sat in (False, True):
+                    m = ".sat" if sat else ""
+                    add(tag(op, dt, at, "u32", mode, "sat" if sat else ""), "%s.%s.%s.u32%s.%s" % (op, dt, at, m, mode),
+                        "%s.%s.%s.u32%s.%s {d0}, {a}, {b};" % (op, dt, at, m, mode),
+                        lambda a, b, c, op=op, dt=dt, at=at, sat=sat, mode=mode:
+                        video_ref(op, dt, at, "u32", sat, None, None, None, None, a, b, c, clamp=mode == "clamp"),
+                        shifts)
+        add(tag(op, "u32", "u32", "u32", "clamp", "add"), "%s.u32.u32.u32.clamp.add d, a, b, c" % op,
+            "%s.u32.u32.u32.clamp.add {d0}, {a}, {b}, {c};" % op,
+            lambda a, b, c, op=op: video_ref(op, "u32", "u32", "u32", False, "add", None, None, None, a, b, c), shifts)
+    for cmp in ("eq", "ne", "lt", "le", "gt", "ge"):
+        for at, bt in (("u32", "u32"), ("s32", "s32"), ("s32", "u32")):
+            add(tag("vset", at, bt, cmp), "vset.%s.%s.%s" % (at, bt, cmp), "vset.%s.%s.%s {d0}, {a}, {b};" % (at, bt, cmp),
+                lambda a, b, c, at=at, bt=bt, cmp=cmp: video_ref("vset", "u32", at, bt, False, None, None, None, None,
+                                                                 a, b, c, cmp=cmp))
+        add(tag("vset", "s32", "s32", cmp, "add", "b1h0"), "vset.s32.s32.%s.add d, a.b1, b.h0, c" % cmp,
+            "vset.s32.s32.%s.add {d0}, {a}.b1, {b}.h0, {c};" % cmp,
+            lambda a, b, c, cmp=cmp: video_ref("vset", "u32", "s32", "s32", False, "add", "b1", "h0", None, a, b, c,
+                                               cmp=cmp))
+        add(tag("vset", "u32", "u32", cmp, "db3"), "vset.u32.u32.%s d.b3, a, b, c (merge)" % cmp,
+            "vset.u32.u32.%s {d0}.b3, {a}, {b}, {c};" % cmp,
+            lambda a, b, c, cmp=cmp: video_ref("vset", "u32", "u32", "u32", False, None, None, None, "b3", a, b, c,
+                                               cmp=cmp))
+    # vmad without negation: unsigned and signed, part selectors, .shr7 / .shr15, .sat
+    for dt, at, bt, asel, bsel in (("u32", "u32", "u32", "h0", "h1"), ("s32", "s32", "s32", "h1", "h0"),
+                                   ("s32", "s32", "u32", "b0", "b3"), ("u32", "u32", "u32", None, None)):
+        for shift in (0, 7, 15):
+            for sat in (False, True):
+                m = (".sat" if sat else "") + (".shr%d" % shift if shift else "")
+                sa = ".%s" % asel if asel else ""
+                sb = ".%s" % bsel if bsel else ""
+                add(tag("vmad", dt, at, bt, asel, bsel, "sat" if sat else "", "shr%d" % shift if shift else ""),
+                    "vmad.%s.%s.%s%s d, a%s, b%s, c" % (dt, at, bt, m, sa, sb),
+                    "vmad.%s.%s.%s%s {d0}, {a}%s, {b}%s, {c};" % (dt, at, bt, m, sa, sb),
+                    lambda a, b, c, dt=dt, at=at, bt=bt, asel=asel, bsel=bsel, shift=shift, sat=sat:
+                    vmad_ref(dt, at, bt, sat, shift, asel, bsel, a, b, c))
+    # vmad with negated operands and .po
+    for dt, at, bt in (("s32", "s32", "s32"), ("u32", "u32", "u32"), ("s32", "u32", "s32")):
+        for na, nb, nc, po in ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (1, 1, 0, 0), (1, 0, 1, 0), (0, 0, 0, 1)):
+            for sat, shift in ((False, 0), (True, 0), (True, 15), (False, 7)):
+                m = (".po" if po else "") + (".sat" if sat else "") + (".shr%d" % shift if shift else "")
+                ops = "%s{a}.h0, %s{b}.h1, %s{c}" % ("-" if na else "", "-" if nb else "", "-" if nc else "")
+                add(tag("vmad", dt, at, bt, "n%d%d%d" % (na, nb, nc), "po" if po else "", "sat" if sat else "",
+                        "shr%d" % shift if shift else ""),
+                    "vmad.%s.%s.%s%s d, %s" % (dt, at, bt, m, ops.replace("{", "").replace("}", "")),
+                    "vmad.%s.%s.%s%s {d0}, %s;" % (dt, at, bt, m, ops),
+                    lambda a, b, c, dt=dt, at=at, bt=bt, sat=sat, shift=shift, na=na, nb=nb, nc=nc, po=po:
+                    vmad_ref(dt, at, bt, sat, shift, "h0", "h1", a, b, c, bool(na), bool(nb), bool(nc), bool(po)))
+    # full words (the complemented product needs more than 64 bits)
+    for sat, shift in ((False, 0), (True, 0), (True, 7), (False, 15)):
+        m = (".sat" if sat else "") + (".shr%d" % shift if shift else "")
+        add(tag("vmad", "u32", "u32", "u32", "n100", "full", "sat" if sat else "", "shr%d" % shift if shift else ""),
+            "vmad.u32.u32.u32%s d, -a, b, c" % m, "vmad.u32.u32.u32%s {d0}, -{a}, {b}, {c};" % m,
+            lambda a, b, c, sat=sat, shift=shift: vmad_ref("u32", "u32", "u32", sat, shift, None, None, a, b, c, True))
+    # SIMD
+    for n in (2, 4):
+        kind = "h" if n == 2 else "b"
+        for op in ("vadd", "vsub", "vavrg", "vabsdiff", "vmin", "vmax"):
+            for dt, at, bt in (("u32", "u32", "u32"), ("s32", "s32", "s32"), ("s32", "u32", "s32")):
+                for sat in ((False, True) if op != "vavrg" else (False,)):
+                    m = ".sat" if sat else ""
+                    nm = "%s%d" % (op, n)
+                    add(tag(nm, dt, at, bt, "sat" if sat else ""), "%s.%s.%s.%s%s d, a, b, c" % (nm, dt, at, bt, m),
+                        "%s.%s.%s.%s%s {d0}, {a}, {b}, {c};" % (nm, dt, at, bt, m),
+                        lambda a, b, c, op=op, n=n, dt=dt, at=at, bt=bt, sat=sat:
+                        simd_ref(op, n, dt, at, bt, sat, False, None, None, None, a, b, c))
+            nm = "%s%d" % (op, n)
+            add(tag(nm, "s32", "s32", "s32", "add"), "%s.s32.s32.s32.add d, a, b, c" % nm,
+                "%s.s32.s32.s32.add {d0}, {a}, {b}, {c};" % nm,
+                lambda a, b, c, op=op, n=n: simd_ref(op, n, "s32", "s32", "s32", False, True, None, None, None, a, b, c))
+            # selectors and a destination mask
+            asel = [1, 0] if n == 2 else [3, 2, 5, 0]
+            bsel = [3, 0] if n == 2 else [4, 7, 1, 6]
+            mask = [1] if n == 2 else [0, 2]
+            ms = "." + kind + "".join(str(k) for k in sorted(mask, reverse=True))
+            add(tag(nm, "u32", "u32", "u32", "sel"),
+                "%s.u32.u32.u32 d%s, a%s, b%s, c" % (nm, ms, selname(asel, kind), selname(bsel, kind)),
+                "%s.u32.u32.u32 {d0}%s, {a}%s, {b}%s, {c};" % (nm, ms, selname(asel, kind), selname(bsel, kind)),
+                lambda a, b, c, op=op, n=n, asel=asel, bsel=bsel, mask=mask:
+                simd_ref(op, n, "u32", "u32", "u32", False, False, asel, bsel, mask, a, b, c))
+        for cmp in ("eq", "ne", "lt", "le", "gt", "ge"):
+            for at, bt in (("u32", "u32"), ("s32", "s32")):
+                nm = "vset%d" % n
+                add(tag(nm, at, bt, cmp), "%s.%s.%s.%s d, a, b, c" % (nm, at, bt, cmp),
+                    "%s.%s.%s.%s {d0}, {a}, {b}, {c};" % (nm, at, bt, cmp),
+                    lambda a, b, c, n=n, at=at, bt=bt, cmp=cmp:
+                    simd_ref("vset", n, "u32", at, bt, False, False, None, None, None, a, b, c, cmp=cmp))
+            add(tag(nm, "s32", "s32", cmp, "add"), "%s.s32.s32.%s.add d, a, b, c (count)" % (nm, cmp),
+                "%s.s32.s32.%s.add {d0}, {a}, {b}, {c};" % (nm, cmp),
+                lambda a, b, c, n=n, cmp=cmp: simd_ref("vset", n, "u32", "s32", "s32", False, True, None, None, None,
+                                                       a, b, c, cmp=cmp))
+
+
 def ext_reg(v, dt):
     """8-bit results live in 16-bit registers: the ISA extends the chopped result to the register width by the
     destination format (6.5.1, footnote: sign extension for .s8, zero extension for .u8)"""
@@ -914,6 +1413,7 @@ def build():
     gen_float(rng, "f64")
     gen_half(rng)
     gen_cvt(rng)
+    gen_more(random.Random(20261214))
     return CASES
 
 

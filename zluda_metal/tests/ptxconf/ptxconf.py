@@ -378,7 +378,7 @@ def parse_expect_mods(mods):
     """modifiers of .expect: .anynan, .tol ULP REL ABS (an element within ULP units in the last place of the
     expected value, or within REL relative or ABS absolute error, matches)"""
     anynan, tol = False, None
-    for mm in re.finditer(r"\.(anynan|tol)\b((?:\s+[\w.+-]+){0,3})", mods or ""):
+    for mm in re.finditer(r"\.(anynan|tol)\b((?:\s+[\w+-][\w.+-]*){0,3})", mods or ""):
         if mm.group(1) == "anynan":
             anynan = True
         else:
@@ -559,6 +559,8 @@ def run_program(path, lib):
                 r = cuda.cuLaunchKernel(fn, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared, None,
                                         arr, None)
                 if r != 0 or cuda.cuCtxSynchronize() != 0:
+                    if checks:  # an .expect before the failed launch differed
+                        return {"status": "FAIL", "detail": "; ".join(checks)[-1500:]}
                     return {"status": "LAUNCH", "detail": "%s (CUresult %d): %s" % (name, r, cuda.last_error()[-1500:])}
             elif d == "expect":
                 m = re.match(r"(\w+)\s+\.(\w+)\s*(?:@\s*(\w+))?\s*((?:\.(?:anynan|tol\s+[\w.+-]+\s+[\w.+-]+\s+[\w.+-]+)\s*)*)"
@@ -586,6 +588,8 @@ def run_program(path, lib):
                     gv = [w if expect_ok(g, w, ty, anynan, tol) else g for g, w in zip(gv, want)]
                 if gv != want:
                     bad = [(i, hex(g), hex(w)) for i, (g, w) in enumerate(zip(gv, want)) if g != w]
+                    if os.environ.get("PTXCONF_DUMP"):  # every differing element (index, got, expected) on stderr
+                        sys.stderr.write("%s %s\n" % (name, bad))
                     if FAST and all(close(g, w, ty) for g, w in zip(gv, want) if g != w):
                         approx.append("%s: %d/%d within %d ulp, first %s" % (name, len(bad), len(want), ULP, bad[:2]))
                         if ty not in FLOAT_TYPES:

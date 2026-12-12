@@ -213,11 +213,13 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
     } else {
         1
     };
-    if n > 4 {
-        return err("multimem .v8");
+    // .v8 only with 16-bit and 8-bit elements (helpers mm_ld8_16 / mm_st8_16 make two passes of four)
+    if n > 4 && eb > 2 {
+        return err("multimem .v8 with an element wider than 16 bits");
     }
+    let n4 = n.min(4);
     // ctrl: 0-2 op, 3-7 lane type, 8-10 lanes, 11-15 accumulation type, 16-19 element bytes, 20-23 vector length
-    let ctrl = op | code << 3 | lanes << 8 | acc << 11 | eb << 16 | n << 20;
+    let ctrl = op | code << 3 | lanes << 8 | acc << 11 | eb << 16 | n4 << 20;
     // element registers: 8-bit elements live in 16-bit registers or wider
     let et = bits_of(eb.max(2));
     let wide = eb == 8;
@@ -233,13 +235,18 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
             };
             Call::new(format!("mm_ld1_{}", if wide { 64 } else if eb == 2 { 16 } else { 32 })).dst(dop, bits_of(eb.max(2)))
         } else {
+            let w = if n == 8 { 8 } else { 4 };
             let mut o = d.op.clone();
             if let ast::ParsedOperand::VecPack(v) = &mut o {
-                while v.len() < 4 {
+                while v.len() < w {
                     v.push(None);
                 }
             }
-            Call::new(format!("mm_ld4_{}", if wide { 64 } else if eb == 2 { 16 } else { 32 })).dst_vec(o, 4, et)
+            if n == 8 {
+                Call::new("mm_ld8_16").dst_vec(o, 8, et)
+            } else {
+                Call::new(format!("mm_ld4_{}", if wide { 64 } else if eb == 2 { 16 } else { 32 })).dst_vec(o, 4, et)
+            }
         };
         return call.src(a.op.clone(), ScalarType::B64).imm(ctrl).build();
     }
@@ -252,9 +259,10 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
             o => o.clone(),
         };
         let red = m.contains(&"red") as u64;
-        return Call::new(format!("mm_st_{}", if wide { 64 } else if eb == 2 { 16 } else { 32 }))
+        let name = if n == 8 { "mm_st8_16".to_string() } else { format!("mm_st_{}", if wide { 64 } else if eb == 2 { 16 } else { 32 }) };
+        return Call::new(name)
             .src(a.op.clone(), ScalarType::B64)
-            .src_vec(vv, 4, et)
+            .src_vec(vv, if n == 8 { 8 } else { 4 }, et)
             .imm(ctrl | red << 24)
             .build();
     }

@@ -5066,6 +5066,16 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
                 o = cx->getSuccessOrdering(), ss = cx->getSyncScopeID();
             if (ss == SyncScope::SingleThread)
                 continue;
+            // .shared memory is seen by the CTA's threads only: a threadgroup fence orders it (and the thread's
+            // other accesses) for every thread that can observe the operation
+            Value *ptr = getLoadStorePointerOperand(i);
+            if (auto *rmw = dyn_cast<AtomicRMWInst>(i))
+                ptr = rmw->getPointerOperand();
+            else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(i))
+                ptr = cx->getPointerOperand();
+            if (ptr && (ptr->getType()->getPointerAddressSpace() == air::Threadgroup ||
+                        ptr->getType()->getPointerAddressSpace() == amd::Shared))
+                ss = m.getContext().getOrInsertSyncScopeID("workgroup");
             bool rel = isReleaseOrStronger(o), acq = isAcquireOrStronger(o);
             if (!rel && !acq)
                 continue;

@@ -70,4 +70,9 @@ cases test that exactly, subnormals and directed roundings included.
 
 ## Known limits (`expected.json`)
 
-None at present: every case passes. A case that is expected not to pass goes into `expected.json` with its reason.
+A case that is expected not to pass goes into `expected.json` with its reason.
+
+* **Recursion depth.** AIR has no recursive calls, so `ptx_parser/src/preprocess_calls.rs` unrolls a recursive
+  function to a fixed depth (`RECURSION_DEPTH`, 8). A call beyond it traps, and the launch reports the trap rather
+  than computing a wrong value. `hand/recursion` checks calls within the depth; `hand/recursion_deep` goes past
+  it.

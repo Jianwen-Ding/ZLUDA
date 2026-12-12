@@ -1670,11 +1670,12 @@ bool lowerIntrinsic(CallInst *ci)
     case Intrinsic::dbg_declare:
     case Intrinsic::dbg_value:
     case Intrinsic::dbg_label:
-    case Intrinsic::trap:
     case Intrinsic::debugtrap:
     case Intrinsic::experimental_noalias_scope_decl:
     case Intrinsic::sideeffect:
     case Intrinsic::donothing:
+        return replace(nullptr);
+    case Intrinsic::trap: // its unreachable is a return (Phase 4)
         return replace(nullptr);
     case Intrinsic::expect:
         return replace(arg(0));
@@ -4694,6 +4695,26 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     }
 
     lap("entry-points");
+    // a trap stops the thread (faultReporting has recorded it for the host): the unreachable after llvm.trap becomes
+    // a return, which no optimization may remove (once the trap is gone, a lone unreachable would make the trapping
+    // path undefined, and the Metal compiler free to delete it)
+    for (Function &f : m)
+    {
+        SmallVector<UnreachableInst *, 4> us;
+        for (Instruction &i : instructions(f))
+            if (auto *ci = dyn_cast<CallInst>(&i); ci && ci->getIntrinsicID() == Intrinsic::trap)
+                if (auto *u = dyn_cast_or_null<UnreachableInst>(ci->getNextNode()))
+                    us.push_back(u);
+        for (UnreachableInst *u : us)
+        {
+            IRBuilder<> rb(u);
+            if (f.getReturnType()->isVoidTy())
+                rb.CreateRetVoid();
+            else
+                rb.CreateRet(PoisonValue::get(f.getReturnType()));
+            u->eraseFromParent();
+        }
+    }
     // ---- Phase 4: instruction / intrinsic lowering ----
     for (Function &f : m)
     {

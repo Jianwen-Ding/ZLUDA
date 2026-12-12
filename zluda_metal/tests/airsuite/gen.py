@@ -606,6 +606,34 @@ def gen_float(rng, t):
             case(tag, "setp_%s%s_%s" % (op, fz.replace(".", "_"), t), "setp.%s%s.%s" % (op, fz, t),
                  "setp.%s%s.%s {d0}, {a}, {b};" % (op, fz, t), [t, t], ["pred"], two,
                  lambda a, b, op=op, ftz=ftz: R.fcmp(op, a, b, t, ftz), SPEC_CMP + ", setp", target=sm)
+    if t == "f32":
+        # .sat: the rounded result clamped to [0.0, 1.0], NaN results +0.0 (-0.0 is left out: the ISA does not say
+        # which zero it gives)
+        def satf(r):
+            if r is None or r is NAN:
+                return 0 if r is NAN else None
+            x = R.decode(r, t)
+            if x.kind == "zero":
+                return None if x.sign else r
+            if x.sign:
+                return 0
+            if x.kind == "inf" or x.mag >= 1:
+                return fbits(1, t)
+            return r
+        for ftz in (False, True):
+            fz = ".ftz" if ftz else ""
+            for rnd in ("rn", "rz", "rm"):
+                for op, f in [("add", lambda a, b, m, z: R.fadd(a, b, t, m, z)),
+                              ("sub", lambda a, b, m, z: R.fadd(a, b, t, m, z, negate_b=True)),
+                              ("mul", lambda a, b, m, z: R.fmul(a, b, t, m, z))]:
+                    case(tag, "%s_%s%s_sat_%s" % (op, rnd, fz.replace(".", "_"), t), "%s.%s%s.sat.%s" % (op, rnd, fz, t),
+                         "%s.%s%s.sat.%s {d0}, {a}, {b};" % (op, rnd, fz, t), [t, t], [t], two,
+                         lambda a, b, f=f, rnd=rnd, ftz=ftz: satf(f(a, b, rnd, ftz)), SPEC_F + ", " + op + " (.sat)",
+                         target=sm)
+                case(tag, "fma_%s%s_sat_%s" % (rnd, fz.replace(".", "_"), t), "fma.%s%s.sat.%s" % (rnd, fz, t),
+                     "fma.%s%s.sat.%s {d0}, {a}, {b}, {c};" % (rnd, fz, t), [t, t, t], [t], three,
+                     lambda a, b, c, rnd=rnd, ftz=ftz: satf(R.ffma(a, b, c, t, rnd, ftz)), SPEC_F + ", fma (.sat)",
+                     target=sm)
     for op in ("finite", "infinite", "number", "notanumber", "normal", "subnormal"):
         case(tag, "testp_%s_%s" % (op, t), "testp.%s.%s (zeros are normal)" % (op, t),
              "testp.%s.%s {d0}, {a};" % (op, t), [t], ["pred"], one, lambda a, op=op: R.testp(op, a, t),
@@ -634,6 +662,28 @@ def gen_float(rng, t):
              lambda a: transc(a, "cos", False), (0, 0, 2 ** -20.4)),
             ("tanh_approx", "tanh.approx.f32", [(x,) for x in float_vals(t, rng, 600, -12.0, 12.0)],
              lambda a: transc(a, "tanh", False), (0, 2 ** -11, 0)),
+        ]
+        # more forms (their own generator, so the vectors above stay as they are): subnormal inputs and results
+        # without .ftz, .ftz sin / cos, and sin / cos on [-100 pi, 100 pi] (absolute error 2^-14.7 there)
+        r2 = random.Random(20261213)
+        approx += [
+            ("ex2_approx", "ex2.approx.f32",
+             [(x,) for x in float_vals(t, r2, 600, -149.0, 127.9)] + [(fbits(k, t),) for k in range(-149, -120, 3)],
+             lambda a: transc(a, "ex2", False), (2, 0, 0)),
+            ("lg2_approx", "lg2.approx.f32", [(x,) for x in float_vals(t, r2, 600) if not x >> 31 and
+                                              R.decode(x, t).kind == "fin"] +
+             [(x,) for x in (1, 2, 0x7FFFFF, 0x400000, 0x12345)],
+             lambda a: transc(a, "lg2", False), (0, 2 ** -22, 2 ** -22)),
+            ("sin_approx_ftz", "sin.approx.ftz.f32 (|x| <= 2 pi)",
+             [(x,) for x in float_vals(t, r2, 600, -6.28, 6.28)] + [(1,), (0x80000001,)],
+             lambda a: transc(a, "sin", True), (0, 0, 2 ** -20.5)),
+            ("cos_approx_ftz", "cos.approx.ftz.f32 (|x| <= 2 pi)",
+             [(x,) for x in float_vals(t, r2, 600, -6.28, 6.28)] + [(1,), (0x80000001,)],
+             lambda a: transc(a, "cos", True), (0, 0, 2 ** -20.4)),
+            ("sin_approx_wide", "sin.approx.f32 (|x| <= 100 pi)", [(x,) for x in float_vals(t, r2, 600, -314.15, 314.15)],
+             lambda a: transc(a, "sin", False), (0, 0, 2 ** -14.7)),
+            ("cos_approx_wide", "cos.approx.f32 (|x| <= 100 pi)", [(x,) for x in float_vals(t, r2, 600, -314.15, 314.15)],
+             lambda a: transc(a, "cos", False), (0, 0, 2 ** -14.7)),
         ]
         for nm, ins_, vecs, f, tol in approx:
             n_in = len(vecs[0])
@@ -806,6 +856,45 @@ def gen_cvt(rng):
         return lo | (hi << 16)
     case("cvt", "cvt_rn_f16x2_f32", "cvt.rn.f16x2.f32 d, a, b (a in the upper half)", "cvt.rn.f16x2.f32 {d0}, {a}, {b};",
          ["f32", "f32"], ["f16x2"], two, pk, SPEC_CVT, version="7.8")
+
+    # binary64: to and from integers, f32 and f16, and rounding to integral values
+    fs64 = [(x,) for x in float_specials("f64") + float_vals("f64", rng, 300)] + \
+        [(fbits(Fraction(k, 2), "f64"),) for k in range(-9, 10)] + \
+        [(fbits(Fraction(2 ** w), "f64"),) for w in (7, 8, 15, 16, 31, 32, 53, 63, 64)] + \
+        [(fbits(-Fraction(2 ** w), "f64"),) for w in (7, 8, 15, 16, 31, 32, 53, 63, 64)] + \
+        [(fbits(Fraction(2 ** 63 - 2 ** 10), "f64"),), (fbits(-Fraction(2 ** 31) - Fraction(1, 2), "f64"),),
+         (fbits(Fraction(2 ** 32) - Fraction(1, 2), "f64"),)]
+    # binary32 / binary16 ties and the edges of their ranges
+    fs64n = fs64 + [(fbits(Fraction(2 ** 24 + 1, 2 ** 24) * Fraction(2) ** k, "f64"),) for k in (-149, -140, -126, -20, 0, 100)] + \
+        [(fbits(Fraction(2 ** 11 + 1, 2 ** 11) * Fraction(2) ** k, "f64"),) for k in (-24, -20, -14, 0, 15)] + \
+        [(fbits(Fraction(65520), "f64"),), (fbits(Fraction(2) ** 128, "f64"),),
+         (fbits(Fraction(2 ** 24 - 1, 2 ** 24) * Fraction(2) ** 128, "f64"),)]
+    for it in ints:
+        for rnd in ("rni", "rzi", "rmi", "rpi"):
+            case("cvt", "cvt_%s_%s_f64" % (rnd, it), "cvt.%s.%s.f64 (saturating; NaN -> 0)" % (rnd, it),
+                 "cvt.%s.%s.f64 {d0}, {a};" % (rnd, it), ["f64"], [it], fs64,
+                 lambda a, it=it, rnd=rnd: ext_reg(R.f2i(a, "f64", it, rnd), it), SPEC_CVT)
+    for it in ints:
+        sp = int_specials(it if R.width(it) > 8 else "u8")
+        vals = [(x,) for x in sp + int_vals(it, rng, 200)]
+        if R.width(it) == 64:  # ties of the binary64 significand
+            vals += [((1 << 53) + 1,), ((1 << 53) + 3,), ((1 << 54) + 2,), ((1 << 54) + 6,), (0xFFFFFFFFFFFFFC00,),
+                     (0x7FFFFFFFFFFFFE00,), (0x8000000000000400,)]
+        for rnd in RNDS:
+            case("cvt", "cvt_%s_f64_%s" % (rnd, it), "cvt.%s.f64.%s" % (rnd, it), "cvt.%s.f64.%s {d0}, {a};" % (rnd, it),
+                 [it], ["f64"], vals,
+                 lambda a, it=it, rnd=rnd: R.i2f(a & R.mask(it if R.width(it) > 8 else "u8"), it, "f64", rnd), SPEC_CVT)
+    for rnd in RNDS:
+        for dt in ("f32", "f16"):
+            case("cvt", "cvt_%s_%s_f64" % (rnd, dt), "cvt.%s.%s.f64" % (rnd, dt), "cvt.%s.%s.f64 {d0}, {a};" % (rnd, dt),
+                 ["f64"], [dt], fs64n, lambda a, rnd=rnd, dt=dt: R.f2f(a, "f64", dt, rnd), SPEC_CVT)
+    case("cvt", "cvt_f64_f32", "cvt.f64.f32 (exact)", "cvt.f64.f32 {d0}, {a};", ["f32"], ["f64"], fs32,
+         lambda a: R.f2f(a, "f32", "f64"), SPEC_CVT)
+    case("cvt", "cvt_f64_f16", "cvt.f64.f16 (exact)", "cvt.f64.f16 {d0}, {a};", ["f16"], ["f64"], fs16,
+         lambda a: R.f2f(a, "f16", "f64"), SPEC_CVT)
+    for rnd in ("rni", "rzi", "rmi", "rpi"):
+        case("cvt", "cvt_%s_f64_f64" % rnd, "cvt.%s.f64.f64 (round to integral)" % rnd, "cvt.%s.f64.f64 {d0}, {a};" % rnd,
+             ["f64"], ["f64"], fs64, lambda a, rnd=rnd: R.f2f_int(a, "f64", rnd), SPEC_CVT)
 
 
 def ext_reg(v, dt):

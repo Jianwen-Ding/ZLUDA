@@ -1,1 +1,7 @@
-{}
+{
+ "hand/recursion_deep.ptx": {
+  "air": "OK",
+  "reason": "recursion is unrolled to a fixed depth (ptx_parser/src/preprocess_calls.rs RECURSION_DEPTH = 8: AIR has no recursive calls); a call beyond it traps, which the launch reports",
+  "run": "LAUNCH"
+ }
+}

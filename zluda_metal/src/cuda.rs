@@ -37,6 +37,7 @@ pub type CUdevice = c_int;
 pub type CUdeviceptr = u64;
 
 pub use errors::*;
+pub(crate) use device::{CLOCK_KHZ, MEMORY_CLOCK_KHZ, UUID};
 
 /// Compute capability reported to applications
 const CC_MAJOR: c_int = 8;
@@ -189,6 +190,18 @@ pub(crate) fn check_current() -> Result<(), CUresult> {
 }
 
 /// The current context must exist and be usable (no sticky fault): CUDA_ERROR_INVALID_CONTEXT without one
+/// What NVML (src/nvml.rs) reports of the device: name, total memory, memory in use, compute capability,
+/// multiprocessors, clock (kHz) and memory clock (kHz); initializes the driver (cuInit) if needed
+pub(crate) fn device_summary() -> Result<(String, u64, u64, (c_int, c_int), u32), CUresult> {
+    let r = unsafe { cuInit(0) };
+    if r != CUDA_SUCCESS {
+        return Err(r);
+    }
+    let g = global()?;
+    Ok((g.device.name.clone(), g.device.total_memory, memory::device_used(), (CC_MAJOR, CC_MINOR),
+        device::multiprocessors()))
+}
+
 fn ensure_current() -> Result<&'static Global, CUresult> {
     context::current()?;
     global()

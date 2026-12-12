@@ -18,9 +18,7 @@
 #![allow(non_snake_case, dead_code, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
-use std::collections::HashMap;
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::{Mutex, OnceLock};
 
 pub type cublasStatus_t = c_int;
 pub const CUBLAS_STATUS_SUCCESS: cublasStatus_t = 0;
@@ -43,6 +41,11 @@ const CUDA_R_32F: c_int = 0;
 const CUDA_R_64F: c_int = 1;
 const CUDA_R_16F: c_int = 2;
 const CUDA_R_16BF: c_int = 14;
+
+/// A handle for the other libraries' use of the BLAS routines (cuSOLVER): host pointer mode
+pub(crate) fn internal_handle() -> Handle {
+    Handle { stream: std::ptr::null_mut(), pointer_mode: 0, math_mode: 0, atomics_mode: 0, sm_count_target: 0 }
+}
 
 pub struct Handle {
     stream: *mut c_void,
@@ -69,38 +72,25 @@ fn fail(msg: impl std::fmt::Display, st: cublasStatus_t) -> cublasStatus_t {
     st
 }
 
-/// The kernels (blas/zluda_blas.agx.o), loaded once
-fn library() -> Result<&'static agx::Library, cublasStatus_t> {
-    static LIB: OnceLock<Result<agx::Library, String>> = OnceLock::new();
-    LIB.get_or_init(|| agx::Library::from_object(include_bytes!(concat!(env!("OUT_DIR"), "/zluda_blas.agx.o"))))
-        .as_ref()
-        .map_err(|e| fail(format!("cannot load the BLAS kernels: {e}"), CUBLAS_STATUS_NOT_INITIALIZED))
-}
+/// The kernels (blas/zluda_blas.agx.o)
+pub(crate) static LIB: crate::mlirlib::DevLib =
+    crate::mlirlib::DevLib::new("cuBLAS", include_bytes!(concat!(env!("OUT_DIR"), "/zluda_blas.agx.o")));
 
-fn kernel(name: &str) -> Result<agx::Kernel, cublasStatus_t> {
-    static CACHE: OnceLock<Mutex<HashMap<String, agx::Kernel>>> = OnceLock::new();
-    let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(k) = c.lock().unwrap().get(name) {
-        return Ok(k.clone());
-    }
-    let k = library()?.kernel(name).map_err(|e| fail(e, CUBLAS_STATUS_INTERNAL_ERROR))?;
-    c.lock().unwrap().insert(name.to_string(), k.clone());
-    Ok(k)
+fn library() -> Result<&'static agx::Library, cublasStatus_t> {
+    LIB.load().map_err(|e| fail(e, CUBLAS_STATUS_NOT_INITIALIZED))
 }
 
 fn launch(name: &str, grid: [u32; 3], block: [u32; 3], args: &[Arg]) -> R {
     if !crate::backend::use_agx() {
         return Err(fail("cuBLAS needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
     }
-    // a context a kernel faulted in (src/cuda.rs, sticky errors) runs nothing more
-    if crate::cuda::current_sticky() != 0 {
-        return Err(CUBLAS_STATUS_EXECUTION_FAILED);
-    }
-    // a fault of the kernel is the context's sticky error, reported by the next CUDA call (as an asynchronous
-    // cuBLAS launch); an error of the launch itself fails this call
-    match crate::cuda::launch_result(kernel(name)?.launch_args(grid, block, args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CUBLAS_STATUS_EXECUTION_FAILED)),
+    // a context a kernel faulted in (src/cuda.rs, sticky errors) runs nothing more; a fault of the kernel is the
+    // context's sticky error, reported by the next CUDA call (as an asynchronous cuBLAS launch); an error of the
+    // launch itself fails this call
+    match LIB.launch(name, grid, block, args) {
+        Ok(()) => Ok(()),
+        Err(crate::mlirlib::Fault::Sticky) => Err(CUBLAS_STATUS_EXECUTION_FAILED),
+        Err(crate::mlirlib::Fault::Launch(e)) => Err(fail(e, CUBLAS_STATUS_EXECUTION_FAILED)),
     }
 }
 
@@ -163,7 +153,7 @@ unsafe fn result<T: Copy>(h: cublasHandle_t, p: *mut T, v: T) -> R {
     }
 }
 
-fn check(h: cublasHandle_t) -> R {
+pub(crate) fn check(h: cublasHandle_t) -> R {
     if h.is_null() {
         Err(CUBLAS_STATUS_NOT_INITIALIZED)
     } else {
@@ -185,7 +175,7 @@ fn grid1(n: i32, block: u32) -> u32 {
 }
 
 /// Element types of the S / D routines
-trait Elem: Copy + Default + 'static {
+pub(crate) trait Elem: Copy + Default + 'static {
     const P: &'static str;
     fn bytes(self) -> Vec<u8>;
     fn to_f64(self) -> f64;
@@ -231,7 +221,7 @@ unsafe fn axpy<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *const 
     ])
 }
 
-unsafe fn scal<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *mut T, incx: c_int) -> R {
+pub(crate) unsafe fn scal<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *mut T, incx: c_int) -> R {
     check(h)?;
     let a = scalar(h, alpha)?;
     if n <= 0 || incx <= 0 {
@@ -242,7 +232,7 @@ unsafe fn scal<T: Elem>(h: cublasHandle_t, n: c_int, alpha: *const T, x: *mut T,
     ])
 }
 
-unsafe fn copy_swap<T: Elem>(h: cublasHandle_t, n: c_int, x: *mut T, incx: c_int, y: *mut T, incy: c_int, swap: bool) -> R {
+pub(crate) unsafe fn copy_swap<T: Elem>(h: cublasHandle_t, n: c_int, x: *mut T, incx: c_int, y: *mut T, incy: c_int, swap: bool) -> R {
     check(h)?;
     if n <= 0 {
         return Ok(());
@@ -276,13 +266,13 @@ fn reduce_blocks() -> u32 {
     std::env::var("ZLUDA_BLAS_REDUCE_BLOCKS").ok().and_then(|s| s.parse().ok()).unwrap_or(128)
 }
 
-unsafe fn dot<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, y: *const T, incy: c_int, r: *mut T) -> R {
+pub(crate) unsafe fn dot<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, y: *const T, incy: c_int, r: *mut T) -> R {
     check(h)?;
     let v = if n <= 0 { T::default() } else { reduce::<T>(n, 0, x as u64, incx, y as u64, incy)? };
     result(h, r, v)
 }
 
-unsafe fn nrm2<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut T) -> R {
+pub(crate) unsafe fn nrm2<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut T) -> R {
     check(h)?;
     let v = if n <= 0 || incx <= 0 {
         T::default()
@@ -299,7 +289,7 @@ unsafe fn asum<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r
 }
 
 /// the 1-based index of the first element of largest (min false) / smallest |x|, in one launch
-unsafe fn amax<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut c_int, min: bool) -> R {
+pub(crate) unsafe fn amax<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut c_int, min: bool) -> R {
     check(h)?;
     if n <= 0 || incx <= 0 {
         return result(h, r, 0);
@@ -331,7 +321,7 @@ fn strides(op: c_int, ld: c_int) -> (i32, i32) {
     }
 }
 
-unsafe fn gemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
+pub(crate) unsafe fn gemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
                         x: *const T, incx: c_int, beta: *const T, y: *mut T, incy: c_int) -> R {
     gemv_sb(h, trans, m, n, alpha, a, lda, 0, x, incx, 0, beta, y, incy, 0, 1)
 }
@@ -544,7 +534,7 @@ unsafe fn gemm_generic(name: &str, g: &Gemm, m: i32, n: i32, k: i32, alpha: &[u8
 }
 
 
-unsafe fn gemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const T,
+pub(crate) unsafe fn gemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const T,
                         a: *const T, lda: c_int, sa: i64, b: *const T, ldb: c_int, sb: i64, beta: *const T, c: *mut T,
                         ldc: c_int, sc: i64, batch: c_int) -> R {
     check(h)?;
@@ -883,7 +873,7 @@ unsafe fn ger_launch<T: Elem>(m: i32, n: i32, mask: i32, alpha: T, x: u64, incx:
     ])
 }
 
-unsafe fn ger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
+pub(crate) unsafe fn ger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
                        incy: c_int, a: *mut T, lda: c_int) -> R {
     check(h)?;
     if m < 0 || n < 0 || incx == 0 || incy == 0 || lda < m.max(1) {
@@ -894,7 +884,7 @@ unsafe fn ger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const T, x
     ger_launch(m, n, 0, al, x as u64, incx, y as u64, incy, a as u64, lda)
 }
 
-unsafe fn syr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
+pub(crate) unsafe fn syr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const T, x: *const T, incx: c_int, y: *const T,
                        incy: c_int, a: *mut T, lda: c_int, two: bool) -> R {
     check(h)?;
     if !uplo_ok(uplo) || n < 0 || incx == 0 || (two && incy == 0) || lda < n.max(1) {
@@ -1021,7 +1011,7 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
 }
 
 /// trsv / tbsv / tpsv: solves op(A) x = b
-unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int, diag: c_int, n: c_int, k: c_int,
+pub(crate) unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int, diag: c_int, n: c_int, k: c_int,
                         a: *const T, lda: c_int, x: *mut T, incx: c_int) -> R {
     check(h)?;
     let ldmin = match kind {
@@ -1048,7 +1038,7 @@ unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int,
 }
 
 /// trsm: op(A) X = alpha B (left) or X op(A) = alpha B (right), X over B
-unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int,
+pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int,
                         alpha: *const T, a: *const T, lda: c_int, b: *mut T, ldb: c_int) -> R {
     check(h)?;
     let k = if side == SIDE_LEFT { m } else { n };
@@ -1096,7 +1086,7 @@ unsafe fn symm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n
 
 /// syrk / syr2k / syrkx: the triangle uplo of C = alpha op(A) op(B)^T [+ alpha op(B) op(A)^T] + beta C, by GEMMs
 /// into a copy of C and a copy of its triangle back
-unsafe fn syrk<T: Elem>(h: cublasHandle_t, uplo: c_int, trans: c_int, n: c_int, k: c_int, alpha: *const T, a: *const T,
+pub(crate) unsafe fn syrk<T: Elem>(h: cublasHandle_t, uplo: c_int, trans: c_int, n: c_int, k: c_int, alpha: *const T, a: *const T,
                         lda: c_int, b: *const T, ldb: c_int, beta: *const T, c: *mut T, ldc: c_int, two: bool) -> R {
     check(h)?;
     let rows = if trans == OP_N { n } else { k };
@@ -1157,7 +1147,7 @@ unsafe fn trmm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_in
 }
 
 /// geam: C = alpha op(A) + beta op(B)
-unsafe fn geam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
+pub(crate) unsafe fn geam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const T, a: *const T, lda: c_int,
                         beta: *const T, b: *const T, ldb: c_int, c: *mut T, ldc: c_int) -> R {
     check(h)?;
     let need = |t: c_int| if t == OP_N { m } else { n };

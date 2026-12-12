@@ -6,8 +6,14 @@
 //! and can be used as `libcuda.so.1`.
 pub mod agx;
 pub mod blas;
+pub mod fft;
 mod backend;
 pub mod compile;
 pub mod cuda;
 pub mod device_rt;
+pub mod mlirlib;
+pub mod nvml;
+pub mod rand;
+pub mod solver;
+pub mod sparse;
 mod ffi;

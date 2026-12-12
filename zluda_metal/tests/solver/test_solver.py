@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""ZLUDA's cuSOLVER dense API (src/solver.rs, on cuBLAS's MLIR kernels on the AGX backend), against numpy.
+
+Random well-conditioned matrices (seeded): getrf / getrs (pivoting and none, N and T, several right-hand sides, a
+singular matrix's info), potrf / potrs (lower and upper, a non-positive-definite matrix's info), the batched
+Cholesky forms, geqrf with orgqr (Q orthonormal, Q R = A) and ormqr (every side / trans), syevd (eigenvalues and
+vectors), gesvd (singular values, U and VT for jobs A / S / N), and the 64-bit generic forms. Sizes cross the
+32-column panel width.
+
+  test_solver.py [--lib LIB] [-k SUBSTR] [-v]
+"""
+import argparse
+import ctypes
+import os
+import sys
+import traceback
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "ptxconf"))
+import ptxconf  # noqa: E402
+
+c_void_p, c_int, c_int64, c_char = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_char
+CASES = []
+TYPES = (("S", np.float32, 2e-3), ("D", np.float64, 1e-10))
+CUDA_R = {np.float32: 0, np.float64: 1}
+OP_N, OP_T = 0, 1
+LOWER, UPPER = 0, 1
+LEFT, RIGHT = 0, 1
+
+
+def case(f):
+    CASES.append(f)
+    return f
+
+
+class Solver:
+    def __init__(self, lib):
+        os.environ["ZLUDA_METAL_BACKEND"] = "agx"
+        self.cu = ptxconf.Cuda(lib)
+        self.l = self.cu.l
+        self.h = c_void_p()
+        self.ok(self.l.cusolverDnCreate(ctypes.byref(self.h)), "cusolverDnCreate")
+        self.rng = np.random.default_rng(7)
+        for p in "SD":
+            getattr(self.l, "cusolverDn%sgesvd" % p).argtypes = [c_void_p, c_char, c_char, c_int, c_int] + [c_void_p, c_int] + \
+                [c_void_p, c_void_p, c_int, c_void_p, c_int, c_void_p, c_int, c_void_p, c_void_p]
+
+    def ok(self, r, what):
+        if r != 0:
+            raise RuntimeError("%s returned %d" % (what, r))
+
+    def f(self, name):
+        return getattr(self.l, name)
+
+    def put(self, a):
+        """a numpy array (column-major for matrices) in device memory"""
+        a = np.asfortranarray(a)
+        return self.cu.alloc(a.tobytes(order="F"))
+
+    def get(self, p, shape, dtype, ld=None):
+        if len(shape) == 1:
+            return np.frombuffer(self.cu.read(p, shape[0] * np.dtype(dtype).itemsize), dtype=dtype).copy()
+        m, n = shape
+        ld = ld or m
+        flat = np.frombuffer(self.cu.read(p, ld * n * np.dtype(dtype).itemsize), dtype=dtype)
+        return flat.reshape((n, ld)).T[:m, :].copy()
+
+    def info(self):
+        return self.cu.alloc(b"\xff\xff\xff\x7f")
+
+    def read_info(self, p):
+        return int(np.frombuffer(self.cu.read(p, 4), dtype=np.int32)[0])
+
+    def mat(self, m, n, dtype, spd=False):
+        a = self.rng.standard_normal((m, n))
+        if spd:
+            a = a @ a.T + m * np.eye(m)
+        elif m == n:
+            a += n * 0.25 * np.eye(n)
+        return a.astype(dtype)
+
+
+def close(x, y, tol, what):
+    scale = max(1.0, float(np.max(np.abs(y))) if y.size else 1.0)
+    err = float(np.max(np.abs(x - y))) if x.size else 0.0
+    assert err <= tol * scale * 50, "%s: max error %g (scale %g)" % (what, err, scale)
+
+
+def lu_unpack(lu, piv, m, n):
+    k = min(m, n)
+    L = np.tril(lu[:, :k], -1) + np.eye(m, k)
+    U = np.triu(lu[:k, :])
+    P = np.arange(m)
+    for i in range(k):
+        j = piv[i] - 1
+        P[i], P[j] = P[j], P[i]
+    return L, U, P
+
+
+@case
+def getrf_getrs(s):
+    for p, dt, tol in TYPES:
+        for (m, n) in ((1, 1), (5, 5), (40, 40), (70, 50), (50, 70), (97, 97)):
+            a = s.mat(m, n, dt)
+            pa, ipiv, inf = s.put(a), s.cu.alloc(bytes(4 * min(m, n))), s.info()
+            lw = c_int()
+            s.ok(s.f("cusolverDn%sgetrf_bufferSize" % p)(s.h, m, n, c_void_p(pa), m, ctypes.byref(lw)), "bufferSize")
+            assert lw.value > 0
+            s.ok(s.f("cusolverDn%sgetrf" % p)(s.h, m, n, c_void_p(pa), m, None, c_void_p(ipiv), c_void_p(inf)), "getrf")
+            assert s.read_info(inf) == 0
+            lu = s.get(pa, (m, n), dt)
+            piv = s.get(ipiv, (min(m, n),), np.int32)
+            L, U, P = lu_unpack(lu.astype(np.float64), piv, m, n)
+            close(L @ U, a[P].astype(np.float64), tol, "%sgetrf %dx%d" % (p, m, n))
+            if m != n:
+                continue
+            for trans in (OP_N, OP_T):
+                for nrhs in (1, 3):
+                    b = s.mat(n, nrhs, dt)
+                    pb = s.put(b)
+                    s.ok(s.f("cusolverDn%sgetrs" % p)(s.h, trans, n, nrhs, c_void_p(pa), n, c_void_p(ipiv), c_void_p(pb),
+                                                       n, c_void_p(inf)), "getrs")
+                    x = s.get(pb, (n, nrhs), dt)
+                    op = a if trans == OP_N else a.T
+                    close(op.astype(np.float64) @ x, b.astype(np.float64), tol * n, "%sgetrs %d %d" % (p, trans, nrhs))
+
+
+@case
+def getrf_no_pivot_and_singular(s):
+    for p, dt, tol in TYPES:
+        n = 36
+        a = s.mat(n, n, dt) + 4 * n * np.eye(n, dtype=dt)
+        pa, inf = s.put(a), s.info()
+        s.ok(s.f("cusolverDn%sgetrf" % p)(s.h, n, n, c_void_p(pa), n, None, None, c_void_p(inf)), "getrf")
+        lu = s.get(pa, (n, n), dt).astype(np.float64)
+        close((np.tril(lu, -1) + np.eye(n)) @ np.triu(lu), a.astype(np.float64), tol, "no pivoting")
+        b = s.mat(n, 2, dt)
+        pb = s.put(b)
+        s.ok(s.f("cusolverDn%sgetrs" % p)(s.h, OP_N, n, 2, c_void_p(pa), n, None, c_void_p(pb), n, c_void_p(inf)), "getrs")
+        close(a.astype(np.float64) @ s.get(pb, (n, 2), dt), b.astype(np.float64), tol * n, "getrs no pivoting")
+        # a zero column: info names it (1-based)
+        z = s.mat(6, 6, dt)
+        z[:, 3] = 0
+        pz, ipiv = s.put(z), s.cu.alloc(bytes(24))
+        s.ok(s.f("cusolverDn%sgetrf" % p)(s.h, 6, 6, c_void_p(pz), 6, None, c_void_p(ipiv), c_void_p(inf)), "getrf")
+        assert s.read_info(inf) == 4, "singular info %d" % s.read_info(inf)
+
+
+@case
+def potrf_potrs(s):
+    for p, dt, tol in TYPES:
+        for n in (1, 7, 33, 80):
+            a = s.mat(n, n, dt, spd=True)
+            for uplo in (LOWER, UPPER):
+                pa, inf = s.put(a), s.info()
+                s.ok(s.f("cusolverDn%spotrf" % p)(s.h, uplo, n, c_void_p(pa), n, None, 0, c_void_p(inf)), "potrf")
+                assert s.read_info(inf) == 0
+                f = s.get(pa, (n, n), dt).astype(np.float64)
+                if uplo == LOWER:
+                    L = np.tril(f)
+                    close(L @ L.T, a.astype(np.float64), tol, "%spotrf L %d" % (p, n))
+                else:
+                    U = np.triu(f)
+                    close(U.T @ U, a.astype(np.float64), tol, "%spotrf U %d" % (p, n))
+                b = s.mat(n, 2, dt)
+                pb = s.put(b)
+                s.ok(s.f("cusolverDn%spotrs" % p)(s.h, uplo, n, 2, c_void_p(pa), n, c_void_p(pb), n, c_void_p(inf)),
+                     "potrs")
+                close(a.astype(np.float64) @ s.get(pb, (n, 2), dt), b.astype(np.float64), tol * n, "%spotrs" % p)
+        # not positive definite: info is the order of the failing minor
+        a = np.eye(5, dtype=dt)
+        a[2, 2] = -1
+        pa, inf = s.put(a), s.info()
+        s.ok(s.f("cusolverDn%spotrf" % p)(s.h, LOWER, 5, c_void_p(pa), 5, None, 0, c_void_p(inf)), "potrf")
+        assert s.read_info(inf) == 3, "info %d" % s.read_info(inf)
+
+
+@case
+def potrf_batched(s):
+    for p, dt, tol in TYPES:
+        n, batch = 9, 3
+        mats = [s.mat(n, n, dt, spd=True) for _ in range(batch)]
+        ptrs = [s.put(a) for a in mats]
+        parr = s.cu.alloc(np.array(ptrs, dtype=np.uint64).tobytes())
+        infos = s.cu.alloc(bytes(4 * batch))
+        s.ok(s.f("cusolverDn%spotrfBatched" % p)(s.h, LOWER, n, c_void_p(parr), n, c_void_p(infos), batch), "batched")
+        assert not np.any(s.get(infos, (batch,), np.int32))
+        bs = [s.mat(n, 1, dt) for _ in range(batch)]
+        bptrs = [s.put(b) for b in bs]
+        barr = s.cu.alloc(np.array(bptrs, dtype=np.uint64).tobytes())
+        inf = s.info()
+        s.ok(s.f("cusolverDn%spotrsBatched" % p)(s.h, LOWER, n, 1, c_void_p(parr), n, c_void_p(barr), n, c_void_p(inf),
+                                                  batch), "potrsBatched")
+        for i in range(batch):
+            close(mats[i].astype(np.float64) @ s.get(bptrs[i], (n, 1), dt), bs[i].astype(np.float64), tol * n,
+                  "batched %d" % i)
+
+
+@case
+def geqrf_orgqr_ormqr(s):
+    for p, dt, tol in TYPES:
+        for (m, n) in ((1, 1), (6, 4), (40, 40), (75, 37)):
+            a = s.mat(m, n, dt)
+            pa, tau, inf = s.put(a), s.cu.alloc(bytes(n * np.dtype(dt).itemsize)), s.info()
+            s.ok(s.f("cusolverDn%sgeqrf" % p)(s.h, m, n, c_void_p(pa), m, c_void_p(tau), None, 0, c_void_p(inf)), "geqrf")
+            qr = s.get(pa, (m, n), dt)
+            R = np.triu(qr[:n, :]).astype(np.float64)
+            # ormqr on the identity gives Q (left N) and Q^T (left T); right side the same transposed
+            for side in (LEFT, RIGHT):
+                for trans in (OP_N, OP_T):
+                    pc = s.put(np.eye(m, dtype=dt))
+                    s.ok(s.f("cusolverDn%sormqr" % p)(s.h, side, trans, m, m, n, c_void_p(pa), m, c_void_p(tau),
+                                                       c_void_p(pc), m, None, 0, c_void_p(inf)), "ormqr")
+                    q = s.get(pc, (m, m), dt).astype(np.float64)
+                    if trans == OP_T:  # Q^T I or I Q^T
+                        q = q.T
+                    close(q.T @ q, np.eye(m), tol, "%sormqr orthogonal" % p)
+                    close(q[:, :n] @ R, a.astype(np.float64), tol * 4, "%sormqr %d %d (%dx%d)" % (p, side, trans, m, n))
+            s.ok(s.f("cusolverDn%sorgqr" % p)(s.h, m, n, n, c_void_p(pa), m, c_void_p(tau), None, 0, c_void_p(inf)),
+                 "orgqr")
+            q = s.get(pa, (m, n), dt).astype(np.float64)
+            close(q.T @ q, np.eye(n), tol, "%sorgqr orthonormal" % p)
+            close(q @ R, a.astype(np.float64), tol * 4, "%sorgqr QR=A %dx%d" % (p, m, n))
+
+
+@case
+def syevd(s):
+    for p, dt, tol in TYPES:
+        for n in (1, 4, 30):
+            a = s.mat(n, n, dt)
+            a = (a + a.T).astype(dt)
+            ref = np.linalg.eigvalsh(a.astype(np.float64))
+            for uplo in (LOWER, UPPER):
+                junk = np.triu(np.full((n, n), 99.0), 1) if uplo == LOWER else np.tril(np.full((n, n), 99.0), -1)
+                pa = s.put((np.tril(a) if uplo == LOWER else np.triu(a)) + junk.astype(dt))
+                w, inf = s.cu.alloc(bytes(n * np.dtype(dt).itemsize)), s.info()
+                lw = c_int()
+                s.ok(s.f("cusolverDn%ssyevd_bufferSize" % p)(s.h, 1, uplo, n, c_void_p(pa), n, c_void_p(w),
+                                                              ctypes.byref(lw)), "bufferSize")
+                s.ok(s.f("cusolverDn%ssyevd" % p)(s.h, 1, uplo, n, c_void_p(pa), n, c_void_p(w), None, lw, c_void_p(inf)),
+                     "syevd")
+                ev = s.get(w, (n,), dt)
+                close(ev, ref, tol, "%ssyevd values" % p)
+                v = s.get(pa, (n, n), dt).astype(np.float64)
+                close(a.astype(np.float64) @ v, v * ev.astype(np.float64), tol * n, "%ssyevd vectors" % p)
+
+
+@case
+def gesvd(s):
+    for p, dt, tol in TYPES:
+        for (m, n) in ((1, 1), (5, 3), (24, 24), (50, 20)):
+            a = s.mat(m, n, dt)
+            ref = np.linalg.svd(a.astype(np.float64), compute_uv=False)
+            for job in (b"A", b"S", b"N"):
+                pa = s.put(a)
+                ucols = m if job == b"A" else n
+                isz = np.dtype(dt).itemsize
+                ps, pu, pvt, inf = (s.cu.alloc(bytes(n * isz)), s.cu.alloc(bytes(m * ucols * isz)),
+                                    s.cu.alloc(bytes(n * n * isz)), s.info())
+                s.ok(s.f("cusolverDn%sgesvd" % p)(s.h, job, job, m, n, pa, m, ps, pu, m, pvt, n, None, 0, None, inf),
+                     "gesvd")
+                sv = s.get(ps, (n,), dt)
+                close(sv, ref, tol, "%sgesvd values" % p)
+                if job == b"N":
+                    continue
+                u = s.get(pu, (m, ucols), dt).astype(np.float64)
+                vt = s.get(pvt, (n, n), dt).astype(np.float64)
+                close(u.T @ u, np.eye(ucols), tol * 4, "%sgesvd U orthonormal %s" % (p, job))
+                close(u[:, :n] @ np.diag(sv.astype(np.float64)) @ vt, a.astype(np.float64), tol * 4,
+                      "%sgesvd USVT %s" % (p, job))
+
+
+@case
+def generic_64bit(s):
+    l = s.l
+    for name in ("cusolverDnXgetrf", "cusolverDnXgetrs", "cusolverDnXpotrf", "cusolverDnXpotrs", "cusolverDnXgeqrf",
+                 "cusolverDnXsyevd"):
+        getattr(l, name).restype = c_int
+    params = c_void_p()
+    s.ok(l.cusolverDnCreateParams(ctypes.byref(params)), "CreateParams")
+    l.cusolverDnXgetrf.argtypes = [c_void_p, c_void_p, c_int64, c_int64, c_int, c_void_p, c_int64, c_void_p, c_int,
+                                   c_void_p, ctypes.c_size_t, c_void_p, ctypes.c_size_t, c_void_p]
+    l.cusolverDnXgetrs.argtypes = [c_void_p, c_void_p, c_int, c_int64, c_int64, c_int, c_void_p, c_int64, c_void_p,
+                                   c_int, c_void_p, c_int64, c_void_p]
+    l.cusolverDnXpotrf.argtypes = [c_void_p, c_void_p, c_int, c_int64, c_int, c_void_p, c_int64, c_int, c_void_p,
+                                   ctypes.c_size_t, c_void_p, ctypes.c_size_t, c_void_p]
+    l.cusolverDnXsyevd.argtypes = [c_void_p, c_void_p, c_int, c_int, c_int64, c_int, c_void_p, c_int64, c_int, c_void_p,
+                                   c_int, c_void_p, ctypes.c_size_t, c_void_p, ctypes.c_size_t, c_void_p]
+    for p, dt, tol in TYPES:
+        t = CUDA_R[dt]
+        n = 20
+        a = s.mat(n, n, dt)
+        pa, ipiv, inf = s.put(a), s.cu.alloc(bytes(8 * n)), s.info()
+        s.ok(l.cusolverDnXgetrf(s.h, params, n, n, t, pa, n, ipiv, t, None, 0, None, 0, inf), "Xgetrf")
+        b = s.mat(n, 1, dt)
+        pb = s.put(b)
+        s.ok(l.cusolverDnXgetrs(s.h, params, OP_N, n, 1, t, pa, n, ipiv, t, pb, n, inf), "Xgetrs")
+        close(a.astype(np.float64) @ s.get(pb, (n, 1), dt), b.astype(np.float64), tol * n, "Xgetrs")
+        spd = s.mat(n, n, dt, spd=True)
+        pa = s.put(spd)
+        s.ok(l.cusolverDnXpotrf(s.h, params, LOWER, n, t, pa, n, t, None, 0, None, 0, inf), "Xpotrf")
+        L = np.tril(s.get(pa, (n, n), dt).astype(np.float64))
+        close(L @ L.T, spd.astype(np.float64), tol, "Xpotrf")
+        sym = (a + a.T).astype(dt)
+        pa, w = s.put(sym), s.cu.alloc(bytes(n * np.dtype(dt).itemsize))
+        s.ok(l.cusolverDnXsyevd(s.h, params, 0, LOWER, n, t, pa, n, t, w, t, None, 0, None, 0, inf), "Xsyevd")
+        close(s.get(w, (n,), dt), np.linalg.eigvalsh(sym.astype(np.float64)), tol, "Xsyevd")
+    s.ok(l.cusolverDnDestroyParams(params), "DestroyParams")
+
+
+@case
+def errors(s):
+    l = s.l
+    inf = s.info()
+    assert l.cusolverDnDgetrf(None, 2, 2, None, 2, None, None, None) == 1  # NOT_INITIALIZED
+    assert l.cusolverDnDgetrf(s.h, -1, 2, None, 2, None, None, c_void_p(inf)) == 3  # INVALID_VALUE
+    assert l.cusolverDnDpotrf(s.h, 7, 2, None, 2, None, 0, c_void_p(inf)) == 3
+    assert l.cusolverDnDgetrs(s.h, OP_N, 4, 1, None, 2, None, None, 4, c_void_p(inf)) == 3  # lda < n
+    v = c_int()
+    assert l.cusolverGetVersion(ctypes.byref(v)) == 0 and v.value >= 11000
+
+
+@case
+def cublas_batched(s):
+    """cuBLAS's getrf / getrs / getri / matinv / geqrfBatched (src/solver.rs), on a cuBLAS handle"""
+    l = s.l
+    bh = c_void_p()
+    s.ok(l.cublasCreate_v2(ctypes.byref(bh)), "cublasCreate")
+    for p, dt, tol in TYPES:
+        n, batch = 12, 3
+        mats = [s.mat(n, n, dt) for _ in range(batch)]
+        ptrs = [s.put(a) for a in mats]
+        parr = s.cu.alloc(np.array(ptrs, dtype=np.uint64).tobytes())
+        piv, infos = s.cu.alloc(bytes(4 * n * batch)), s.cu.alloc(bytes(4 * batch))
+        s.ok(s.f("cublas%sgetrfBatched" % p)(bh, n, c_void_p(parr), n, c_void_p(piv), c_void_p(infos), batch), "getrfB")
+        assert not np.any(s.get(infos, (batch,), np.int32))
+        bs = [s.mat(n, 2, dt) for _ in range(batch)]
+        bptrs = [s.put(b) for b in bs]
+        barr = s.cu.alloc(np.array(bptrs, dtype=np.uint64).tobytes())
+        hinfo = c_int(5)
+        s.ok(s.f("cublas%sgetrsBatched" % p)(bh, OP_N, n, 2, c_void_p(parr), n, c_void_p(piv), c_void_p(barr), n,
+                                             ctypes.byref(hinfo), batch), "getrsB")
+        assert hinfo.value == 0
+        for i in range(batch):
+            close(mats[i].astype(np.float64) @ s.get(bptrs[i], (n, 2), dt), bs[i].astype(np.float64), tol * n,
+                  "getrsBatched %d" % i)
+        cptrs = [s.cu.alloc(bytes(n * n * np.dtype(dt).itemsize)) for _ in range(batch)]
+        carr = s.cu.alloc(np.array(cptrs, dtype=np.uint64).tobytes())
+        s.ok(s.f("cublas%sgetriBatched" % p)(bh, n, c_void_p(parr), n, c_void_p(piv), c_void_p(carr), n,
+                                             c_void_p(infos), batch), "getriB")
+        for i in range(batch):
+            close(s.get(cptrs[i], (n, n), dt) @ mats[i].astype(np.float64), np.eye(n), tol * n, "getri %d" % i)
+        # matinv keeps A
+        ptrs = [s.put(a) for a in mats]
+        parr = s.cu.alloc(np.array(ptrs, dtype=np.uint64).tobytes())
+        s.ok(s.f("cublas%smatinvBatched" % p)(bh, n, c_void_p(parr), n, c_void_p(carr), n, c_void_p(infos), batch),
+             "matinvB")
+        for i in range(batch):
+            assert np.array_equal(s.get(ptrs[i], (n, n), dt), mats[i])
+            close(s.get(cptrs[i], (n, n), dt) @ mats[i].astype(np.float64), np.eye(n), tol * n, "matinv %d" % i)
+        # geqrf: R's diagonal magnitudes match numpy's
+        m = 16
+        qs = [s.mat(m, n, dt) for _ in range(batch)]
+        qptrs = [s.put(a) for a in qs]
+        qarr = s.cu.alloc(np.array(qptrs, dtype=np.uint64).tobytes())
+        tptrs = [s.cu.alloc(bytes(n * np.dtype(dt).itemsize)) for _ in range(batch)]
+        tarr = s.cu.alloc(np.array(tptrs, dtype=np.uint64).tobytes())
+        s.ok(s.f("cublas%sgeqrfBatched" % p)(bh, m, n, c_void_p(qarr), m, c_void_p(tarr), ctypes.byref(hinfo), batch),
+             "geqrfB")
+        for i in range(batch):
+            r = np.triu(s.get(qptrs[i], (m, n), dt)[:n]).astype(np.float64)
+            close(np.abs(np.diag(r)), np.abs(np.diag(np.linalg.qr(qs[i].astype(np.float64))[1])), tol * 4, "geqrfB")
+    # an invalid argument: info names it
+    assert l.cublasSgetrsBatched(bh, 9, 2, 1, None, 2, None, None, 2, ctypes.byref(hinfo), 1) == 7 and hinfo.value == -2
+    l.cublasDestroy_v2(bh)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))
+    ap.add_argument("-k")
+    ap.add_argument("-v", action="store_true")
+    a = ap.parse_args()
+    s = Solver(a.lib)
+    npass = nfail = 0
+    for c in CASES:
+        if a.k and a.k not in c.__name__:
+            continue
+        try:
+            c(s)
+            npass += 1
+            if a.v:
+                print("PASS", c.__name__)
+        except Exception as e:  # noqa: BLE001
+            nfail += 1
+            print("FAIL", c.__name__, e)
+            if a.v:
+                traceback.print_exc()
+    print("---- PASS %d, FAIL %d of %d" % (npass, nfail, npass + nfail))
+    sys.exit(1 if nfail else 0)
+
+
+if __name__ == "__main__":
+    main()

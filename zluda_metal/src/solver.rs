@@ -1,0 +1,1271 @@
+//! cuSOLVER's dense API (cusolverDn) on the AGX backend (ZLUDA_METAL_BACKEND=agx): the cusolverDn* entry points of
+//! libcusolver, exported from this library (a `libcusolver.so.11` link to libzluda_metal.so serves applications
+//! linked with cuSOLVER). Written from the documented cuSOLVER API and LAPACK's published algorithms (every
+//! declaration here is our own).
+//!
+//! S / D precision: LU (getrf with partial pivoting or none, getrs), Cholesky (potrf, potrs, potri-free batched
+//! forms potrfBatched / potrsBatched), QR (geqrf, orgqr, ormqr), the symmetric eigenproblem (syevd) and the SVD
+//! (gesvd), plus the 64-bit generic forms (cusolverDnX*) of getrf, getrs, potrf, potrs, geqrf and syevd.
+//!
+//! LU and Cholesky are blocked right-looking factorizations (panels of 32 columns) whose work runs in cuBLAS's
+//! kernels (src/blas.rs): the panel by iamax / swap / scal / ger (syr), the trailing matrix by trsm and gemm (syrk).
+//! QR applies Householder reflections (LAPACK's dlarfg / dlarf) by gemv and ger. The eigenvalues and singular values
+//! are computed by Jacobi's methods (cyclic two-sided for syevd, one-sided Hestenes for gesvd) in double precision on
+//! the host, on the device memory itself (shared storage, as on Apple GPUs). Workspace sizes are reported but the
+//! workspace is not used. Calls are synchronous; the stream is recorded only.
+#![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
+
+use crate::blas::{self, cublasHandle_t, Elem};
+use crate::mlirlib::{read, read_slice, trace, write, write_slice, Tmp};
+use std::os::raw::{c_char, c_int, c_void};
+
+pub type cusolverStatus_t = c_int;
+pub const CUSOLVER_STATUS_SUCCESS: cusolverStatus_t = 0;
+pub const CUSOLVER_STATUS_NOT_INITIALIZED: cusolverStatus_t = 1;
+pub const CUSOLVER_STATUS_ALLOC_FAILED: cusolverStatus_t = 2;
+pub const CUSOLVER_STATUS_INVALID_VALUE: cusolverStatus_t = 3;
+pub const CUSOLVER_STATUS_EXECUTION_FAILED: cusolverStatus_t = 6;
+pub const CUSOLVER_STATUS_INTERNAL_ERROR: cusolverStatus_t = 7;
+pub const CUSOLVER_STATUS_NOT_SUPPORTED: cusolverStatus_t = 15;
+
+const OP_N: c_int = 0;
+const OP_T: c_int = 1;
+const OP_C: c_int = 2;
+const LOWER: c_int = 0;
+const UPPER: c_int = 1;
+const NON_UNIT: c_int = 0;
+const UNIT: c_int = 1;
+const LEFT: c_int = 0;
+const RIGHT: c_int = 1;
+const CUDA_R_32F: c_int = 0;
+const CUDA_R_64F: c_int = 1;
+const NB: c_int = 32;
+
+type R<T = ()> = Result<T, cusolverStatus_t>;
+
+pub struct Handle {
+    blas: Box<blas::Handle>,
+    stream: *mut c_void,
+}
+pub type cusolverDnHandle_t = *mut Handle;
+
+/// cusolverDnParams_t (the generic API's options; none change anything here)
+pub struct Params {
+    _algo: c_int,
+}
+pub type cusolverDnParams_t = *mut Params;
+
+fn b(st: c_int) -> cusolverStatus_t {
+    match st {
+        0 => CUSOLVER_STATUS_SUCCESS,
+        1 => CUSOLVER_STATUS_NOT_INITIALIZED,
+        3 => CUSOLVER_STATUS_ALLOC_FAILED,
+        7 => CUSOLVER_STATUS_INVALID_VALUE,
+        13 => CUSOLVER_STATUS_EXECUTION_FAILED,
+        15 => CUSOLVER_STATUS_NOT_SUPPORTED,
+        _ => CUSOLVER_STATUS_INTERNAL_ERROR,
+    }
+}
+
+/// a cuBLAS call's status as cuSOLVER's
+fn bl(r: Result<(), c_int>) -> R {
+    r.map_err(|e| {
+        trace("solver", format!("cuBLAS status {e}"));
+        b(e)
+    })
+}
+
+unsafe fn hd<'a>(h: cusolverDnHandle_t) -> R<&'a mut Handle> {
+    if h.is_null() {
+        Err(CUSOLVER_STATUS_NOT_INITIALIZED)
+    } else {
+        Ok(&mut *h)
+    }
+}
+
+impl Handle {
+    fn bh(&mut self) -> cublasHandle_t {
+        &mut *self.blas as *mut blas::Handle
+    }
+}
+
+/// A(i, j) of a column-major matrix
+unsafe fn at<T>(a: *mut T, lda: c_int, i: c_int, j: c_int) -> *mut T {
+    a.add(i as usize + j as usize * lda as usize)
+}
+
+unsafe fn rd<T: Copy>(p: *const T) -> R<T> {
+    read(p as u64).ok_or(CUSOLVER_STATUS_INVALID_VALUE)
+}
+
+unsafe fn wr<T: Copy>(p: *mut T, v: T) -> R {
+    write(p as u64, v).ok_or(CUSOLVER_STATUS_INVALID_VALUE)
+}
+
+/// devInfo (device memory; ignored when null)
+unsafe fn info(p: *mut c_int, v: c_int) -> R {
+    if p.is_null() {
+        return Ok(());
+    }
+    wr(p, v)
+}
+
+// ------------------------------------------------------------------------------------------------------- LU
+
+/// getrf: P A = L U in place; returns (pivots, 1-based, if pivoting; info)
+unsafe fn getrf<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T, lda: c_int, pivot: bool) -> R<(Vec<i32>, c_int)> {
+    if m < 0 || n < 0 || lda < m.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let kmin = m.min(n);
+    let mut piv = vec![0i32; kmin as usize];
+    let mut inf = 0;
+    let (one, mone) = (T::from_f64(1.0), T::from_f64(-1.0));
+    let mut jj = 0;
+    while jj < kmin {
+        let jb = NB.min(kmin - jj);
+        for j in jj..jj + jb {
+            let mut p = j;
+            if pivot {
+                let mut r: c_int = 0;
+                bl(blas::amax::<T>(bh, m - j, at(a, lda, j, j), 1, &mut r, false))?;
+                p = j + (r - 1).max(0);
+                if p != j {
+                    bl(blas::copy_swap::<T>(bh, n, at(a, lda, j, 0), lda, at(a, lda, p, 0), lda, true))?;
+                }
+            }
+            piv[j as usize] = p + 1;
+            let d: T = rd(at(a, lda, j, j))?;
+            if d.to_f64() != 0.0 {
+                if j + 1 < m {
+                    let inv = T::from_f64(1.0 / d.to_f64());
+                    bl(blas::scal::<T>(bh, m - j - 1, &inv, at(a, lda, j + 1, j), 1))?;
+                }
+            } else if inf == 0 {
+                inf = j + 1;
+            }
+            if j + 1 < m && j + 1 < jj + jb {
+                bl(blas::ger::<T>(bh, m - j - 1, jj + jb - j - 1, &mone, at(a, lda, j + 1, j), 1, at(a, lda, j, j + 1),
+                                  lda, at(a, lda, j + 1, j + 1), lda))?;
+            }
+        }
+        if jj + jb < n {
+            bl(blas::trsm::<T>(bh, LEFT, LOWER, OP_N, UNIT, jb, n - jj - jb, &one, at(a, lda, jj, jj), lda,
+                               at(a, lda, jj, jj + jb), lda))?;
+            if jj + jb < m {
+                bl(blas::gemm::<T>(bh, OP_N, OP_N, m - jj - jb, n - jj - jb, jb, &mone, at(a, lda, jj + jb, jj), lda,
+                                   0, at(a, lda, jj, jj + jb), lda, 0, &one, at(a, lda, jj + jb, jj + jb), lda, 0, 1))?;
+            }
+        }
+        jj += jb;
+    }
+    Ok((piv, inf))
+}
+
+unsafe fn swap_rows<T: Elem>(bh: cublasHandle_t, piv: &[i32], nrhs: c_int, bm: *mut T, ldb: c_int, reverse: bool) -> R {
+    let order: Vec<usize> = if reverse { (0..piv.len()).rev().collect() } else { (0..piv.len()).collect() };
+    for i in order {
+        let p = piv[i] - 1;
+        if p != i as i32 {
+            bl(blas::copy_swap::<T>(bh, nrhs, at(bm, ldb, i as c_int, 0), ldb, at(bm, ldb, p, 0), ldb, true))?;
+        }
+    }
+    Ok(())
+}
+
+unsafe fn getrs<T: Elem>(bh: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int, a: *const T, lda: c_int, piv: Option<&[i32]>,
+                         bm: *mut T, ldb: c_int) -> R {
+    if !matches!(trans, OP_N | OP_T | OP_C) || n < 0 || nrhs < 0 || lda < n.max(1) || ldb < n.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    if n == 0 || nrhs == 0 {
+        return Ok(());
+    }
+    let one = T::from_f64(1.0);
+    if trans == OP_N {
+        if let Some(p) = piv {
+            swap_rows(bh, p, nrhs, bm, ldb, false)?;
+        }
+        bl(blas::trsm::<T>(bh, LEFT, LOWER, OP_N, UNIT, n, nrhs, &one, a, lda, bm, ldb))?;
+        bl(blas::trsm::<T>(bh, LEFT, UPPER, OP_N, NON_UNIT, n, nrhs, &one, a, lda, bm, ldb))
+    } else {
+        bl(blas::trsm::<T>(bh, LEFT, UPPER, OP_T, NON_UNIT, n, nrhs, &one, a, lda, bm, ldb))?;
+        bl(blas::trsm::<T>(bh, LEFT, LOWER, OP_T, UNIT, n, nrhs, &one, a, lda, bm, ldb))?;
+        if let Some(p) = piv {
+            swap_rows(bh, p, nrhs, bm, ldb, true)?;
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- Cholesky
+
+/// potrf: A = L L^T (lower) or U^T U (upper) in place; info = the order of the first non-positive leading minor
+unsafe fn potrf<T: Elem>(h: &mut Handle, uplo: c_int, n: c_int, a: *mut T, lda: c_int) -> R<c_int> {
+    if !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let bh = h.bh();
+    let (one, mone) = (T::from_f64(1.0), T::from_f64(-1.0));
+    let lower = uplo == LOWER;
+    let mut jj = 0;
+    while jj < n {
+        let jb = NB.min(n - jj);
+        for j in jj..jj + jb {
+            let d: T = rd(at(a, lda, j, j))?;
+            let dv = d.to_f64();
+            if !(dv > 0.0) {
+                return Ok(j + 1);
+            }
+            let s = dv.sqrt();
+            wr(at(a, lda, j, j), T::from_f64(s))?;
+            let r = jj + jb - j - 1;
+            if r > 0 {
+                let inv = T::from_f64(1.0 / s);
+                if lower {
+                    bl(blas::scal::<T>(bh, r, &inv, at(a, lda, j + 1, j), 1))?;
+                    bl(blas::syr::<T>(bh, LOWER, r, &mone, at(a, lda, j + 1, j), 1, at(a, lda, j + 1, j), 1,
+                                      at(a, lda, j + 1, j + 1), lda, false))?;
+                } else {
+                    bl(blas::scal::<T>(bh, r, &inv, at(a, lda, j, j + 1), lda))?;
+                    bl(blas::syr::<T>(bh, UPPER, r, &mone, at(a, lda, j, j + 1), lda, at(a, lda, j, j + 1), lda,
+                                      at(a, lda, j + 1, j + 1), lda, false))?;
+                }
+            }
+        }
+        let rest = n - jj - jb;
+        if rest > 0 {
+            if lower {
+                bl(blas::trsm::<T>(bh, RIGHT, LOWER, OP_T, NON_UNIT, rest, jb, &one, at(a, lda, jj, jj), lda,
+                                   at(a, lda, jj + jb, jj), lda))?;
+                bl(blas::syrk::<T>(bh, LOWER, OP_N, rest, jb, &mone, at(a, lda, jj + jb, jj), lda,
+                                   at(a, lda, jj + jb, jj), lda, &one, at(a, lda, jj + jb, jj + jb), lda, false))?;
+            } else {
+                bl(blas::trsm::<T>(bh, LEFT, UPPER, OP_T, NON_UNIT, jb, rest, &one, at(a, lda, jj, jj), lda,
+                                   at(a, lda, jj, jj + jb), lda))?;
+                bl(blas::syrk::<T>(bh, UPPER, OP_T, rest, jb, &mone, at(a, lda, jj, jj + jb), lda,
+                                   at(a, lda, jj, jj + jb), lda, &one, at(a, lda, jj + jb, jj + jb), lda, false))?;
+            }
+        }
+        jj += jb;
+    }
+    Ok(0)
+}
+
+unsafe fn potrs<T: Elem>(h: &mut Handle, uplo: c_int, n: c_int, nrhs: c_int, a: *const T, lda: c_int, bm: *mut T,
+                         ldb: c_int) -> R {
+    if !matches!(uplo, LOWER | UPPER) || n < 0 || nrhs < 0 || lda < n.max(1) || ldb < n.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    if n == 0 || nrhs == 0 {
+        return Ok(());
+    }
+    let bh = h.bh();
+    let one = T::from_f64(1.0);
+    let (first, second) = if uplo == LOWER { (OP_N, OP_T) } else { (OP_T, OP_N) };
+    bl(blas::trsm::<T>(bh, LEFT, uplo, first, NON_UNIT, n, nrhs, &one, a, lda, bm, ldb))?;
+    bl(blas::trsm::<T>(bh, LEFT, uplo, second, NON_UNIT, n, nrhs, &one, a, lda, bm, ldb))
+}
+
+// ------------------------------------------------------------------------------------------------------- QR
+
+/// geqrf: A = Q R, Householder vectors below the diagonal (v_j(j) = 1 implied), tau[j]
+unsafe fn geqrf<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T, lda: c_int, tau: *mut T) -> R {
+    if m < 0 || n < 0 || lda < m.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let one = T::from_f64(1.0);
+    let zero = T::from_f64(0.0);
+    let sz = std::mem::size_of::<T>() as u64;
+    let w = Tmp::new(n.max(1) as u64 * sz).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+    for j in 0..m.min(n) {
+        let len = m - j;
+        let alpha = rd(at(a, lda, j, j))?.to_f64();
+        let mut xnorm = T::from_f64(0.0);
+        if len > 1 {
+            bl(blas::nrm2::<T>(bh, len - 1, at(a, lda, j + 1, j), 1, &mut xnorm))?;
+        }
+        let xn = xnorm.to_f64();
+        let t = if xn == 0.0 {
+            0.0
+        } else {
+            let beta = -alpha.signum() * alpha.hypot(xn);
+            let beta = if alpha == 0.0 { -alpha.hypot(xn) } else { beta };
+            let t = (beta - alpha) / beta;
+            let inv = T::from_f64(1.0 / (alpha - beta));
+            bl(blas::scal::<T>(bh, len - 1, &inv, at(a, lda, j + 1, j), 1))?;
+            if j + 1 < n {
+                // A(j:m, j+1:n) -= tau v (v^T A(j:m, j+1:n)), v = (1, A(j+1:m, j))
+                wr(at(a, lda, j, j), one)?;
+                let w = w.0 as *mut T;
+                bl(blas::gemv::<T>(bh, OP_T, len, n - j - 1, &one, at(a, lda, j, j + 1), lda, at(a, lda, j, j), 1,
+                                   &zero, w, 1))?;
+                let mt = T::from_f64(-t);
+                bl(blas::ger::<T>(bh, len, n - j - 1, &mt, at(a, lda, j, j), 1, w, 1, at(a, lda, j, j + 1), lda))?;
+            }
+            wr(at(a, lda, j, j), T::from_f64(beta))?;
+            t
+        };
+        wr(tau.add(j as usize), T::from_f64(t))?;
+    }
+    Ok(())
+}
+
+/// H = I - tau v v^T applied to the rows r.. (left) or columns r.. (right) of C (m x n); v = (1, A(r+1.., j))
+unsafe fn apply_h<T: Elem>(bh: cublasHandle_t, left: bool, a: *const T, lda: c_int, j: c_int, r: c_int, tau: f64,
+                           m: c_int, n: c_int, c: *mut T, ldc: c_int) -> R {
+    if tau == 0.0 {
+        return Ok(());
+    }
+    let len = if left { m - r } else { n - r };
+    if len <= 0 {
+        return Ok(());
+    }
+    let sz = std::mem::size_of::<T>() as u64;
+    let v = Tmp::new(len as u64 * sz).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+    let vp = v.0 as *mut T;
+    if len > 1 {
+        bl(blas::copy_swap::<T>(bh, len - 1, at(a as *mut T, lda, j + 1, j), 1, vp.add(1), 1, false))?;
+    }
+    wr(vp, T::from_f64(1.0))?;
+    let (one, zero, mt) = (T::from_f64(1.0), T::from_f64(0.0), T::from_f64(-tau));
+    let other = if left { n } else { m };
+    let w = Tmp::new(other.max(1) as u64 * sz).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+    let wp = w.0 as *mut T;
+    if left {
+        let cs = at(c, ldc, r, 0);
+        bl(blas::gemv::<T>(bh, OP_T, len, n, &one, cs, ldc, vp, 1, &zero, wp, 1))?;
+        bl(blas::ger::<T>(bh, len, n, &mt, vp, 1, wp, 1, cs, ldc))
+    } else {
+        let cs = at(c, ldc, 0, r);
+        bl(blas::gemv::<T>(bh, OP_N, m, len, &one, cs, ldc, vp, 1, &zero, wp, 1))?;
+        bl(blas::ger::<T>(bh, m, len, &mt, wp, 1, vp, 1, cs, ldc))
+    }
+}
+
+/// ormqr: C = op(Q) C (left) or C op(Q) (right), Q = H_0 ... H_{k-1} from geqrf
+unsafe fn ormqr<T: Elem>(h: &mut Handle, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int, a: *const T, lda: c_int,
+                         tau: *const T, c: *mut T, ldc: c_int) -> R {
+    let nq = if side == LEFT { m } else { n };
+    if !matches!(side, LEFT | RIGHT) || !matches!(trans, OP_N | OP_T | OP_C) || m < 0 || n < 0 || k < 0 || k > nq
+        || lda < nq.max(1) || ldc < m.max(1)
+    {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let bh = h.bh();
+    let taus: Vec<T> = read_slice(tau as u64, k as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    let left = side == LEFT;
+    // left N and right T apply H_{k-1} first
+    let backward = left == (trans == OP_N);
+    let order: Vec<c_int> = if backward { (0..k).rev().collect() } else { (0..k).collect() };
+    for j in order {
+        apply_h(bh, left, a, lda, j, j, taus[j as usize].to_f64(), m, n, c, ldc)?;
+    }
+    Ok(())
+}
+
+/// orgqr: the first n columns of Q = H_0 ... H_{k-1} in place of A (LAPACK's dorg2r)
+unsafe fn orgqr<T: Elem>(h: &mut Handle, m: c_int, n: c_int, k: c_int, a: *mut T, lda: c_int, tau: *const T) -> R {
+    if m < 0 || n < 0 || n > m || k < 0 || k > n || lda < m.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let bh = h.bh();
+    let taus: Vec<T> = read_slice(tau as u64, k as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    let zeros = vec![T::from_f64(0.0); m as usize];
+    for j in k..n {
+        write_slice(at(a, lda, 0, j) as u64, &zeros).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        wr(at(a, lda, j, j), T::from_f64(1.0))?;
+    }
+    for i in (0..k).rev() {
+        let t = taus[i as usize].to_f64();
+        if i + 1 < n {
+            // H_i applied to A(i:m, i+1:n), v = (1, A(i+1:m, i))
+            apply_h(bh, true, a, lda, i, i, t, m, n - i - 1, at(a, lda, 0, i + 1), lda)?;
+        }
+        if i + 1 < m {
+            let s = T::from_f64(-t);
+            bl(blas::scal::<T>(bh, m - i - 1, &s, at(a, lda, i + 1, i), 1))?;
+        }
+        wr(at(a, lda, i, i), T::from_f64(1.0 - t))?;
+        if i > 0 {
+            write_slice(at(a, lda, 0, i) as u64, &zeros[..i as usize]).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------- eigenvalues and SVD
+
+unsafe fn load<T: Elem>(a: *const T, lda: c_int, m: c_int, n: c_int) -> R<Vec<f64>> {
+    let mut v = vec![0.0; (m * n) as usize];
+    for j in 0..n {
+        let col: Vec<T> = read_slice(at(a as *mut T, lda, 0, j) as u64, m as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        for i in 0..m as usize {
+            v[i + j as usize * m as usize] = col[i].to_f64();
+        }
+    }
+    Ok(v)
+}
+
+unsafe fn store<T: Elem>(v: &[f64], a: *mut T, lda: c_int, m: c_int, n: c_int) -> R {
+    for j in 0..n as usize {
+        let col: Vec<T> = (0..m as usize).map(|i| T::from_f64(v[i + j * m as usize])).collect();
+        write_slice(at(a, lda, 0, j as c_int) as u64, &col).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    }
+    Ok(())
+}
+
+/// Cyclic Jacobi on a symmetric n x n matrix (column-major): eigenvalues ascending and eigenvectors (columns)
+fn jacobi_eig(mut a: Vec<f64>, n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut v = vec![0.0; n * n];
+    for i in 0..n {
+        v[i + i * n] = 1.0;
+    }
+    for _sweep in 0..100 {
+        let mut off = 0.0;
+        let mut diag = 0.0;
+        for j in 0..n {
+            for i in 0..n {
+                if i != j {
+                    off += a[i + j * n] * a[i + j * n];
+                } else {
+                    diag += a[i + j * n] * a[i + j * n];
+                }
+            }
+        }
+        if off <= 1e-30 * diag.max(f64::MIN_POSITIVE) || off == 0.0 {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = a[p + q * n];
+                if apq == 0.0 {
+                    continue;
+                }
+                let (app, aqq) = (a[p + p * n], a[q + q * n]);
+                let theta = (aqq - app) / (2.0 * apq);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let t = if theta == 0.0 { 1.0 } else { t };
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                // A = J^T A J on rows and columns p, q
+                for k in 0..n {
+                    let (akp, akq) = (a[k + p * n], a[k + q * n]);
+                    a[k + p * n] = c * akp - s * akq;
+                    a[k + q * n] = s * akp + c * akq;
+                }
+                for k in 0..n {
+                    let (apk, aqk) = (a[p + k * n], a[q + k * n]);
+                    a[p + k * n] = c * apk - s * aqk;
+                    a[q + k * n] = s * apk + c * aqk;
+                }
+                for k in 0..n {
+                    let (vkp, vkq) = (v[k + p * n], v[k + q * n]);
+                    v[k + p * n] = c * vkp - s * vkq;
+                    v[k + q * n] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|&x, &y| a[x + x * n].partial_cmp(&a[y + y * n]).unwrap_or(std::cmp::Ordering::Equal));
+    let w: Vec<f64> = idx.iter().map(|&i| a[i + i * n]).collect();
+    let mut vs = vec![0.0; n * n];
+    for (c, &i) in idx.iter().enumerate() {
+        vs[c * n..(c + 1) * n].copy_from_slice(&v[i * n..(i + 1) * n]);
+    }
+    (w, vs)
+}
+
+unsafe fn syevd<T: Elem>(jobz: c_int, uplo: c_int, n: c_int, a: *mut T, lda: c_int, w: *mut T) -> R {
+    if !matches!(jobz, 0 | 1) || !matches!(uplo, LOWER | UPPER) || n < 0 || lda < n.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let nu = n as usize;
+    let mut m = load(a, lda, n, n)?;
+    for j in 0..nu {
+        for i in 0..nu {
+            let stored = if uplo == LOWER { i >= j } else { i <= j };
+            if !stored {
+                m[i + j * nu] = m[j + i * nu];
+            }
+        }
+    }
+    let (ev, vecs) = jacobi_eig(m, nu);
+    let wv: Vec<T> = ev.iter().map(|&x| T::from_f64(x)).collect();
+    write_slice(w as u64, &wv).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    if jobz == 1 {
+        store(&vecs, a, lda, n, n)?;
+    }
+    Ok(())
+}
+
+/// One-sided Jacobi SVD of an m x n matrix (m >= n): (singular values descending, U m x n, V n x n)
+fn jacobi_svd(mut a: Vec<f64>, m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut v = vec![0.0; n * n];
+    for i in 0..n {
+        v[i + i * n] = 1.0;
+    }
+    for _sweep in 0..100 {
+        let mut rotated = false;
+        for p in 0..n {
+            for q in p + 1..n {
+                let (mut alpha, mut beta, mut gamma) = (0.0, 0.0, 0.0);
+                for k in 0..m {
+                    let (x, y) = (a[k + p * m], a[k + q * m]);
+                    alpha += x * x;
+                    beta += y * y;
+                    gamma += x * y;
+                }
+                if gamma.abs() <= 1e-15 * (alpha * beta).sqrt() || gamma == 0.0 {
+                    continue;
+                }
+                rotated = true;
+                let zeta = (beta - alpha) / (2.0 * gamma);
+                let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
+                let t = if zeta == 0.0 { 1.0 } else { t };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = c * t;
+                for k in 0..m {
+                    let (x, y) = (a[k + p * m], a[k + q * m]);
+                    a[k + p * m] = c * x - s * y;
+                    a[k + q * m] = s * x + c * y;
+                }
+                for k in 0..n {
+                    let (x, y) = (v[k + p * n], v[k + q * n]);
+                    v[k + p * n] = c * x - s * y;
+                    v[k + q * n] = s * x + c * y;
+                }
+            }
+        }
+        if !rotated {
+            break;
+        }
+    }
+    let norms: Vec<f64> = (0..n).map(|j| (0..m).map(|k| a[k + j * m] * a[k + j * m]).sum::<f64>().sqrt()).collect();
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|&x, &y| norms[y].partial_cmp(&norms[x]).unwrap_or(std::cmp::Ordering::Equal));
+    let s: Vec<f64> = idx.iter().map(|&i| norms[i]).collect();
+    let mut u = vec![0.0; m * n];
+    let mut vs = vec![0.0; n * n];
+    for (c, &i) in idx.iter().enumerate() {
+        for k in 0..m {
+            u[k + c * m] = if norms[i] > 0.0 { a[k + i * m] / norms[i] } else { 0.0 };
+        }
+        vs[c * n..(c + 1) * n].copy_from_slice(&v[i * n..(i + 1) * n]);
+    }
+    (s, u, vs)
+}
+
+/// Columns `from..cols` of an m x cols orthonormal basis whose first `from` columns are given (zero columns among
+/// those are replaced too): Gram-Schmidt against the unit vectors
+fn complete_basis(u: &mut Vec<f64>, m: usize, from: usize, cols: usize, given: &[bool]) {
+    u.resize(m * cols, 0.0);
+    let mut have: Vec<usize> = (0..from).filter(|&j| given[j]).collect();
+    let mut unit = 0;
+    for j in 0..cols {
+        if j < from && given[j] {
+            continue;
+        }
+        loop {
+            let mut x = vec![0.0; m];
+            x[unit % m] = 1.0;
+            unit += 1;
+            for _ in 0..2 {
+                for &h in &have {
+                    let d: f64 = (0..m).map(|k| x[k] * u[k + h * m]).sum();
+                    for k in 0..m {
+                        x[k] -= d * u[k + h * m];
+                    }
+                }
+            }
+            let nrm = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if nrm > 1e-8 {
+                for k in 0..m {
+                    u[k + j * m] = x[k] / nrm;
+                }
+                have.push(j);
+                break;
+            }
+            if unit > 4 * m {
+                return;
+            }
+        }
+    }
+}
+
+unsafe fn gesvd<T: Elem>(jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mut T, lda: c_int, s: *mut T, u: *mut T,
+                         ldu: c_int, vt: *mut T, ldvt: c_int) -> R {
+    let (ju, jv) = (jobu as u8, jobvt as u8);
+    if !b"ASON".contains(&ju) || !b"ASON".contains(&jv) || (ju == b'O' && jv == b'O') || m < n || n < 0
+        || lda < m.max(1)
+    {
+        // cuSOLVER's gesvd needs m >= n
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    if (ju == b'A' && ldu < m.max(1)) || (ju == b'S' && ldu < m.max(1)) || (jv == b'A' || jv == b'S') && ldvt < n.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let (mu, nu) = (m as usize, n as usize);
+    let mat = load(a, lda, m, n)?;
+    let (sv, mut uu, v) = jacobi_svd(mat, mu, nu);
+    let svt: Vec<T> = sv.iter().map(|&x| T::from_f64(x)).collect();
+    write_slice(s as u64, &svt).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    let given: Vec<bool> = sv.iter().map(|&x| x > 0.0).collect();
+    match ju {
+        b'A' => {
+            complete_basis(&mut uu, mu, nu, mu, &given);
+            store(&uu, u, ldu, m, m)?;
+        }
+        b'S' | b'O' => {
+            complete_basis(&mut uu, mu, nu, nu, &given);
+            if ju == b'S' {
+                store(&uu, u, ldu, m, n)?;
+            } else {
+                store(&uu, a, lda, m, n)?;
+            }
+        }
+        _ => {}
+    }
+    // VT = V^T
+    let mut vtm = vec![0.0; nu * nu];
+    for i in 0..nu {
+        for j in 0..nu {
+            vtm[i + j * nu] = v[j + i * nu];
+        }
+    }
+    match jv {
+        b'A' | b'S' => store(&vtm, vt, ldvt, n, n)?,
+        b'O' => store(&vtm, a, lda, n, n)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------- entry points
+
+fn status(r: R) -> cusolverStatus_t {
+    match r {
+        Ok(()) => CUSOLVER_STATUS_SUCCESS,
+        Err(e) => e,
+    }
+}
+
+macro_rules! entry {
+    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "system" fn $name($($a: $t),*) -> cusolverStatus_t {
+            status((|| -> R { $body })())
+        }
+    )*};
+}
+
+unsafe fn lwork(p: *mut c_int, v: c_int) -> R {
+    if p.is_null() {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    *p = v.max(1);
+    Ok(())
+}
+
+unsafe fn bytes(dev: *mut usize, host: *mut usize, v: usize) -> R {
+    if dev.is_null() || host.is_null() {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    *dev = v.max(8);
+    *host = 0;
+    Ok(())
+}
+
+/// The S / D routine for a cudaDataType (the generic API)
+macro_rules! by_type {
+    ($dt:expr, $f:ident, $($a:expr),*) => {
+        match $dt {
+            CUDA_R_32F => $f::<f32>($($a),*),
+            CUDA_R_64F => $f::<f64>($($a),*),
+            _ => Err(CUSOLVER_STATUS_NOT_SUPPORTED),
+        }
+    };
+}
+
+unsafe fn getrf_entry<T: Elem>(h: cusolverDnHandle_t, m: c_int, n: c_int, a: *mut c_void, lda: c_int, ipiv: *mut c_void,
+                               wide: bool, inf: *mut c_int) -> R {
+    let h = hd(h)?;
+    let (piv, i) = getrf::<T>(h.bh(), m, n, a as *mut T, lda, !ipiv.is_null())?;
+    if !ipiv.is_null() {
+        if wide {
+            let p: Vec<i64> = piv.iter().map(|&x| x as i64).collect();
+            write_slice(ipiv as u64, &p)
+        } else {
+            write_slice(ipiv as u64, &piv)
+        }
+        .ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    }
+    info(inf, i)
+}
+
+unsafe fn getrs_entry<T: Elem>(h: cusolverDnHandle_t, trans: c_int, n: c_int, nrhs: c_int, a: *const c_void, lda: c_int,
+                               ipiv: *const c_void, wide: bool, bm: *mut c_void, ldb: c_int, inf: *mut c_int) -> R {
+    let h = hd(h)?;
+    let piv: Option<Vec<i32>> = if ipiv.is_null() {
+        None
+    } else if wide {
+        let p: Vec<i64> = read_slice(ipiv as u64, n.max(0) as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        Some(p.iter().map(|&x| x as i32).collect())
+    } else {
+        Some(read_slice(ipiv as u64, n.max(0) as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?)
+    };
+    getrs::<T>(h.bh(), trans, n, nrhs, a as *const T, lda, piv.as_deref(), bm as *mut T, ldb)?;
+    info(inf, 0)
+}
+
+unsafe fn potrf_entry<T: Elem>(h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int, inf: *mut c_int) -> R {
+    let i = potrf::<T>(hd(h)?, uplo, n, a as *mut T, lda)?;
+    info(inf, i)
+}
+
+unsafe fn potrs_entry<T: Elem>(h: cusolverDnHandle_t, uplo: c_int, n: c_int, nrhs: c_int, a: *const c_void, lda: c_int,
+                               bm: *mut c_void, ldb: c_int, inf: *mut c_int) -> R {
+    potrs::<T>(hd(h)?, uplo, n, nrhs, a as *const T, lda, bm as *mut T, ldb)?;
+    info(inf, 0)
+}
+
+unsafe fn geqrf_entry<T: Elem>(h: cusolverDnHandle_t, m: c_int, n: c_int, a: *mut c_void, lda: c_int, tau: *mut c_void,
+                               inf: *mut c_int) -> R {
+    geqrf::<T>(hd(h)?.bh(), m, n, a as *mut T, lda, tau as *mut T)?;
+    info(inf, 0)
+}
+
+unsafe fn syevd_entry<T: Elem>(h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int,
+                               w: *mut c_void, inf: *mut c_int) -> R {
+    hd(h)?;
+    syevd::<T>(jobz, uplo, n, a as *mut T, lda, w as *mut T)?;
+    info(inf, 0)
+}
+
+fn i32of(v: i64) -> R<c_int> {
+    c_int::try_from(v).map_err(|_| CUSOLVER_STATUS_NOT_SUPPORTED)
+}
+
+macro_rules! sd {
+    ($($s:ident $d:ident ($($a:ident: $t:ty),*) => $f:ident($($call:expr),*);)*) => {
+        entry! {$(
+            fn $s($($a: $t),*) { $f::<f32>($($call),*) }
+            fn $d($($a: $t),*) { $f::<f64>($($call),*) }
+        )*}
+    };
+}
+
+sd! {
+    cusolverDnSgetrf cusolverDnDgetrf (h: cusolverDnHandle_t, m: c_int, n: c_int, a: *mut c_void, lda: c_int,
+        _work: *mut c_void, ipiv: *mut c_int, inf: *mut c_int) => getrf_entry(h, m, n, a, lda, ipiv as *mut c_void, false, inf);
+    cusolverDnSgetrs cusolverDnDgetrs (h: cusolverDnHandle_t, trans: c_int, n: c_int, nrhs: c_int, a: *const c_void,
+        lda: c_int, ipiv: *const c_int, bm: *mut c_void, ldb: c_int, inf: *mut c_int)
+        => getrs_entry(h, trans, n, nrhs, a, lda, ipiv as *const c_void, false, bm, ldb, inf);
+    cusolverDnSpotrf cusolverDnDpotrf (h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int,
+        _work: *mut c_void, _lwork: c_int, inf: *mut c_int) => potrf_entry(h, uplo, n, a, lda, inf);
+    cusolverDnSpotrs cusolverDnDpotrs (h: cusolverDnHandle_t, uplo: c_int, n: c_int, nrhs: c_int, a: *const c_void,
+        lda: c_int, bm: *mut c_void, ldb: c_int, inf: *mut c_int) => potrs_entry(h, uplo, n, nrhs, a, lda, bm, ldb, inf);
+    cusolverDnSgeqrf cusolverDnDgeqrf (h: cusolverDnHandle_t, m: c_int, n: c_int, a: *mut c_void, lda: c_int,
+        tau: *mut c_void, _work: *mut c_void, _lwork: c_int, inf: *mut c_int) => geqrf_entry(h, m, n, a, lda, tau, inf);
+    cusolverDnSsyevd cusolverDnDsyevd (h: cusolverDnHandle_t, jobz: c_int, uplo: c_int, n: c_int, a: *mut c_void,
+        lda: c_int, w: *mut c_void, _work: *mut c_void, _lwork: c_int, inf: *mut c_int)
+        => syevd_entry(h, jobz, uplo, n, a, lda, w, inf);
+    cusolverDnSormqr cusolverDnDormqr (h: cusolverDnHandle_t, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int,
+        a: *const c_void, lda: c_int, tau: *const c_void, c: *mut c_void, ldc: c_int, _work: *mut c_void,
+        _lwork: c_int, inf: *mut c_int) => ormqr_entry(h, side, trans, m, n, k, a, lda, tau, c, ldc, inf);
+    cusolverDnSorgqr cusolverDnDorgqr (h: cusolverDnHandle_t, m: c_int, n: c_int, k: c_int, a: *mut c_void, lda: c_int,
+        tau: *const c_void, _work: *mut c_void, _lwork: c_int, inf: *mut c_int) => orgqr_entry(h, m, n, k, a, lda, tau, inf);
+    cusolverDnSgesvd cusolverDnDgesvd (h: cusolverDnHandle_t, jobu: c_char, jobvt: c_char, m: c_int, n: c_int,
+        a: *mut c_void, lda: c_int, s: *mut c_void, u: *mut c_void, ldu: c_int, vt: *mut c_void, ldvt: c_int,
+        _work: *mut c_void, _lwork: c_int, _rwork: *mut c_void, inf: *mut c_int)
+        => gesvd_entry(h, jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, inf);
+    cusolverDnSpotrfBatched cusolverDnDpotrfBatched (h: cusolverDnHandle_t, uplo: c_int, n: c_int,
+        a: *mut *mut c_void, lda: c_int, inf: *mut c_int, batch: c_int) => potrf_batched(h, uplo, n, a, lda, inf, batch);
+    cusolverDnSpotrsBatched cusolverDnDpotrsBatched (h: cusolverDnHandle_t, uplo: c_int, n: c_int, nrhs: c_int,
+        a: *mut *mut c_void, lda: c_int, bm: *mut *mut c_void, ldb: c_int, inf: *mut c_int, batch: c_int)
+        => potrs_batched(h, uplo, n, nrhs, a, lda, bm, ldb, inf, batch);
+}
+
+unsafe fn ormqr_entry<T: Elem>(h: cusolverDnHandle_t, side: c_int, trans: c_int, m: c_int, n: c_int, k: c_int,
+                               a: *const c_void, lda: c_int, tau: *const c_void, c: *mut c_void, ldc: c_int,
+                               inf: *mut c_int) -> R {
+    ormqr::<T>(hd(h)?, side, trans, m, n, k, a as *const T, lda, tau as *const T, c as *mut T, ldc)?;
+    info(inf, 0)
+}
+
+unsafe fn orgqr_entry<T: Elem>(h: cusolverDnHandle_t, m: c_int, n: c_int, k: c_int, a: *mut c_void, lda: c_int,
+                               tau: *const c_void, inf: *mut c_int) -> R {
+    orgqr::<T>(hd(h)?, m, n, k, a as *mut T, lda, tau as *const T)?;
+    info(inf, 0)
+}
+
+unsafe fn gesvd_entry<T: Elem>(h: cusolverDnHandle_t, jobu: c_char, jobvt: c_char, m: c_int, n: c_int, a: *mut c_void,
+                               lda: c_int, s: *mut c_void, u: *mut c_void, ldu: c_int, vt: *mut c_void, ldvt: c_int,
+                               inf: *mut c_int) -> R {
+    hd(h)?;
+    gesvd::<T>(jobu, jobvt, m, n, a as *mut T, lda, s as *mut T, u as *mut T, ldu, vt as *mut T, ldvt)?;
+    info(inf, 0)
+}
+
+unsafe fn potrf_batched<T: Elem>(h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut *mut c_void, lda: c_int,
+                                 inf: *mut c_int, batch: c_int) -> R {
+    let h = hd(h)?;
+    if batch < 0 || a.is_null() {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let ptrs: Vec<u64> = read_slice(a as u64, batch as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    for (i, &p) in ptrs.iter().enumerate() {
+        let r = potrf::<T>(h, uplo, n, p as *mut T, lda)?;
+        info(if inf.is_null() { inf } else { inf.add(i) }, r)?;
+    }
+    Ok(())
+}
+
+unsafe fn potrs_batched<T: Elem>(h: cusolverDnHandle_t, uplo: c_int, n: c_int, nrhs: c_int, a: *mut *mut c_void,
+                                 lda: c_int, bm: *mut *mut c_void, ldb: c_int, inf: *mut c_int, batch: c_int) -> R {
+    let h = hd(h)?;
+    // cuSOLVER's potrsBatched supports nrhs = 1 only
+    if batch < 0 || a.is_null() || bm.is_null() || nrhs != 1 {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let pa: Vec<u64> = read_slice(a as u64, batch as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    let pb: Vec<u64> = read_slice(bm as u64, batch as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    for i in 0..batch as usize {
+        potrs::<T>(h, uplo, n, nrhs, pa[i] as *const T, lda, pb[i] as *mut T, ldb)?;
+    }
+    info(inf, 0)
+}
+
+entry! {
+    fn cusolverDnCreate(handle: *mut cusolverDnHandle_t) {
+        if handle.is_null() {
+            return Err(CUSOLVER_STATUS_INVALID_VALUE);
+        }
+        if !crate::backend::use_agx() {
+            trace("solver", "cuSOLVER needs ZLUDA_METAL_BACKEND=agx");
+            return Err(CUSOLVER_STATUS_NOT_INITIALIZED);
+        }
+        blas::LIB.load().map_err(|e| {
+            trace("solver", e);
+            CUSOLVER_STATUS_NOT_INITIALIZED
+        })?;
+        *handle = Box::into_raw(Box::new(Handle { blas: Box::new(blas::internal_handle()), stream: std::ptr::null_mut() }));
+        Ok(())
+    }
+    fn cusolverDnDestroy(handle: cusolverDnHandle_t) {
+        hd(handle)?;
+        drop(Box::from_raw(handle));
+        Ok(())
+    }
+    fn cusolverDnSetStream(handle: cusolverDnHandle_t, stream: *mut c_void) {
+        hd(handle)?.stream = stream;
+        Ok(())
+    }
+    fn cusolverDnGetStream(handle: cusolverDnHandle_t, stream: *mut *mut c_void) {
+        let h = hd(handle)?;
+        if stream.is_null() {
+            return Err(CUSOLVER_STATUS_INVALID_VALUE);
+        }
+        *stream = h.stream;
+        Ok(())
+    }
+    fn cusolverGetVersion(version: *mut c_int) {
+        if version.is_null() {
+            return Err(CUSOLVER_STATUS_INVALID_VALUE);
+        }
+        *version = 11600;
+        Ok(())
+    }
+    fn cusolverGetProperty(ty: c_int, value: *mut c_int) {
+        if value.is_null() {
+            return Err(CUSOLVER_STATUS_INVALID_VALUE);
+        }
+        *value = match ty {
+            0 => 11,
+            1 => 6,
+            2 => 0,
+            _ => return Err(CUSOLVER_STATUS_INVALID_VALUE),
+        };
+        Ok(())
+    }
+    fn cusolverDnCreateParams(params: *mut cusolverDnParams_t) {
+        if params.is_null() {
+            return Err(CUSOLVER_STATUS_INVALID_VALUE);
+        }
+        *params = Box::into_raw(Box::new(Params { _algo: 0 }));
+        Ok(())
+    }
+    fn cusolverDnDestroyParams(params: cusolverDnParams_t) {
+        if !params.is_null() {
+            drop(Box::from_raw(params));
+        }
+        Ok(())
+    }
+    fn cusolverDnSetAdvOptions(params: cusolverDnParams_t, _function: c_int, _algo: c_int) {
+        if params.is_null() {
+            return Err(CUSOLVER_STATUS_INVALID_VALUE);
+        }
+        Ok(())
+    }
+
+    // workspace sizes (in elements; the workspace is not used)
+    fn cusolverDnSgetrf_bufferSize(h: cusolverDnHandle_t, _m: c_int, n: c_int, _a: *mut c_void, _lda: c_int, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnDgetrf_bufferSize(h: cusolverDnHandle_t, _m: c_int, n: c_int, _a: *mut c_void, _lda: c_int, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnSpotrf_bufferSize(h: cusolverDnHandle_t, _uplo: c_int, n: c_int, _a: *mut c_void, _lda: c_int, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnDpotrf_bufferSize(h: cusolverDnHandle_t, _uplo: c_int, n: c_int, _a: *mut c_void, _lda: c_int, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnSgeqrf_bufferSize(h: cusolverDnHandle_t, _m: c_int, n: c_int, _a: *mut c_void, _lda: c_int, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnDgeqrf_bufferSize(h: cusolverDnHandle_t, _m: c_int, n: c_int, _a: *mut c_void, _lda: c_int, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnSsyevd_bufferSize(h: cusolverDnHandle_t, _jobz: c_int, _uplo: c_int, n: c_int, _a: *const c_void,
+                                   _lda: c_int, _w: *const c_void, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnDsyevd_bufferSize(h: cusolverDnHandle_t, _jobz: c_int, _uplo: c_int, n: c_int, _a: *const c_void,
+                                   _lda: c_int, _w: *const c_void, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, n)
+    }
+    fn cusolverDnSormqr_bufferSize(h: cusolverDnHandle_t, _side: c_int, _trans: c_int, m: c_int, _n: c_int, _k: c_int,
+                                   _a: *const c_void, _lda: c_int, _tau: *const c_void, _c: *const c_void, _ldc: c_int,
+                                   lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, m)
+    }
+    fn cusolverDnDormqr_bufferSize(h: cusolverDnHandle_t, _side: c_int, _trans: c_int, m: c_int, _n: c_int, _k: c_int,
+                                   _a: *const c_void, _lda: c_int, _tau: *const c_void, _c: *const c_void, _ldc: c_int,
+                                   lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, m)
+    }
+    fn cusolverDnSorgqr_bufferSize(h: cusolverDnHandle_t, m: c_int, _n: c_int, _k: c_int, _a: *const c_void, _lda: c_int,
+                                   _tau: *const c_void, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, m)
+    }
+    fn cusolverDnDorgqr_bufferSize(h: cusolverDnHandle_t, m: c_int, _n: c_int, _k: c_int, _a: *const c_void, _lda: c_int,
+                                   _tau: *const c_void, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, m)
+    }
+    fn cusolverDnSgesvd_bufferSize(h: cusolverDnHandle_t, m: c_int, n: c_int, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, m.max(n))
+    }
+    fn cusolverDnDgesvd_bufferSize(h: cusolverDnHandle_t, m: c_int, n: c_int, lw: *mut c_int) {
+        hd(h)?;
+        lwork(lw, m.max(n))
+    }
+
+    // the 64-bit generic API
+    fn cusolverDnXgetrf_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _m: i64, n: i64, _ta: c_int,
+                                   _a: *const c_void, _lda: i64, _tc: c_int, dev: *mut usize, host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, n.max(1) as usize * 8)
+    }
+    fn cusolverDnXgetrf(h: cusolverDnHandle_t, _p: cusolverDnParams_t, m: i64, n: i64, ta: c_int, a: *mut c_void,
+                        lda: i64, ipiv: *mut i64, _tc: c_int, _bd: *mut c_void, _sd: usize, _bh: *mut c_void, _sh: usize,
+                        inf: *mut c_int) {
+        let (m, n, lda) = (i32of(m)?, i32of(n)?, i32of(lda)?);
+        by_type!(ta, getrf_entry, h, m, n, a, lda, ipiv as *mut c_void, true, inf)
+    }
+    fn cusolverDnXgetrs(h: cusolverDnHandle_t, _p: cusolverDnParams_t, trans: c_int, n: i64, nrhs: i64, ta: c_int,
+                        a: *const c_void, lda: i64, ipiv: *const i64, tb: c_int, bm: *mut c_void, ldb: i64,
+                        inf: *mut c_int) {
+        if ta != tb {
+            return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
+        }
+        let (n, nrhs, lda, ldb) = (i32of(n)?, i32of(nrhs)?, i32of(lda)?, i32of(ldb)?);
+        by_type!(ta, getrs_entry, h, trans, n, nrhs, a, lda, ipiv as *const c_void, true, bm, ldb, inf)
+    }
+    fn cusolverDnXpotrf_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _uplo: c_int, n: i64, _ta: c_int,
+                                   _a: *const c_void, _lda: i64, _tc: c_int, dev: *mut usize, host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, n.max(1) as usize * 8)
+    }
+    fn cusolverDnXpotrf(h: cusolverDnHandle_t, _p: cusolverDnParams_t, uplo: c_int, n: i64, ta: c_int, a: *mut c_void,
+                        lda: i64, _tc: c_int, _bd: *mut c_void, _sd: usize, _bh: *mut c_void, _sh: usize,
+                        inf: *mut c_int) {
+        let (n, lda) = (i32of(n)?, i32of(lda)?);
+        by_type!(ta, potrf_entry, h, uplo, n, a, lda, inf)
+    }
+    fn cusolverDnXpotrs(h: cusolverDnHandle_t, _p: cusolverDnParams_t, uplo: c_int, n: i64, nrhs: i64, ta: c_int,
+                        a: *const c_void, lda: i64, tb: c_int, bm: *mut c_void, ldb: i64, inf: *mut c_int) {
+        if ta != tb {
+            return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
+        }
+        let (n, nrhs, lda, ldb) = (i32of(n)?, i32of(nrhs)?, i32of(lda)?, i32of(ldb)?);
+        by_type!(ta, potrs_entry, h, uplo, n, nrhs, a, lda, bm, ldb, inf)
+    }
+    fn cusolverDnXgeqrf_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _m: i64, n: i64, _ta: c_int,
+                                   _a: *const c_void, _lda: i64, _tt: c_int, _tau: *const c_void, _tc: c_int,
+                                   dev: *mut usize, host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, n.max(1) as usize * 8)
+    }
+    fn cusolverDnXgeqrf(h: cusolverDnHandle_t, _p: cusolverDnParams_t, m: i64, n: i64, ta: c_int, a: *mut c_void,
+                        lda: i64, tt: c_int, tau: *mut c_void, _tc: c_int, _bd: *mut c_void, _sd: usize,
+                        _bh: *mut c_void, _sh: usize, inf: *mut c_int) {
+        if ta != tt {
+            return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
+        }
+        let (m, n, lda) = (i32of(m)?, i32of(n)?, i32of(lda)?);
+        by_type!(ta, geqrf_entry, h, m, n, a, lda, tau, inf)
+    }
+    fn cusolverDnXsyevd_bufferSize(h: cusolverDnHandle_t, _p: cusolverDnParams_t, _jobz: c_int, _uplo: c_int, n: i64,
+                                   _ta: c_int, _a: *const c_void, _lda: i64, _tw: c_int, _w: *const c_void, _tc: c_int,
+                                   dev: *mut usize, host: *mut usize) {
+        hd(h)?;
+        bytes(dev, host, n.max(1) as usize * 8)
+    }
+    fn cusolverDnXsyevd(h: cusolverDnHandle_t, _p: cusolverDnParams_t, jobz: c_int, uplo: c_int, n: i64, ta: c_int,
+                        a: *mut c_void, lda: i64, tw: c_int, w: *mut c_void, _tc: c_int, _bd: *mut c_void, _sd: usize,
+                        _bh: *mut c_void, _sh: usize, inf: *mut c_int) {
+        if ta != tw {
+            return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
+        }
+        let (n, lda) = (i32of(n)?, i32of(lda)?);
+        by_type!(ta, syevd_entry, h, jobz, uplo, n, a, lda, w, inf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jacobi_eigenvalues() {
+        // [[2, 1], [1, 2]]: 1 and 3
+        let (w, v) = jacobi_eig(vec![2.0, 1.0, 1.0, 2.0], 2);
+        assert!((w[0] - 1.0).abs() < 1e-14 && (w[1] - 3.0).abs() < 1e-14);
+        assert!((v[0].abs() - 0.5f64.sqrt()).abs() < 1e-14);
+    }
+
+    #[test]
+    fn jacobi_singular_values() {
+        // diag(3, 4) rotated: singular values 4, 3
+        let (s, _, _) = jacobi_svd(vec![3.0, 0.0, 0.0, 0.0, 4.0, 0.0], 3, 2);
+        assert!((s[0] - 4.0).abs() < 1e-14 && (s[1] - 3.0).abs() < 1e-14);
+    }
+}
+
+// ----------------------------------------------- cuBLAS's batched LAPACK-style routines (on the same code)
+
+/// a cuSOLVER status as cuBLAS's
+fn cublas_status(r: R) -> c_int {
+    match r {
+        Ok(()) => 0,
+        Err(CUSOLVER_STATUS_NOT_INITIALIZED) => 1,
+        Err(CUSOLVER_STATUS_ALLOC_FAILED) => 3,
+        Err(CUSOLVER_STATUS_INVALID_VALUE) => 7,
+        Err(CUSOLVER_STATUS_NOT_SUPPORTED) => 15,
+        Err(CUSOLVER_STATUS_EXECUTION_FAILED) => 13,
+        Err(_) => 14, // INTERNAL_ERROR
+    }
+}
+
+/// the matrices of a pointer array (device memory)
+unsafe fn ptrs<T>(a: *const *mut T, batch: c_int) -> R<Vec<*mut T>> {
+    if batch < 0 || (batch > 0 && a.is_null()) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let v: Vec<u64> = read_slice(a as u64, batch as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+    Ok(v.into_iter().map(|p| p as *mut T).collect())
+}
+
+/// cuBLAS's handle checked; the work runs on an internal handle (host pointer mode, whatever the caller's)
+unsafe fn internal(h: cublasHandle_t) -> R<Box<blas::Handle>> {
+    if h.is_null() {
+        return Err(CUSOLVER_STATUS_NOT_INITIALIZED);
+    }
+    Ok(Box::new(blas::internal_handle()))
+}
+
+unsafe fn getrf_batched<T: Elem>(h: cublasHandle_t, n: c_int, a: *const *mut T, lda: c_int, piv: *mut c_int,
+                                 inf: *mut c_int, batch: c_int) -> R {
+    let mut ih = internal(h)?;
+    if n < 0 || lda < n.max(1) || inf.is_null() {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    for (i, &m) in ptrs(a, batch)?.iter().enumerate() {
+        let (p, r) = getrf::<T>(&mut *ih, n, n, m, lda, !piv.is_null())?;
+        if !piv.is_null() {
+            write_slice(piv.add(i * n as usize) as u64, &p).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        }
+        wr(inf.add(i), r)?;
+    }
+    Ok(())
+}
+
+unsafe fn getrs_batched<T: Elem>(h: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int, a: *const *mut T, lda: c_int,
+                                 piv: *const c_int, bm: *const *mut T, ldb: c_int, inf: *mut c_int, batch: c_int) -> R {
+    let mut ih = internal(h)?;
+    // info (host memory): 0, or -i for the i-th argument invalid
+    let bad = if !matches!(trans, OP_N | OP_T | OP_C) {
+        2
+    } else if n < 0 {
+        3
+    } else if nrhs < 0 {
+        4
+    } else if lda < n.max(1) {
+        6
+    } else if ldb < n.max(1) {
+        9
+    } else if batch < 0 {
+        11
+    } else {
+        0
+    };
+    if !inf.is_null() {
+        *inf = -bad;
+    }
+    if bad != 0 {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let (am, bs) = (ptrs(a, batch)?, ptrs(bm, batch)?);
+    for i in 0..batch as usize {
+        let p: Option<Vec<i32>> = if piv.is_null() {
+            None
+        } else {
+            Some(read_slice(piv.add(i * n as usize) as u64, n as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?)
+        };
+        getrs::<T>(&mut *ih, trans, n, nrhs, am[i], lda, p.as_deref(), bs[i], ldb)?;
+    }
+    Ok(())
+}
+
+/// C = inv(A) from getrf's factors: the identity solved by getrs; info[i] = j for U(j, j) = 0
+unsafe fn getri_batched<T: Elem>(h: cublasHandle_t, n: c_int, a: *const *mut T, lda: c_int, piv: *const c_int,
+                                 c: *const *mut T, ldc: c_int, inf: *mut c_int, batch: c_int) -> R {
+    let mut ih = internal(h)?;
+    if n < 0 || lda < n.max(1) || ldc < n.max(1) || inf.is_null() {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let (am, cm) = (ptrs(a, batch)?, ptrs(c, batch)?);
+    for i in 0..batch as usize {
+        let mut zero = 0;
+        for j in 0..n {
+            if rd(at(am[i], lda, j, j))?.to_f64() == 0.0 {
+                zero = j + 1;
+                break;
+            }
+        }
+        wr(inf.add(i), zero)?;
+        if zero != 0 {
+            continue;
+        }
+        let mut id = vec![T::from_f64(0.0); n as usize];
+        for j in 0..n as usize {
+            id[j] = T::from_f64(1.0);
+            write_slice(at(cm[i], ldc, 0, j as c_int) as u64, &id).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+            id[j] = T::from_f64(0.0);
+        }
+        let p: Option<Vec<i32>> = if piv.is_null() {
+            None
+        } else {
+            Some(read_slice(piv.add(i * n as usize) as u64, n as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?)
+        };
+        getrs::<T>(&mut *ih, OP_N, n, n, am[i], lda, p.as_deref(), cm[i], ldc)?;
+    }
+    Ok(())
+}
+
+/// Ainv = inv(A) (A kept): A copied to Ainv, factored there with pivoting, then the identity solved in a copy
+unsafe fn matinv_batched<T: Elem>(h: cublasHandle_t, n: c_int, a: *const *mut T, lda: c_int, ainv: *const *mut T,
+                                  ldi: c_int, inf: *mut c_int, batch: c_int) -> R {
+    let mut ih = internal(h)?;
+    // cuBLAS's matinvBatched is for n <= 32
+    if !(0..=32).contains(&n) || lda < n.max(1) || ldi < n.max(1) || inf.is_null() {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let (am, im) = (ptrs(a, batch)?, ptrs(ainv, batch)?);
+    let sz = std::mem::size_of::<T>() as u64;
+    let lu = Tmp::new((n.max(1) * n.max(1)) as u64 * sz).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+    let lup = lu.0 as *mut T;
+    for i in 0..batch as usize {
+        for j in 0..n {
+            let col: Vec<T> = read_slice(at(am[i], lda, 0, j) as u64, n as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+            write_slice(at(lup, n, 0, j) as u64, &col).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+        }
+        let (p, r) = getrf::<T>(&mut *ih, n, n, lup, n.max(1), true)?;
+        wr(inf.add(i), r)?;
+        if r != 0 {
+            continue;
+        }
+        let mut id = vec![T::from_f64(0.0); n as usize];
+        for j in 0..n as usize {
+            id[j] = T::from_f64(1.0);
+            write_slice(at(im[i], ldi, 0, j as c_int) as u64, &id).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
+            id[j] = T::from_f64(0.0);
+        }
+        getrs::<T>(&mut *ih, OP_N, n, n, lup, n.max(1), Some(&p), im[i], ldi)?;
+    }
+    Ok(())
+}
+
+unsafe fn geqrf_batched<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut T, lda: c_int,
+                                 tau: *const *mut T, inf: *mut c_int, batch: c_int) -> R {
+    let mut ih = internal(h)?;
+    let bad = if m < 0 { 2 } else if n < 0 { 3 } else if lda < m.max(1) { 5 } else if batch < 0 { 8 } else { 0 };
+    if !inf.is_null() {
+        *inf = -bad;
+    }
+    if bad != 0 {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
+    let (am, tm) = (ptrs(a, batch)?, ptrs(tau, batch)?);
+    for i in 0..batch as usize {
+        geqrf::<T>(&mut *ih, m, n, am[i], lda, tm[i])?;
+    }
+    Ok(())
+}
+
+macro_rules! cublas_sd {
+    ($($s:ident $d:ident ($($a:ident: $t:ty),*) => $f:ident($($call:expr),*);)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "system" fn $s($($a: $t),*) -> c_int {
+            type E = f32;
+            cublas_status($f::<E>($($call),*))
+        }
+        #[no_mangle]
+        pub unsafe extern "system" fn $d($($a: $t),*) -> c_int {
+            type E = f64;
+            cublas_status($f::<E>($($call),*))
+        }
+    )*};
+}
+
+cublas_sd! {
+    cublasSgetrfBatched cublasDgetrfBatched (h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
+        piv: *mut c_int, inf: *mut c_int, batch: c_int) => getrf_batched(h, n, a as *const *mut E, lda, piv, inf, batch);
+    cublasSgetrsBatched cublasDgetrsBatched (h: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int,
+        a: *const *mut c_void, lda: c_int, piv: *const c_int, bm: *const *mut c_void, ldb: c_int, inf: *mut c_int,
+        batch: c_int) => getrs_batched(h, trans, n, nrhs, a as *const *mut E, lda, piv, bm as *const *mut E, ldb, inf, batch);
+    cublasSgetriBatched cublasDgetriBatched (h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
+        piv: *const c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, batch: c_int)
+        => getri_batched(h, n, a as *const *mut E, lda, piv, c as *const *mut E, ldc, inf, batch);
+    cublasSmatinvBatched cublasDmatinvBatched (h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
+        ainv: *const *mut c_void, ldi: c_int, inf: *mut c_int, batch: c_int)
+        => matinv_batched(h, n, a as *const *mut E, lda, ainv as *const *mut E, ldi, inf, batch);
+    cublasSgeqrfBatched cublasDgeqrfBatched (h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
+        tau: *const *mut c_void, inf: *mut c_int, batch: c_int)
+        => geqrf_batched(h, m, n, a as *const *mut E, lda, tau as *const *mut E, inf, batch);
+}

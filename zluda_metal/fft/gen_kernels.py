@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Generates the MLIR (GPU dialect) of ZLUDA's cuFFT for Apple GPUs (src/fft.rs launches the kernels; mlir/build.sh
+compiles them). c = complex float, z = complex double (doubles are emulated by AIR's portable passes).
+
+Complex data is interleaved (re, im) in a buffer of the real type; indices below count complex elements.
+
+* {p}fft_r{R}: one radix-R pass of a Stockham autosort FFT (out of place: x -> y) over many transforms of length n.
+  Transform t of the batch has its elements at base(t) + i * inner, base(t) = (t / inner) * n * inner + t % inner,
+  so the same kernel transforms along any axis of a contiguous multidimensional array. For butterfly j of the pass
+  (ns = the product of the earlier passes' radices, k = j % ns):
+      v[r] = x[j + r n/R] * w_n^(r k n/(ns R))          (w_n = exp(-2 pi i / n), from the table tw: w_n^m = tw[m])
+      y[(j / ns) ns R + k + s ns] = sum_r v[r] w_R^(r s)
+  The inverse transform is conj(F(conj x)): sgn = -1 conjugates what the pass reads and writes.
+* {p}fft_gather / {p}fft_scatter: between the user's data (cufftPlanMany's advanced layout: strides, distances,
+  embeddings; real, complex or Hermitian half-spectrum data) and the contiguous complex work buffer.
+* {p}blu_pre / {p}blu_mul / {p}blu_post: Bluestein's algorithm for lengths with a prime factor above 13 (a
+  convolution with a chirp by power-of-two FFTs).
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mlir"))
+from mlirgen import Kernel, buf, module, twiddle  # noqa: E402
+
+TYPES = {"c": "f32", "z": "f64"}
+RADICES = (2, 3, 4, 5, 7, 8, 11, 13, 16)
+
+
+class Cx:
+    """a complex SSA value (re, im); None stands for an exact 0"""
+
+    def __init__(self, re, im):
+        self.re, self.im = re, im
+
+
+def cadd(k, a, b):
+    return Cx(k.add(a.re, b.re), k.add(a.im, b.im))
+
+
+def cmul(k, a, b):
+    """a * b for SSA complex values"""
+    re = k.sub(k.mul(a.re, b.re), k.mul(a.im, b.im))
+    im = k.add(k.mul(a.re, b.im), k.mul(a.im, b.re))
+    return Cx(re, im)
+
+
+def lin(k, terms, t):
+    """sum of coef * x over (coef, x) with constant coefficients; 0 and +-1 need no multiplication"""
+    acc = None  # (value, negated)
+    for f, x in terms:
+        if f == 0.0:
+            continue
+        v = x if abs(f) == 1.0 else k.mul(x, k.const(abs(f), t))
+        neg = f < 0
+        if acc is None:
+            acc = (v, neg)
+        elif acc[1] == neg:
+            acc = (k.add(acc[0], v), neg)
+        elif acc[1]:
+            acc = (k.sub(v, acc[0]), False)
+        else:
+            acc = (k.sub(acc[0], v), False)
+    if acc is None:
+        return k.const(0.0, t)
+    return k.neg(acc[0]) if acc[1] else acc[0]
+
+
+def cmul_const(k, a, w, t):
+    """a * w for a constant w = (c, s)"""
+    c, s = w
+    return Cx(lin(k, [(c, a.re), (-s, a.im)], t), lin(k, [(s, a.re), (c, a.im)], t))
+
+
+def dft_const(k, v, R, t):
+    """out[s] = sum_r v[r] w_R^(r s), constant roots"""
+    out = []
+    for s in range(R):
+        acc = None
+        for r in range(R):
+            term = v[r] if (r * s) % R == 0 else cmul_const(k, v[r], twiddle(r * s, R), t)
+            acc = term if acc is None else cadd(k, acc, term)
+        out.append(acc)
+    return out
+
+
+def dft(k, v, R, t):
+    """a small DFT with the usual splittings for 4, 8, 16 (radix-2 steps) and the direct sum otherwise"""
+    if R in (4, 8, 16):
+        h = R // 2
+        ev = dft(k, v[0::2], h, t)
+        od = dft(k, v[1::2], h, t)
+        out = [None] * R
+        for s in range(h):
+            o = od[s] if s == 0 else cmul_const(k, od[s], twiddle(s, R), t)
+            out[s] = cadd(k, ev[s], o)
+            out[s + h] = Cx(k.sub(ev[s].re, o.re), k.sub(ev[s].im, o.im))
+        return out
+    if R == 2:
+        return [cadd(k, v[0], v[1]), Cx(k.sub(v[0].re, v[1].re), k.sub(v[0].im, v[1].im))]
+    return dft_const(k, v, R, t)
+
+
+def load_cx(k, mem, ci):
+    """complex element ci (i32) of an interleaved buffer"""
+    i2 = k.mul(ci, 2)
+    return Cx(k.load(mem, i2), k.load(mem, k.add(i2, 1)))
+
+
+def store_cx(k, v, mem, ci):
+    i2 = k.mul(ci, 2)
+    k.store(v.re, mem, i2)
+    k.store(v.im, mem, k.add(i2, 1))
+
+
+def radix_pass(p, t, R):
+    k = Kernel("%sfft_r%d" % (p, R), [
+        ("n", "i32"), ("inner", "i32"), ("ntr", "i32"), ("ns", "i32"), ("sgn", t),
+        ("x", buf(t)), ("y", buf(t)), ("tw", buf(t))])
+    nr = k.divu("n", R)
+    total = k.mul("ntr", nr)
+    # twiddle step: w_n^(r k n / (ns R))
+    nsr = k.mul("ns", R)
+    step = k.divu("n", nsr)
+    with k.grid_loop(total) as w:
+        tr = k.divu(w, nr)
+        j = k.remu(w, nr)
+        outer = k.divu(tr, "inner")
+        q = k.remu(tr, "inner")
+        base = k.add(k.mul(k.mul(outer, "n"), "inner"), q)
+        kk = k.remu(j, "ns")
+        v = []
+        for r in range(R):
+            idx = k.add(base, k.mul(k.add(j, k.mul(nr, r)) if r else j, "inner"))
+            x = load_cx(k, "x", idx)
+            x = Cx(x.re, k.mul(x.im, "sgn"))
+            if r:
+                m = k.mul(k.mul(kk, step), r)
+                w_ = load_cx(k, "tw", m)
+                x = cmul(k, x, w_)
+            v.append(x)
+        out = dft(k, v, R, t)
+        dst0 = k.add(k.mul(k.divu(j, "ns"), nsr), kk)
+        for s in range(R):
+            o = out[s]
+            idx = k.add(base, k.mul(k.add(dst0, k.mul("ns", s)) if s else dst0, "inner"))
+            store_cx(k, Cx(o.re, k.mul(o.im, "sgn")), "y", idx)
+    return k.text()
+
+
+def gather(p, t):
+    """work[e] for e over batch x n0 x n1 x n2 (contiguous complex) from the user's input.
+    mode 0: complex input, 1: real input (imaginary part 0), 2: Hermitian half spectrum (the last dimension holds
+    n2 / 2 + 1 elements; the others are the conjugates of their mirror images, C2R).
+    The input element (b, i0, i1, i2) is at b * idist + ((i0 * e1 + i1) * e2 + i2) * stride (in elements of the
+    input type: complex or real)."""
+    k = Kernel("%sfft_gather" % p, [
+        ("n0", "i32"), ("n1", "i32"), ("n2", "i32"), ("batch", "i32"), ("mode", "i32"),
+        ("src", buf(t)), ("stride", "i32"), ("dist", "i32"), ("e1", "i32"), ("e2", "i32"), ("dst", buf(t))])
+    n12 = k.mul("n1", "n2")
+    vol = k.mul("n0", n12)
+    total = k.mul(vol, "batch")
+    half = k.divu("n2", 2)
+    with k.grid_loop(total) as e:
+        b = k.divu(e, vol)
+        r0 = k.remu(e, vol)
+        i0 = k.divu(r0, n12)
+        r1 = k.remu(r0, n12)
+        i1 = k.divu(r1, "n2")
+        i2 = k.remu(r1, "n2")
+        mirror = k.band(k.cmpi("eq", "mode", 2), k.cmpi("ugt", i2, half))
+        # mirrored index (-i mod n) for the conjugate half of a C2R input
+        m0 = k.remu(k.sub("n0", i0), "n0")
+        m1 = k.remu(k.sub("n1", i1), "n1")
+        m2 = k.sub("n2", i2)
+        j0 = k.select(mirror, m0, i0)
+        j1 = k.select(mirror, m1, i1)
+        j2 = k.select(mirror, m2, i2)
+        off = k.add(k.mul(b, "dist"), k.mul(k.add(k.mul(k.add(k.mul(j0, "e1"), j1), "e2"), j2), "stride"))
+        isreal = k.cmpi("eq", "mode", 1)
+        with k.if_(isreal, [t, t]) as f:
+            re = k.load("src", off)
+            k.yield_(re, k.const(0.0, t))
+            f.else_()
+            c = load_cx(k, "src", off)
+            ni = k.neg(c.im)
+            im = k.select(mirror, ni, c.im)
+            k.yield_(c.re, im)
+        store_cx(k, Cx(f.results[0], f.results[1]), "dst", e)
+    return k.text()
+
+
+def scatter(p, t):
+    """the user's output from work (contiguous complex batch x n0 x n1 x n2). mode 0: complex output, 1: the
+    Hermitian half spectrum (the last dimension's first n2 / 2 + 1 elements, R2C), 2: real parts (C2R). Output
+    element (b, i0, i1, i2) at b * odist + ((i0 * e1 + i1) * e2 + i2) * stride."""
+    k = Kernel("%sfft_scatter" % p, [
+        ("n0", "i32"), ("n1", "i32"), ("n2", "i32"), ("batch", "i32"), ("mode", "i32"),
+        ("src", buf(t)), ("dst", buf(t)), ("stride", "i32"), ("dist", "i32"), ("e1", "i32"), ("e2", "i32")])
+    m2h = k.add(k.divu("n2", 2), 1)
+    m2 = k.select(k.cmpi("eq", "mode", 1), m2h, "n2")
+    n1m = k.mul("n1", m2)
+    vol = k.mul("n0", n1m)
+    total = k.mul(vol, "batch")
+    with k.grid_loop(total) as e:
+        b = k.divu(e, vol)
+        r0 = k.remu(e, vol)
+        i0 = k.divu(r0, n1m)
+        r1 = k.remu(r0, n1m)
+        i1 = k.divu(r1, m2)
+        i2 = k.remu(r1, m2)
+        w = k.add(k.mul(k.add(k.mul(k.add(k.mul(b, "n0"), i0), "n1"), i1), "n2"), i2)
+        c = load_cx(k, "src", w)
+        off = k.add(k.mul(b, "dist"), k.mul(k.add(k.mul(k.add(k.mul(i0, "e1"), i1), "e2"), i2), "stride"))
+        isreal = k.cmpi("eq", "mode", 2)
+        with k.if_(isreal) as f:
+            k.store(c.re, "dst", off)
+            f.else_()
+            store_cx(k, c, "dst", off)
+    return k.text()
+
+
+def blu_pre(p, t):
+    """a[t * m + i] = conj?(x[base(t) + i * inner]) * chirp[i] for i < n, 0 for n <= i < m (Bluestein)"""
+    k = Kernel("%sblu_pre" % p, [
+        ("n", "i32"), ("m", "i32"), ("inner", "i32"), ("ntr", "i32"), ("sgn", t),
+        ("x", buf(t)), ("chirp", buf(t)), ("a", buf(t))])
+    total = k.mul("ntr", "m")
+    with k.grid_loop(total) as e:
+        tr = k.divu(e, "m")
+        i = k.remu(e, "m")
+        inside = k.cmpi("ult", i, "n")
+        with k.if_(inside, [t, t]) as f:
+            base = k.add(k.mul(k.mul(k.divu(tr, "inner"), "n"), "inner"), k.remu(tr, "inner"))
+            x = load_cx(k, "x", k.add(base, k.mul(i, "inner")))
+            x = Cx(x.re, k.mul(x.im, "sgn"))
+            c = load_cx(k, "chirp", i)
+            r = cmul(k, x, c)
+            k.yield_(r.re, r.im)
+            f.else_()
+            z = k.const(0.0, t)
+            k.yield_(z, z)
+        store_cx(k, Cx(f.results[0], f.results[1]), "a", e)
+    return k.text()
+
+
+def blu_mul(p, t):
+    """a[e] *= b[e % m] (conj first: the inverse transform of the product, as conj(F(conj .)))"""
+    k = Kernel("%sblu_mul" % p, [("m", "i32"), ("total", "i32"), ("a", buf(t)), ("b", buf(t))])
+    with k.grid_loop("total") as e:
+        x = load_cx(k, "a", e)
+        y = load_cx(k, "b", k.remu(e, "m"))
+        r = cmul(k, x, y)
+        store_cx(k, Cx(r.re, k.neg(r.im)), "a", e)
+    return k.text()
+
+
+def blu_post(p, t):
+    """x[base(t) + i * inner] = conj?(chirp[i] * conj(a[t * m + i]) / m) for i < n"""
+    k = Kernel("%sblu_post" % p, [
+        ("n", "i32"), ("m", "i32"), ("inner", "i32"), ("ntr", "i32"), ("sgn", t), ("scale", t),
+        ("a", buf(t)), ("chirp", buf(t)), ("x", buf(t))])
+    total = k.mul("ntr", "n")
+    with k.grid_loop(total) as e:
+        tr = k.divu(e, "n")
+        i = k.remu(e, "n")
+        av = load_cx(k, "a", k.add(k.mul(tr, "m"), i))
+        av = Cx(k.mul(av.re, "scale"), k.mul(k.neg(av.im), "scale"))
+        c = load_cx(k, "chirp", i)
+        r = cmul(k, av, c)
+        base = k.add(k.mul(k.mul(k.divu(tr, "inner"), "n"), "inner"), k.remu(tr, "inner"))
+        store_cx(k, Cx(r.re, k.mul(r.im, "sgn")), "x", k.add(base, k.mul(i, "inner")))
+    return k.text()
+
+
+def main():
+    funcs = []
+    for p, t in TYPES.items():
+        for R in RADICES:
+            funcs.append(radix_pass(p, t, R))
+        for f in (gather, scatter, blu_pre, blu_mul, blu_post):
+            funcs.append(f(p, t))
+    print(module("zluda_fft", funcs))
+
+
+main()

@@ -1265,6 +1265,10 @@ FunctionCallee airFunction(Module &m, StringRef name, Type *ret, ArrayRef<Type *
     {
         f->addFnAttr(Attribute::NoUnwind);
         f->addFnAttr(Attribute::WillReturn);
+        // barriers and SIMD-group operations: their set of executing threads must be kept
+        if (name == "air.wg.barrier" || name == "air.simdgroup.barrier" || name.starts_with("air.simd_") ||
+            name.starts_with("air.quad_"))
+            f->addFnAttr(Attribute::Convergent);
     }
     return callee;
 }

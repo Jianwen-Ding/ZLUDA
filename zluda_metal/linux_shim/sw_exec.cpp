@@ -142,8 +142,9 @@ struct SimdGroup
         for (unsigned i = 0; i < size; i++)
             state[i] = RUNNING;
     }
-    // with m held: once no lane runs, execute the operation of the lowest waiting lane with every lane waiting
-    // at the same one active
+    // with m held: once no lane runs, execute the waiting operation earliest in the code with every lane waiting
+    // at it active. (Scheduling the lowest program counter first reconverges structured control flow: lanes that
+    // reached the join of a branch, or left a loop, wait there for the lanes still inside.)
     void tryExecute()
     {
         int first = -1;
@@ -151,7 +152,7 @@ struct SimdGroup
         {
             if (state[i] == RUNNING)
                 return;
-            if (state[i] == AT_OP && first < 0)
+            if (state[i] == AT_OP && (first < 0 || site[i] < site[first]))
                 first = int(i);
         }
         if (first < 0)
@@ -231,25 +232,20 @@ using namespace zsw;
 // Host functions the JIT-compiled AIR calls into
 extern "C"
 {
-    // (the call site of a SIMD-group operation: the return address into the JIT-compiled kernel, where the
-    // air.* function is inlined)
-#define ZSW_SITE ((uintptr_t)__builtin_return_address(0))
-    __attribute__((noinline)) void zsw_tg_barrier()
+    // (site: the call site of the SIMD-group operation in the kernel, see splitSimdCallSites)
+    void zsw_tg_barrier()
     {
         t_ctx.simd->stop(t_ctx.lane, SimdGroup::AT_BARRIER);
         t_ctx.group->tgBarrier.arriveAndWait();
     }
-    __attribute__((noinline)) void zsw_simd_barrier()
+    void zsw_simd_barrier(uint64_t site) { t_ctx.simd->execute(t_ctx.lane, SimdGroup::OP_BARRIER, site, 0, 0); }
+    uint32_t zsw_simd_shuffle(uint32_t value, uint32_t srcLane, uint64_t site)
     {
-        t_ctx.simd->execute(t_ctx.lane, SimdGroup::OP_BARRIER, ZSW_SITE, 0, 0);
+        return uint32_t(t_ctx.simd->execute(t_ctx.lane, SimdGroup::OP_SHUFFLE, site, value, srcLane));
     }
-    __attribute__((noinline)) uint32_t zsw_simd_shuffle(uint32_t value, uint32_t srcLane)
+    uint64_t zsw_simd_ballot(uint32_t predicate, uint64_t site)
     {
-        return uint32_t(t_ctx.simd->execute(t_ctx.lane, SimdGroup::OP_SHUFFLE, ZSW_SITE, value, srcLane));
-    }
-    __attribute__((noinline)) uint64_t zsw_simd_ballot(uint32_t predicate)
-    {
-        return t_ctx.simd->execute(t_ctx.lane, SimdGroup::OP_BALLOT, ZSW_SITE, predicate != 0, 0);
+        return t_ctx.simd->execute(t_ctx.lane, SimdGroup::OP_BALLOT, site, predicate != 0, 0);
     }
     float zsw_tanhf(float x) { return std::tanh(x); }
     double zsw_tanh(double x) { return std::tanh(x); }
@@ -420,11 +416,51 @@ SmallVector<StringRef, 8> splitName(StringRef name)
 }
 
 // Gives an air.* declaration a host implementation
+// SIMD-group operations are told apart by their call site: every call of one gets its own copy of the air.*
+// function, named NAME.zsw.site.N, N numbering the calls in the order of the code (the lanes waiting at the same copy
+// execute it together, the earliest in the code first: see SimdGroup::tryExecute)
+static bool isSimdOp(StringRef n)
+{
+    return n == "air.simdgroup.barrier" || n.starts_with("air.simd_shuffle.") || n.starts_with("air.simd_ballot.");
+}
+static uint64_t simdSite(const Function &f)
+{
+    size_t at = f.getName().rfind(".zsw.site.");
+    uint64_t n = 0;
+    if (at != StringRef::npos)
+        f.getName().substr(at + 10).getAsInteger(10, n);
+    return n;
+}
+static StringRef simdBaseName(StringRef n)
+{
+    size_t at = n.rfind(".zsw.site.");
+    return at == StringRef::npos ? n : n.substr(0, at);
+}
+static void splitSimdCallSites(Module &m)
+{
+    std::vector<CallInst *> calls;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *ci = dyn_cast<CallInst>(&i))
+                if (Function *callee = ci->getCalledFunction())
+                    if (callee->isDeclaration() && isSimdOp(callee->getName()))
+                        calls.push_back(ci);
+    uint64_t site = 0;
+    for (CallInst *ci : calls)
+    {
+        Function *f = ci->getCalledFunction();
+        Function *copy = Function::Create(f->getFunctionType(), GlobalValue::ExternalLinkage,
+                                          f->getName() + ".zsw.site." + Twine(++site), &m);
+        copy->copyAttributesFrom(f);
+        ci->setCalledFunction(copy);
+    }
+}
+
 void defineAirFunction(Function &f)
 {
     Module &m = *f.getParent();
     LLVMContext &c = m.getContext();
-    StringRef name = f.getName();
+    StringRef name = simdBaseName(f.getName());
     auto parts = splitName(name);
     BasicBlock *bb = BasicBlock::Create(c, "entry", &f);
     IRBuilder<> b(bb);
@@ -451,7 +487,7 @@ void defineAirFunction(Function &f)
     }
     if (name == "air.simdgroup.barrier")
     {
-        b.CreateCall(host("zsw_simd_barrier", b.getVoidTy(), {}));
+        b.CreateCall(host("zsw_simd_barrier", b.getVoidTy(), {b.getInt64Ty()}), {b.getInt64(simdSite(f))});
         return ret(nullptr);
     }
     if (name.starts_with("air.simd_shuffle."))
@@ -464,14 +500,16 @@ void defineAirFunction(Function &f)
         Value *v = b.CreateBitCast(arg(0), b.getIntNTy(bits));
         v = b.CreateZExt(v, b.getInt32Ty());
         Value *lane = b.CreateZExt(arg(1), b.getInt32Ty());
-        Value *r = b.CreateCall(host("zsw_simd_shuffle", b.getInt32Ty(), {b.getInt32Ty(), b.getInt32Ty()}), {v, lane});
+        Value *r = b.CreateCall(host("zsw_simd_shuffle", b.getInt32Ty(), {b.getInt32Ty(), b.getInt32Ty(), b.getInt64Ty()}),
+                                {v, lane, b.getInt64(simdSite(f))});
         r = b.CreateTrunc(r, b.getIntNTy(bits));
         return ret(b.CreateBitCast(r, t));
     }
     if (name.starts_with("air.simd_ballot."))
     {
         Value *p = b.CreateZExt(arg(0), b.getInt32Ty());
-        Value *r = b.CreateCall(host("zsw_simd_ballot", b.getInt64Ty(), {b.getInt32Ty()}), {p});
+        Value *r = b.CreateCall(host("zsw_simd_ballot", b.getInt64Ty(), {b.getInt32Ty(), b.getInt64Ty()}),
+                                {p, b.getInt64(simdSite(f))});
         return ret(b.CreateZExtOrTrunc(r, rt));
     }
     if (name == "air.atomic.fence")
@@ -780,9 +818,10 @@ std::shared_ptr<CompiledKernel> compileKernel(const LibraryFunction &fn, std::st
         kernel = m->getFunction(fn.name);
         m->setDataLayout(*hostDL);
         m->setTargetTriple(jtmb->getTargetTriple().str());
+        splitSimdCallSites(*m);
         std::vector<Function *> airDecls;
         for (Function &f : *m)
-            if (f.isDeclaration() && f.getName().starts_with("air."))
+            if (f.isDeclaration() && f.getName().starts_with("air.") && !f.use_empty())
                 airDecls.push_back(&f);
         for (Function *f : airDecls)
             defineAirFunction(*f);

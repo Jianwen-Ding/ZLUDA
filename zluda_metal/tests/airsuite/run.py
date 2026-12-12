@@ -60,6 +60,9 @@ LLVM_OK = re.compile(r"llvm\.(memcpy|memmove|memset|lifetime|assume|experimental
                      r"experimental\.constrained)\b")
 
 
+COLLECTIVE = re.compile(r"air\.(wg\.barrier|simdgroup\.barrier|simd_|quad_)")
+
+
 def check_air(text):
     """structural checks of one kernel's AIR (llvm-dis text); returns a list of problems"""
     bad = []
@@ -71,6 +74,7 @@ def check_air(text):
     denorm = re.findall(r'"air\.compile\.denorms_(enable|disable)"', text)
     if len(denorm) != 1:
         bad.append("%d denormal modes in !air.compile_options" % len(denorm))
+    attrs = dict(re.findall(r"^attributes #(\d+) = \{(.*)\}", text, re.M))
     for ln in text.splitlines():
         if ln.startswith(";") or ln.startswith("!") or ln.startswith("attributes"):
             continue
@@ -89,6 +93,12 @@ def check_air(text):
             m = re.search(r"@([\w.$]+)\(", ln)
             if m and not m.group(1).startswith("air.") and not LLVM_OK.match(m.group(1)):
                 bad.append("declaration outside AIR: " + m.group(1))
+            # barriers and SIMD-group operations must be convergent (no optimisation may change which threads
+            # execute one together)
+            if m and COLLECTIVE.match(m.group(1)):
+                g = re.search(r"\)\s*(?:[\w ]*\s)?#(\d+)\s*$", ln)
+                if not ("convergent" in ln or (g and "convergent" in attrs.get(g.group(1), ""))):
+                    bad.append("collective not convergent: " + m.group(1))
     out = []
     for b in bad:
         if b not in out:

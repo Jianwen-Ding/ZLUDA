@@ -44,10 +44,12 @@ extern "C"
     // AIR intrinsics
     // ---------------------------------------------------------------------
     // mem_flags: 1 = device, 2 = threadgroup; scope: 1 = threadgroup
-    void air_wg_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.wg.barrier");
-    void air_simdgroup_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.simdgroup.barrier");
-    uint32_t air_simd_shuffle(uint32_t value, uint16_t lane) __asm("air.simd_shuffle.u.i32");
-    uint64_t air_simd_ballot(bool value) __asm("air.simd_ballot.i64");
+    // (convergent: the set of threads executing a barrier or a SIMD-group operation together must not change, so
+    // no optimisation may move one across control flow, duplicate or merge it)
+    __attribute__((convergent)) void air_wg_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.wg.barrier");
+    __attribute__((convergent)) void air_simdgroup_barrier(uint32_t mem_flags, uint32_t scope) __asm("air.simdgroup.barrier");
+    __attribute__((convergent)) uint32_t air_simd_shuffle(uint32_t value, uint16_t lane) __asm("air.simd_shuffle.u.i32");
+    __attribute__((convergent)) uint64_t air_simd_ballot(bool value) __asm("air.simd_ballot.i64");
     float air_fast_sqrt(float) __asm("air.fast_sqrt.f32");
     float air_fast_rsqrt(float) __asm("air.fast_rsqrt.f32");
     float air_fast_exp2(float) __asm("air.fast_exp2.f32");

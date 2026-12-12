@@ -22,6 +22,9 @@ fn mm_type(t: &str) -> Option<(u64, u64, u64)> {
         "u64" | "b64" => (19, 1, 8),
         "s32" => (22, 1, 4),
         "s64" => (23, 1, 8),
+        // multimem.st / multimem.st.async only (ISA 9.7.10.13): no reduction, the lane code is not used
+        "u16" | "b16" | "s16" => (18, 1, 2),
+        "u8" | "b8" | "s8" => (18, 1, 1),
         _ => return None,
     })
 }
@@ -187,9 +190,43 @@ fn fabric<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     None
 }
 
+/// multimem.cp.async.bulk / multimem.cp.reduce.async.bulk (9.7.10.28.4.4 / .5): [dstMem], [srcMem], size{, byteMask};
+/// the shared bytes copied into (or reduced with) every buffer behind the multimem address
+fn mm_bulk<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
+    let [d, s, n, rest @ ..] = ops else { return err("multimem.cp.async.bulk operands") };
+    let Some(s) = shared_addr(s) else { return err("multimem.cp.async.bulk source address") };
+    let (rop, rty) = if m.contains(&"reduce") {
+        let Some(o) = memory::red_op(m) else { return err("multimem.cp.reduce.async.bulk operation") };
+        let Some(t) = m.iter().rev().find_map(|x| memory::red_type(x)) else {
+            return err("multimem.cp.reduce.async.bulk type");
+        };
+        (o, t)
+    } else {
+        (0, (0, 1))
+    };
+    let mask = if m.contains(&"cp_mask") {
+        let Some(b) = rest.first() else { return err("multimem.cp.async.bulk.cp_mask byteMask operand") };
+        b.op.clone()
+    } else {
+        imm(0xFFFF)
+    };
+    // ctrl as cp.async.bulk's (memory.inc bulk_red): 0-3 op, 4-7 element type, 8-11 element bytes, 16 cp_mask
+    let ctrl = rop | (rty.0 << 4) | (rty.1 << 8) | ((m.contains(&"cp_mask") as u64) << 16);
+    Call::new("mm_bulk")
+        .src(d.op.clone(), ScalarType::B64)
+        .src_space(s, ScalarType::B8, StateSpace::Shared)
+        .src(n.op.clone(), ScalarType::U32)
+        .src(mask, ScalarType::U32)
+        .imm(ctrl)
+        .build()
+}
+
 pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
     if base == "fabric" {
         return fabric(m, ops);
+    }
+    if base == "multimem" && m.contains(&"cp") && m.contains(&"bulk") && !m.contains(&"tensor") {
+        return mm_bulk(m, ops);
     }
     if base != "multimem" || m.contains(&"cp") {
         return None;
@@ -259,7 +296,8 @@ pub(super) fn lower<'i>(_opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) 
             o => o.clone(),
         };
         let red = m.contains(&"red") as u64;
-        let name = if n == 8 { "mm_st8_16".to_string() } else { format!("mm_st_{}", if wide { 64 } else if eb == 2 { 16 } else { 32 }) };
+        // 8-bit elements are held in 16-bit registers (et), as for mm_ld
+        let name = if n == 8 { "mm_st8_16".to_string() } else { format!("mm_st_{}", if wide { 64 } else if eb <= 2 { 16 } else { 32 }) };
         return Call::new(name)
             .src(a.op.clone(), ScalarType::B64)
             .src_vec(vv, if n == 8 { 8 } else { 4 }, et)

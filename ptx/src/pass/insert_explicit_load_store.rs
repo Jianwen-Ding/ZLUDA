@@ -120,6 +120,28 @@ fn run_statement<'a, 'input>(
             result.push(Statement::Instruction(instruction));
             result.extend(visitor.post.drain(..).map(Statement::Instruction));
         }
+        // cvta.param{::entry} d, kparam: the generic address of a kernel parameter, which now lives in .param::entry
+        Statement::Instruction(ast::Instruction::Cvta {
+            mut data,
+            mut arguments,
+        }) if matches!(data.direction, ast::CvtaDirection::ExplicitToGeneric)
+            && matches!(
+                data.state_space,
+                ast::StateSpace::Param | ast::StateSpace::ParamEntry
+            ) =>
+        {
+            if let Some(RemapAction::LDStSpaceChange {
+                name, new_space, ..
+            }) = visitor.variables.get(&arguments.src)
+            {
+                arguments.src = *name;
+                data.state_space = *new_space;
+            }
+            let instruction = ast::visit_map(ast::Instruction::Cvta { data, arguments }, visitor)?;
+            result.extend(visitor.pre.drain(..).map(Statement::Instruction));
+            result.push(Statement::Instruction(instruction));
+            result.extend(visitor.post.drain(..).map(Statement::Instruction));
+        }
         Statement::PtrAccess(ptr_access) => {
             let statement = Statement::PtrAccess(visitor.visit_ptr_access(ptr_access)?);
             let statement = statement.visit_map(visitor)?;
@@ -364,11 +386,21 @@ impl<'a, 'input> ast::VisitorMap<SpirvWord, SpirvWord, TranslateError>
     fn visit(
         &mut self,
         ident: SpirvWord,
-        _type_space: Option<(&ast::Type, ast::StateSpace)>,
+        type_space: Option<(&ast::Type, ast::StateSpace)>,
         is_dst: bool,
         _relaxed_type_check: bool,
     ) -> Result<SpirvWord, TranslateError> {
         if let Some(remap) = self.variables.get(&ident) {
+            // a parameter used as a value (the `kparam+imm` of `cvta.param.u64 d, kparam+imm`, which
+            // expand_operands turns into an add): its address in its new space (insert_implicit_conversions takes it)
+            if let (
+                RemapAction::LDStSpaceChange { name, .. },
+                false,
+                Some((_, ast::StateSpace::Reg)),
+            ) = (remap, is_dst, type_space)
+            {
+                return Ok(*name);
+            }
             match remap {
                 RemapAction::PreLdPostSt { name, type_ } => {
                     if is_dst {

@@ -1424,6 +1424,14 @@ def build():
     gen_more(random.Random(20261214))
     import gen_alu
     gen_alu.build(sys.modules[__name__], random.Random(20261215))
+    import gen_mem
+    gen_mem.build(sys.modules[__name__], random.Random(20261216))
+    import gen_cvt as gen_cvtfmt
+    gen_cvtfmt.build(sys.modules[__name__], random.Random(20261217))
+    import gen_bulk
+    gen_bulk.build(sys.modules[__name__], random.Random(20261218))
+    import gen_mm
+    gen_mm.build(sys.modules[__name__], random.Random(20261219))
     return CASES
 
 

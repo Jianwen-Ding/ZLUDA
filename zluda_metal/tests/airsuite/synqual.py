@@ -49,6 +49,35 @@ def import_html(path):
             "sections": out}
 
 
+# Values a template's syntax admits but the instruction's Description forbids in that template: left out of the
+# count (and listed apart with --list). (section, template index) -> [(element, values, the Description's rule)]
+PARAMS = ["param", "param::entry", "param::func"]
+SHARED = ["shared", "shared::cta", "shared::cluster"]
+EXCLUDED = {
+    ("9.7.10.8", 2): [(".ss", ["const"] + PARAMS, ".volatile: .global, .shared and .local only")],
+    ("9.7.10.8", 3): [(".ss", ["const", "local"] + PARAMS, ".relaxed / .acquire: .global and .shared only")],
+    ("9.7.10.8", 4): [(".ss", ["const", "local"] + PARAMS, ".relaxed / .acquire: .global and .shared only")],
+    ("9.7.10.8", 6): [(".ss", ["const", "local"] + PARAMS + SHARED,
+                       ".proxy::readonly: .global, or a generic address of .global / .const, only")],
+    ("9.7.10.9", 1): [(".type", ["b128"], "vectors of at most 128 bits (5.4.2)")],
+    ("9.7.10.9", 2): [(".level2::eviction_priority", ["L2::evict_normal", "L2::evict_first", "L2::evict_last"],
+                       ".level2::eviction_priority: .v8 of 32-bit or .v4 of 64-bit elements only")],
+    ("9.7.10.9", 3): [(".type", ["b128"], "vectors of at most 128 bits (5.4.2)")],
+    ("9.7.10.10", 1): [(".type", ["b128"], "vectors of at most 128 bits (5.4.2)")],
+    ("9.7.10.11", 2): [(".ss", ["param", "param::func"], ".volatile: .global, .shared and .local only")],
+    ("9.7.10.11", 3): [(".ss", ["local", "param", "param::func"], ".relaxed / .release: .global and .shared only")],
+    ("9.7.10.11", 4): [(".ss", ["local", "param", "param::func"], ".relaxed / .release: .global and .shared only")],
+    ("9.7.10.28.4.2", 0): [(".type", ["b64"], "the table of .redOp / element types has no .b64 for .shared::cluster")],
+}
+
+
+def excluded(sec, ti, name, v):
+    for el, vals, why in EXCLUDED.get((sec, ti), []):
+        if el == name and v in vals:
+            return why
+    return None
+
+
 # ------------------------------------------------------------------------------------------------ syntax blocks
 def parse_block(text):
     """templates as lists of (element name, optional, values); a set name takes the values of its nearest definition
@@ -57,10 +86,19 @@ def parse_block(text):
     text = re.sub(r"//[^\n]*", "", text)
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     defs = []  # (position, name, values)
-    for m in re.finditer(r"((?:\.[\w:]+\s*=\s*)+)\{([^}]*)\}", text, re.S):
-        vals = [v.strip().lstrip(".") for v in m.group(2).replace("\n", " ").split(",")]
+    nested = {}  # set name -> optional sets nested in its values (`.a{.b}`: .b may follow .a)
+    for m in re.finditer(r"((?:\.[\w:]+\s*=\s*)+)\{((?:[^{}]|\{[^{}]*\})*)\}", text, re.S):
+        body = m.group(2)
+        inner = re.findall(r"\{\s*(\.[\w:]+)\s*\}", body)
+        body = re.sub(r"\{\s*\.[\w:]+\s*\}", "", body)
+        # a value with sub-qualifiers, `.shared{::cta, ::cluster}`: shared, shared::cta and shared::cluster
+        body = re.sub(r"(\.?[\w:]+)\{([^{}]*)\}", lambda g: ", ".join(
+            [g.group(1)] + [g.group(1) + x.strip() for x in g.group(2).split(",")]), body)
+        vals = [v.strip().lstrip(".") for v in body.replace("\n", " ").split(",")]
         for name in re.findall(r"\.[\w:]+", m.group(1)):
             defs.append((m.start(), name, [v for v in vals if re.match(r"^[\w:]+$", v)]))
+            if inner:
+                nested[(m.start(), name)] = inner
     templates = []
     pos = 0
     for line in text.split("\n"):
@@ -85,6 +123,17 @@ def parse_block(text):
             else:
                 elems.append((em.group(2), False, None, lpos))
         templates.append(elems)
+    # the nested optional sets: after the element whose set holds them
+    for t in templates:
+        k = 1
+        while k < len(t):
+            name, at = t[k][0], t[k][3]
+            after = [d for d in defs if d[1] == name and d[0] > at]
+            before = [d for d in defs if d[1] == name and d[0] < at]
+            d = after[0] if after else (before[-1] if before else None)
+            for inn in (nested.get((d[0], name), []) if d else []):
+                t.insert(k + 1, (inn, True, None, at))
+            k += 1
     return templates, defs
 
 
@@ -151,6 +200,7 @@ def main():
     ap.add_argument("--import", dest="imp")
     ap.add_argument("-s", dest="sec")
     ap.add_argument("--list", action="store_true", help="print every uncovered value")
+    ap.add_argument("--also", action="append", default=[], help="another directory of cases to count")
     a = ap.parse_args()
     if a.imp:
         d = import_html(a.imp)
@@ -163,10 +213,11 @@ def main():
         tpl, defs = parse_block(sec["syntax"])
         secs.append((sec["sec"], sec["title"], resolve(tpl, defs)))
     by_op = collections.defaultdict(list)
-    for root, _, files in os.walk(CASES):
+    for top in [CASES] + a.also:
+      for root, _, files in os.walk(top):
         for fn in sorted(files):
             if fn.endswith(".ptx"):
-                p = os.path.relpath(os.path.join(root, fn), CASES)
+                p = os.path.relpath(os.path.join(root, fn), top)
                 for base, mods, tys, ops in instructions(open(os.path.join(root, fn)).read()):
                     by_op[base].append((p, mods + tys))
     # covered[(sec, ti, ei)] = set of values
@@ -183,7 +234,7 @@ def main():
                 for k, v in asg:
                     covered[(sec, ti, k + 1)].add(v)
     groups = collections.OrderedDict()
-    missing = []
+    missing, skipped = [], []
     for sec, title, tpls in secs:
         g = ".".join(sec.split(".")[:3])
         st = groups.setdefault(g, [0, 0, 0, 0])
@@ -194,6 +245,10 @@ def main():
                 if ei == 0:
                     continue
                 for v in dict.fromkeys(vals):
+                    why = excluded(sec, ti, name, v)
+                    if why and v not in covered[(sec, ti, ei)]:
+                        skipped.append((sec, ti, name, v, why))
+                        continue
                     st[1] += 1
                     if v in covered[(sec, ti, ei)]:
                         st[0] += 1
@@ -208,6 +263,7 @@ def main():
         v = groups[g]
         print("%-8s %5d / %5d  %4d / %4d" % (g, v[0], v[1], v[2], v[3]))
     print("qualifier values covered: %d / %d; templates used: %d / %d" % tuple(tot))
+    print("(%d values the Descriptions forbid in their template are not counted)" % len(skipped))
     if a.list:
         cur = None
         for sec, title, ti, name, v in missing:
@@ -215,6 +271,9 @@ def main():
                 print("%s %s" % (sec, title))
                 cur = sec
             print("    #%d %-24s %s" % (ti, name, v))
+        print("not counted (forbidden by the Description):")
+        for sec, ti, name, v, why in skipped:
+            print("    %s #%d %-24s %-18s %s" % (sec, ti, name, v, why))
     return 0
 
 

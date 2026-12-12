@@ -511,3 +511,18 @@
             r[i] = out[i];
         return r;
     }
+
+    // multimem.cp.async.bulk / multimem.cp.reduce.async.bulk: the shared bytes copied into (or reduced with) the same
+    // offset of every buffer of the window; ctrl as bulk_red's (memory.inc). An address outside a window is UB: it is
+    // treated as a plain global address.
+    void FUNC(mm_bulk)(uint64_t h, SHARED_SPACE uint8_t *s, uint32_t n, uint32_t mask, uint32_t ctrl)
+    {
+        MEM_SERIAL({
+            MmWin w = mm_win(h);
+            uint32_t mk = (ctrl >> 16) & 1 ? mask : 0xFFFFu;
+            if (w.n == 0)
+                bulk_red(nullptr, h, true, (volatile SHARED_SPACE uint8_t *)s, n, ctrl, mk);
+            for (uint64_t i = 0; i < w.n; i++)
+                bulk_red(nullptr, mm_dev(w, i, h), true, (volatile SHARED_SPACE uint8_t *)s, n, ctrl, mk);
+        })
+    }

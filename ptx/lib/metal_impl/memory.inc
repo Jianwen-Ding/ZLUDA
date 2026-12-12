@@ -1040,6 +1040,19 @@
             __zluda_ptx_impl_mbar_tx(mb, n, 1);
         })
     }
+    // .ignore_oob: the first l and last r bytes "may be out-of-bounds" of the source allocation and their destination
+    // bytes are indeterminate: they are not read (nor written); the complete-tx still counts all n bytes
+    void FUNC(bulk_g2s_oob)(SHARED_SPACE uint8_t *d, GLOBAL_SPACE uint8_t *s, uint32_t n, uint32_t l, uint32_t r,
+                            SHARED_SPACE uint64_t *mb)
+    {
+        MEM_SERIAL({
+            l &= 15;
+            r &= 15;
+            _Pragma("clang loop unroll(disable)") for (uint32_t i = l; i + r < n; i++)
+                ((volatile SHARED_SPACE uint8_t *)d)[i] = ((volatile GLOBAL_SPACE uint8_t *)s)[i];
+            __zluda_ptx_impl_mbar_tx(mb, n, 1);
+        })
+    }
     static inline void bulk_red(volatile SHARED_SPACE uint8_t *dsh, uint64_t dg, bool glob, volatile SHARED_SPACE uint8_t *s,
                                 uint32_t n, uint32_t ctrl, uint32_t mask)
     {
@@ -1178,6 +1191,7 @@
     ATOMV_IMPL(4, f, )
     ATOMV_IMPL(8, f, )
     uint64_t FUNC(mem_zero64)() { return 0; }
+    unsigned __int128 FUNC(mov_b128_copy)(unsigned __int128 q) { return q; }
     unsigned __int128 FUNC(mov_b128_pack)(uint64_t lo, uint64_t hi) { return ((unsigned __int128)hi << 64) | lo; }
     typedef uint64_t U64x2 __attribute__((ext_vector_type(2)));
     U64x2 FUNC(mov_b128_unpack)(unsigned __int128 q) { return U64x2{(uint64_t)q, (uint64_t)(q >> 64)}; }
@@ -1302,6 +1316,31 @@
         MEM_SERIAL({ *(volatile SHARED_SPACE uint64_t *)a = v; })
         __zluda_ptx_impl_mbar_tx(mb, 8, 1);
     }
+    void FUNC(st_async128)(SHARED_SPACE unsigned __int128 *a, unsigned __int128 v, SHARED_SPACE uint64_t *mb)
+    {
+        MEM_SERIAL({
+            ((volatile SHARED_SPACE uint64_t *)a)[0] = (uint64_t)v;
+            ((volatile SHARED_SPACE uint64_t *)a)[1] = (uint64_t)(v >> 64);
+        })
+        __zluda_ptx_impl_mbar_tx(mb, 16, 1);
+    }
+    void FUNC(st_async128_g)(unsigned __int128 *a, unsigned __int128 v, uint64_t *mb) { __zluda_ptx_impl_st_async128((SHARED_SPACE unsigned __int128 *)a, v, (SHARED_SPACE uint64_t *)mb); }
+    // st.async.v2 / .v4: the elements in order, then one complete-tx of all their bytes
+    typedef uint32_t SaU32x2 __attribute__((ext_vector_type(2)));
+    typedef uint32_t SaU32x4 __attribute__((ext_vector_type(4)));
+    typedef uint64_t SaU64x2 __attribute__((ext_vector_type(2)));
+    typedef uint64_t SaU64x4 __attribute__((ext_vector_type(4)));
+#define ST_ASYNC_V(W, N, ET, VT) \
+    void FUNC(st_async##W##x##N)(SHARED_SPACE ET *a, VT v, SHARED_SPACE uint64_t *mb) \
+    { \
+        MEM_SERIAL({ for (int i = 0; i < N; i++) ((volatile SHARED_SPACE ET *)a)[i] = v[i]; }) \
+        __zluda_ptx_impl_mbar_tx(mb, N * sizeof(ET), 1); \
+    } \
+    void FUNC(st_async##W##x##N##_g)(ET *a, VT v, uint64_t *mb) { __zluda_ptx_impl_st_async##W##x##N((SHARED_SPACE ET *)a, v, (SHARED_SPACE uint64_t *)mb); }
+    ST_ASYNC_V(32, 2, uint32_t, SaU32x2)
+    ST_ASYNC_V(32, 4, uint32_t, SaU32x4)
+    ST_ASYNC_V(64, 2, uint64_t, SaU64x2)
+    ST_ASYNC_V(64, 4, uint64_t, SaU64x4)
     void FUNC(st_async32_g)(uint32_t *a, uint32_t v, uint64_t *mb) { __zluda_ptx_impl_st_async32((SHARED_SPACE uint32_t *)a, v, (SHARED_SPACE uint64_t *)mb); }
     void FUNC(st_async64_g)(uint64_t *a, uint64_t v, uint64_t *mb) { __zluda_ptx_impl_st_async64((SHARED_SPACE uint64_t *)a, v, (SHARED_SPACE uint64_t *)mb); }
     void FUNC(red_async32)(SHARED_SPACE uint32_t *a, uint32_t v, SHARED_SPACE uint64_t *mb, uint32_t ctrl)
@@ -1322,15 +1361,15 @@
     }
     void FUNC(red_async32_g)(uint32_t *a, uint32_t v, uint64_t *mb, uint32_t c) { __zluda_ptx_impl_red_async32((SHARED_SPACE uint32_t *)a, v, (SHARED_SPACE uint64_t *)mb, c); }
     void FUNC(red_async64_g)(uint64_t *a, uint64_t v, uint64_t *mb, uint32_t c) { __zluda_ptx_impl_red_async64((SHARED_SPACE uint64_t *)a, v, (SHARED_SPACE uint64_t *)mb, c); }
-    // st.bulk [a], size, 0: zeros
-    void FUNC(st_bulk)(SHARED_SPACE uint8_t *a, uint64_t n)
+    // st.bulk [a], size, 0: zeros (size: a 32- or 64-bit operand of at most 16777216)
+    void FUNC(st_bulk)(SHARED_SPACE uint8_t *a, uint32_t n)
     {
         MEM_SERIAL({
-            for (uint64_t i = 0; i < n; i++)
+            for (uint32_t i = 0; i < n; i++)
                 ((volatile SHARED_SPACE uint8_t *)a)[i] = 0;
         })
     }
-    void FUNC(st_bulk_g)(uint8_t *a, uint64_t n) { __zluda_ptx_impl_st_bulk((SHARED_SPACE uint8_t *)a, n); }
+    void FUNC(st_bulk_g)(uint8_t *a, uint32_t n) { __zluda_ptx_impl_st_bulk((SHARED_SPACE uint8_t *)a, n); }
     // clusterlaunchcontrol.try_cancel: the failure response (16 zero bytes) and a complete-tx of 16 bytes, in each CTA
     // with .multicast::cluster::all
     void FUNC(clc_try_cancel)(SHARED_SPACE uint8_t *a, SHARED_SPACE uint64_t *mb, uint32_t all)

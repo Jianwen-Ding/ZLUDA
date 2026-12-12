@@ -183,6 +183,16 @@ impl<'a, 'input> Debug for PtxParserState<'a, 'input> {
 type PtxParser<'a, 'input> =
     Stateful<&'a [(Token<'input>, logos::Span)], PtxParserState<'a, 'input>>;
 
+/// `ld.param::entry` / `ld.param::func` (and `st.param::func`) name the parameter space the address must be in:
+/// a kernel's parameter from the kernel, a device function's from the function (PTX ISA 9.7.10.8). Whichever
+/// it is, it is the `.param` space of the function the instruction is in.
+fn plain_param(ss: StateSpace) -> StateSpace {
+    match ss {
+        StateSpace::ParamEntry | StateSpace::ParamFunc => StateSpace::Param,
+        s => s,
+    }
+}
+
 fn ident<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<&'input str> {
     trace(
         "ident",
@@ -2357,14 +2367,14 @@ derive_parser!(
                                  .f32, .f64 };
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-st
-    st{.weak}{.ss}{.cop}{.level::eviction_priority}{.level::cache_hint}{.vec}.type  [a], b{, cache_policy} => {
-        if level_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
+    st{.weak}{.ss}{.cop}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.vec}.type  [a], b{, cache_policy} => {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
             // (st instruction with cache policy/eviction priority/cache hints): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::St {
             data: StData {
                 qualifier: weak.unwrap_or(RawLdStQualifier::Weak).into(),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: cop.unwrap_or(RawStCacheOperator::Wb).into(),
                 typ: ast::Type::maybe_vector(vec, type_)
             },
@@ -2375,46 +2385,46 @@ derive_parser!(
         Instruction::St {
             data: StData {
                 qualifier: volatile.into(),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::StCacheOperator::Writeback,
                 typ: ast::Type::maybe_vector(vec, type_)
             },
             arguments: StArgs { src1:a, src2:b }
         }
     }
-    st.relaxed.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.vec}.type [a], b{, cache_policy} => {
-        if level_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
+    st.relaxed.scope{.ss}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.vec}.type [a], b{, cache_policy} => {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
             // (st.relaxed instruction with cache policy/eviction priority/cache hints): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::St {
             data: StData {
                 qualifier: ast::LdStQualifier::Relaxed(scope),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::StCacheOperator::Writeback,
                 typ: ast::Type::maybe_vector(vec, type_)
             },
             arguments: StArgs { src1:a, src2:b }
         }
     }
-    st.release.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.vec}.type [a], b{, cache_policy} => {
-        if level_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
+    st.release.scope{.ss}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.vec}.type [a], b{, cache_policy} => {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || cache_policy.is_some() {
             // (st.release instruction with cache policy/eviction priority/cache hints): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::St {
             data: StData {
                 qualifier: ast::LdStQualifier::Release(scope),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::StCacheOperator::Writeback,
                 typ: ast::Type::maybe_vector(vec, type_)
             },
             arguments: StArgs { src1:a, src2:b }
         }
     }
-    st.mmio.relaxed.sys{.global}.type                                               [a], b => {
-        // (st.mmio.relaxed.sys instruction (MMIO store operations)): cache hints, eviction priorities and MMIO do not change the result; ignored
+    st.mmio.sem.sys{.global}.type                                                   [a], b => {
+        // (st.mmio.{relaxed,release}.sys instruction (MMIO store operations)): MMIO does not change the result
         Instruction::St {
             data: ast::StData {
-                qualifier: ast::LdStQualifier::Relaxed(MemScope::Sys),
+                qualifier: if sem == AtomSemantics::Release { ast::LdStQualifier::Release(MemScope::Sys) } else { ast::LdStQualifier::Relaxed(MemScope::Sys) },
                 state_space: global.unwrap_or(StateSpace::Generic),
                 caching: ast::StCacheOperator::Writeback,
                 typ: type_.into()
@@ -2423,8 +2433,11 @@ derive_parser!(
         }
     }
     .ss: StateSpace =           { .global, .local, .param{::func}, .shared{::cta, ::cluster} };
+    .sem: AtomSemantics =       { .relaxed, .release };
     .level::eviction_priority: EvictionPriority =
                                 { .L1::evict_normal, .L1::evict_unchanged, .L1::evict_first, .L1::evict_last, .L1::no_allocate };
+    .level2::eviction_priority: EvictionPriority =
+                                { .L2::evict_normal, .L2::evict_first, .L2::evict_last };
     .level::cache_hint =        { .L2::cache_hint };
     .cop: RawStCacheOperator =  { .wb, .cg, .cs, .wt };
     .scope: MemScope =          { .cta, .cluster, .gpu, .sys };
@@ -2437,15 +2450,16 @@ derive_parser!(
     StateSpace =                { .global };
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-ld
-    ld{.weak}{.ss}{.cop}{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type   d, [a]{.unified}{, cache_policy} => {
+    ld{.weak}{.ss}{.cop}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type{.proxy::readonly}   d, [a]{.unified}{, cache_policy} => {
         let (a, unified) = a;
-        if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || unified || cache_policy.is_some() {
+        // .proxy::readonly: the location is read-only for the kernel's lifetime, a plain load reads it
+        if proxy_readonly || level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || unified || cache_policy.is_some() {
             // (ld instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
                 qualifier: weak.unwrap_or(RawLdStQualifier::Weak).into(),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: cop.unwrap_or(RawLdCacheOperator::Ca).into(),
                 typ: ast::Type::maybe_vector(vec, type_),
                 non_coherent: false
@@ -2460,7 +2474,7 @@ derive_parser!(
         Instruction::Ld {
             data: LdDetails {
                 qualifier: volatile.into(),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::LdCacheOperator::Cached,
                 typ: ast::Type::maybe_vector(vec, type_),
                 non_coherent: false
@@ -2468,14 +2482,14 @@ derive_parser!(
             arguments: LdArgs { dst:d, src:a }
         }
     }
-    ld.relaxed.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
-        if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
+    ld.relaxed.scope{.ss}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
             // (ld.relaxed instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
                 qualifier: ast::LdStQualifier::Relaxed(scope),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::LdCacheOperator::Cached,
                 typ: ast::Type::maybe_vector(vec, type_),
                 non_coherent: false
@@ -2483,14 +2497,14 @@ derive_parser!(
             arguments: LdArgs { dst:d, src:a }
         }
     }
-    ld.acquire.scope{.ss}{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
-        if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
+    ld.acquire.scope{.ss}{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
             // (ld.acquire instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
             data: LdDetails {
                 qualifier: ast::LdStQualifier::Acquire(scope),
-                state_space: ss.unwrap_or(StateSpace::Generic),
+                state_space: plain_param(ss.unwrap_or(StateSpace::Generic)),
                 caching: ast::LdCacheOperator::Cached,
                 typ: ast::Type::maybe_vector(vec, type_),
                 non_coherent: false
@@ -2498,11 +2512,11 @@ derive_parser!(
             arguments: LdArgs { dst:d, src:a }
         }
     }
-    ld.mmio.relaxed.sys{.global}.type                                                                       d, [a] => {
-        // (ld.mmio.relaxed.sys instruction (MMIO load operations)): cache hints, eviction priorities and MMIO do not change the result; ignored
+    ld.mmio.sem.sys{.global}.type                                                                           d, [a] => {
+        // (ld.mmio.{relaxed,acquire}.sys instruction (MMIO load operations)): MMIO does not change the result
         Instruction::Ld {
             data: LdDetails {
-                qualifier: ast::LdStQualifier::Relaxed(MemScope::Sys),
+                qualifier: if sem == AtomSemantics::Acquire { ast::LdStQualifier::Acquire(MemScope::Sys) } else { ast::LdStQualifier::Relaxed(MemScope::Sys) },
                 state_space: global.unwrap_or(StateSpace::Generic),
                 caching: ast::LdCacheOperator::Cached,
                 typ: type_.into(),
@@ -2512,9 +2526,12 @@ derive_parser!(
         }
     }
     .ss: StateSpace =                       { .const, .global, .local, .param{::entry, ::func}, .shared{::cta, ::cluster} };
+    .sem: AtomSemantics =                   { .relaxed, .acquire };
     .cop: RawLdCacheOperator =              { .ca, .cg, .cs, .lu, .cv };
     .level::eviction_priority: EvictionPriority =
                                             { .L1::evict_normal, .L1::evict_unchanged, .L1::evict_first, .L1::evict_last, .L1::no_allocate };
+    .level2::eviction_priority: EvictionPriority =
+                                            { .L2::evict_normal, .L2::evict_first, .L2::evict_last };
     .level::cache_hint =                    { .L2::cache_hint };
     .level::prefetch_size: PrefetchSize =   { .L2::64B, .L2::128B, .L2::256B };
     .scope: MemScope =                      { .cta, .cluster, .gpu, .sys };
@@ -2523,17 +2540,18 @@ derive_parser!(
                                               .u8, .u16, .u32, .u64,
                                               .s8, .s16, .s32, .s64,
                                               .f32, .f64 };
+    .proxy::readonly =                      { .proxy::readonly };
     RawLdStQualifier =                      { .weak, .volatile };
     StateSpace =                            { .global };
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-ld-global-nc
-    ld.global{.cop}.nc{.level::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
+    ld.global{.cop}.nc{.level::eviction_priority}{.level2::eviction_priority}{.level::cache_hint}{.level::prefetch_size}{.vec}.type  d, [a]{, cache_policy} => {
         if let Some(cop) = cop {
             if let Some(level_eviction_priority) = level_eviction_priority {
                 state.errors.push(PtxError::SyntaxError(format!("cannot have both {} and {} in {:?}", cop, level_eviction_priority, state.text)));
             }
         }
-        if level_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
+        if level_eviction_priority.is_some() || level2_eviction_priority.is_some() || level_cache_hint || level_prefetch_size.is_some() || cache_policy.is_some() {
             // (ld.global.nc instruction with cache policy/eviction priority/cache hints/prefetch size): cache hints, eviction priorities and MMIO do not change the result; ignored
         }
         Instruction::Ld {
@@ -2551,6 +2569,8 @@ derive_parser!(
     .level::eviction_priority: EvictionPriority =
                                             { .L1::evict_normal, .L1::evict_unchanged,
                                               .L1::evict_first, .L1::evict_last, .L1::no_allocate};
+    .level2::eviction_priority: EvictionPriority =
+                                            { .L2::evict_normal, .L2::evict_first, .L2::evict_last };
     .level::cache_hint =                    { .L2::cache_hint };
     .level::prefetch_size: PrefetchSize =   { .L2::64B, .L2::128B, .L2::256B };
     .vec: VectorPrefix  =                   { .v2, .v4, .v8 };
@@ -4244,7 +4264,9 @@ derive_parser!(
     shfl.mode.b32  d[|p], a, b, c => {
         Instruction::Shfl  {
             data: ast::ShflDetails { mode },
-            arguments: ShflArgs { dst: d, dst_pred: p, src: a, src_lane: b, src_opts: c, src_membermask: None }
+            // the deprecated shfl: every thread of the warp takes part (shfl.sync with membermask 0xffffffff)
+            arguments: ShflArgs { dst: d, dst_pred: p, src: a, src_lane: b, src_opts: c,
+                src_membermask: Some(ast::ParsedOperand::Imm(ast::ImmediateValue::U64(0xFFFF_FFFF))) }
         }
     }
     shfl.sync.mode.b32  d[|p], a, b, c, membermask => {

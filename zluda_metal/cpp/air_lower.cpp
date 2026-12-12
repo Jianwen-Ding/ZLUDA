@@ -908,12 +908,22 @@ private:
 
     // Address space of the pointer an integer value derives from (without
     // creating any IR); ~0u if it does not derive from a single pointer
+    unsigned depth = 0; // of baseAddressSpace's recursion (also through identityAnd)
     unsigned baseAddressSpace(Value *v, SmallPtrSetImpl<Value *> &visiting)
     {
         if (auto *pti = dyn_cast<PtrToIntOperator>(v))
             return stripCasts(pti->getPointerOperand())->getType()->getPointerAddressSpace();
         if (!visiting.insert(v).second)
             return ~1u; // cycle: neutral element
+        // a very long def-use chain (a fully unrolled copy loop): give up instead of overflowing the stack
+        if (depth > 1024)
+            return ~0u;
+        struct Depth
+        {
+            unsigned &d;
+            Depth(unsigned &d) : d(d) { d++; }
+            ~Depth() { d--; }
+        } guard(depth);
         if (Value *x = identityAnd(v))
             return baseAddressSpace(x, visiting);
         if (Value *x = addressZExt(v))

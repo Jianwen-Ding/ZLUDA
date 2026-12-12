@@ -256,7 +256,7 @@ fn report_code(m: &[&str]) -> u64 {
     0
 }
 
-fn red_op(m: &[&str]) -> Option<u64> {
+pub(super) fn red_op(m: &[&str]) -> Option<u64> {
     ["add", "min", "max", "inc", "dec", "and", "or", "xor"]
         .iter()
         .position(|o| m.contains(o))
@@ -405,7 +405,7 @@ fn tensor<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
 }
 
 /// element type code of a bulk reduction (memory.inc red_elem) and its size
-fn red_type(t: &str) -> Option<(u64, u64)> {
+pub(super) fn red_type(t: &str) -> Option<(u64, u64)> {
     Some(match t {
         "u32" | "b32" => (2, 4),
         "s32" => (3, 4),
@@ -450,6 +450,20 @@ fn bulk<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
         (0, (0, 1))
     };
     let ctrl = rop | (rty.0 << 4) | (rty.1 << 8) | (report_code(m) << 12) | ((has(m, "cp_mask") as u64) << 16);
+    if has(m, "ignore_oob") {
+        // [dst], [src], size, ignoreBytesLeft, ignoreBytesRight, [mbar]{, cache_policy} (global -> shared::cta only)
+        let (Some(l), Some(r), Some(mb)) = (ops.get(3), ops.get(4), ops.get(5).filter(|o| o.addr)) else {
+            return err("cp.async.bulk.ignore_oob operands");
+        };
+        return Call::new("bulk_g2s_oob")
+            .src_space(ops[0].op.clone(), ScalarType::B8, StateSpace::Shared)
+            .src_space(ops[1].op.clone(), ScalarType::B8, StateSpace::Global)
+            .src(ops[2].op.clone(), ScalarType::U32)
+            .src(l.op.clone(), ScalarType::U32)
+            .src(r.op.clone(), ScalarType::U32)
+            .src_space(mb.op.clone(), ScalarType::B64, StateSpace::Shared)
+            .build();
+    }
     if to_shared(m) {
         // [dst], [src], size, [mbar]: from global (or from the CTA's own shared memory)
         let Some(mb) = ops.get(3).filter(|o| o.addr) else { return err("cp.async.bulk mbarrier operand") };
@@ -466,8 +480,14 @@ fn bulk<'i>(m: &[&str], ops: &[HOp<'i>]) -> R<'i> {
             .imm(ctrl)
             .build();
     }
-    // global <- shared::cta: [dst], [src], size{, byteMask}{, cache-policy}
-    let mask = if has(m, "cp_mask") { ops.get(3).map(|o| o.op.clone()).unwrap_or(imm(0xFFFF)) } else { imm(0xFFFF) };
+    // global <- shared::cta: [dst], [src], size{, cache_policy}{, byteMask}
+    let mi = if has(m, "L2::cache_hint") { 4 } else { 3 };
+    let mask = if has(m, "cp_mask") {
+        let Some(o) = ops.get(mi) else { return err("cp.async.bulk.cp_mask byteMask operand") };
+        o.op.clone()
+    } else {
+        imm(0xFFFF)
+    };
     Call::new("bulk_s2g")
         .src_space(ops[0].op.clone(), ScalarType::B8, StateSpace::Global)
         .src_space(ops[1].op.clone(), ScalarType::B8, StateSpace::Shared)
@@ -537,7 +557,8 @@ impl<'i> AddrSrc<'i> for Call<'i> {
 pub(super) fn extra<'i>(base: &str, m: &[&str], ops: &[HOp<'i>]) -> Vec<ast::Instruction<ParsedOperandStr<'i>>> {
     if base == "mbarrier" && (has(m, "test_wait") || has(m, "try_wait")) && ops.len() >= 3 && ops[2].addr && !ops[1].addr {
         return vec![ast::Instruction::Mov {
-            data: ast::MovDetails { typ: ast::Type::Scalar(ScalarType::B32) },
+            // "Operand reportValue must be of type .b8" (9.7.15.16.19)
+            data: ast::MovDetails { typ: ast::Type::Scalar(ScalarType::B8) },
             arguments: ast::MovArgs { dst: ops[1].op.clone(), src: imm(0) },
         }];
     }
@@ -680,7 +701,8 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
                     .src(a.op.clone(), ScalarType::B128)
                     .build();
             }
-            err("mov.b128 form")
+            // mov.b128 d, a: register to register
+            Call::new("mov_b128_copy").dst(d.op.clone(), ScalarType::B128).src(a.op.clone(), ScalarType::B128).build()
         }
         // alloca.u64 ptr, size{, align}; stacksave.u64 ptr; stackrestore.u64 ptr
         "alloca" if m == ["u64"] => {
@@ -733,15 +755,49 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
             }
         }
         // st.async{.sem}{.scope}{.ss}.completion{.vec}.type [a], b, [mbar]
+        // st.async{.mmio}.release.scope{.global}.type [a], b (ISA 9.7.10.12): a release store at the scope (its
+        // completion is not observable otherwise)
+        "st" if has(m, "async") && ops.len() == 2 => {
+            let [a, b] = ops else { return err("st.async operands") };
+            let Some(a) = addr(a) else { return err("st.async address") };
+            let t = m.iter().rev().find_map(|x| scalar(x))?;
+            let scope = if has(m, "sys") { crate::MemScope::Sys } else { crate::MemScope::Gpu };
+            Some(Ok(ast::Instruction::St {
+                data: ast::StData {
+                    qualifier: ast::LdStQualifier::Release(scope),
+                    state_space: if has(m, "global") { StateSpace::Global } else { StateSpace::Generic },
+                    caching: ast::StCacheOperator::Writeback,
+                    typ: ast::Type::Scalar(t),
+                },
+                arguments: ast::StArgs { src1: a, src2: b.op.clone() },
+            }))
+        }
         "st" if has(m, "async") => {
             let [a, b, mb] = ops else { return err("st.async operands") };
             let (Some(a), Some(mb)) = (addr(a), addr(mb)) else { return err("st.async address") };
-            if m.iter().any(|x| x.starts_with('v') && x[1..].parse::<u32>().is_ok()) {
-                return err("st.async vector");
-            }
-            let size = m.iter().rev().find_map(|x| atom_type(x)).map(|x| x.1).unwrap_or(4);
+            let n = m.iter().find_map(|x| match *x {
+                "v2" => Some(2u8),
+                "v4" => Some(4),
+                _ => None,
+            });
+            let size = if has(m, "b128") { 16 } else { m.iter().rev().find_map(|x| atom_type(x)).map(|x| x.1).unwrap_or(4) };
             let sp = shared_or_generic(m);
-            let bits = if size == 8 { ScalarType::B64 } else { ScalarType::B32 };
+            let bits = match size {
+                16 => ScalarType::B128,
+                8 => ScalarType::B64,
+                _ => ScalarType::B32,
+            };
+            if let Some(n) = n {
+                // .v2 / .v4 of 32- or 64-bit elements
+                if size == 16 {
+                    return err("st.async vector of b128");
+                }
+                return Call::new(format!("st_async{}x{}{}", size * 8, n, suffix(sp)))
+                    .src_space(a, bits, sp)
+                    .src_vec(b.op.clone(), n, bits)
+                    .src_space(mb, ScalarType::B64, sp)
+                    .build();
+            }
             Call::new(format!("st_async{}{}", size * 8, suffix(sp)))
                 .src_space(a, bits, sp)
                 .src(b.op.clone(), bits)
@@ -753,7 +809,9 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
             let [a, n, ..] = ops else { return err("st.bulk operands") };
             let Some(a) = addr(a) else { return err("st.bulk address") };
             let sp = shared_or_generic(m);
-            Call::new(format!("st_bulk{}", suffix(sp))).src_space(a, ScalarType::B8, sp).src(n.op.clone(), ScalarType::U64).build()
+            // size: a 32- or 64-bit operand (ISA 9.7.10.14) of at most 2^24: a 32-bit slot takes both (a 64-bit
+            // register is truncated, PTX's relaxed source rule)
+            Call::new(format!("st_bulk{}", suffix(sp))).src_space(a, ScalarType::B8, sp).src(n.op.clone(), ScalarType::U32).build()
         }
         "clusterlaunchcontrol" => {
             if has(m, "try_cancel") {
@@ -785,7 +843,7 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
         "ldu" => {
             let [d, a] = ops else { return err("ldu operands") };
             let Some(a) = addr(a) else { return err("ldu address") };
-            let t = m.iter().rev().find_map(|x| scalar(x))?;
+            let t = m.iter().rev().find_map(|x| if *x == "b128" { Some(ScalarType::B128) } else { scalar(x) })?;
             let vec = m.iter().find_map(|x| match *x {
                 "v2" => Some(2u8),
                 "v4" => Some(4),

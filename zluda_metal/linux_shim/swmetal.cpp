@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <sys/mman.h>
 
 namespace zshim
 {
@@ -48,6 +49,7 @@ struct DeviceObj : Object
 struct BufferObj : Object
 {
     void *memory = nullptr;
+    size_t mapped = 0; // bytes of a low mapping (low_alloc), 0 for heap memory
     uint64_t length = 0;
     uint64_t options = 0;
     Object *label = nullptr;
@@ -126,16 +128,36 @@ id devNewBuffer(id, SEL, uint64_t length, uint64_t options)
     // it, ptx/lib/metal_impl/multimem.inc); smaller ones on 256 bytes (cuMemAlloc's guarantee)
     size_t align = length >= 4096 ? 4096 : 256;
     size_t alloc = length ? (length + align - 1) & ~(align - 1) : 256;
-    b->memory = aligned_alloc(align, alloc);
+    // buffer addresses are their GPU addresses: kept below 4 GiB where the system allows it, so that the 32-bit
+    // pointers of .address_size 32 modules reach them (heap memory can come from an arena above 4 GiB when another
+    // thread holds the main one)
+#ifdef MAP_32BIT
+    {
+        size_t pages = (alloc + 4095) & ~(size_t)4095;
+        void *m = mmap(nullptr, pages, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+        if (m != MAP_FAILED)
+        {
+            b->memory = m; // zero-filled
+            b->mapped = pages;
+        }
+    }
+#endif
     if (!b->memory)
     {
-        delete b;
-        return nullptr;
+        b->memory = aligned_alloc(align, alloc);
+        if (!b->memory)
+        {
+            delete b;
+            return nullptr;
+        }
+        memset(b->memory, 0, alloc);
     }
-    memset(b->memory, 0, alloc);
     b->destroy = [](Object *p) {
         BufferObj *buf = (BufferObj *)p;
-        free(buf->memory);
+        if (buf->mapped)
+            munmap(buf->memory, buf->mapped);
+        else
+            free(buf->memory);
         release(buf->label);
         delete buf;
     };

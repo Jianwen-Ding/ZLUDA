@@ -72,7 +72,12 @@ cases test that exactly, subnormals and directed roundings included.
 
 A case that is expected not to pass goes into `expected.json` with its reason.
 
-* **Recursion depth.** AIR has no recursive calls, so `ptx_parser/src/preprocess_calls.rs` unrolls a recursive
-  function to a fixed depth (`RECURSION_DEPTH`, 8). A call beyond it traps, and the launch reports the trap rather
-  than computing a wrong value. `hand/recursion` checks calls within the depth; `hand/recursion_deep` goes past
-  it.
+None at present.
+
+## Recursion
+
+AIR has no recursive calls. `air_lower` (eliminateRecursion) turns a recursive function into a loop over a
+per-thread stack of frames, so the depth is bounded by memory only: 16 KiB per thread and function by default,
+`ZLUDA_METAL_STACK_SIZE` bytes if set. A call beyond that traps, and the launch reports it, as CUDA reports a stack
+overflow. Mutual recursion is inlined into one function of the cycle first. `hand/rec_*` and `hand/recursion*`
+cover deep, mutual and divergent recursion, frames with `.local` arrays reached through pointers, and doubles.

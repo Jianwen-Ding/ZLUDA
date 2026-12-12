@@ -250,8 +250,6 @@ REC = "@@\n" + REC_MODULE + """
 .launch fibk <<<1, @@>>> (OUT);
 .expect OUT .u32 = @@;
 """
-# within the depth the Metal route unrolls recursion to (ptx_parser/src/preprocess_calls.rs: RECURSION_DEPTH = 8,
-# so fib(n) for n <= 9), and beyond it (expected.json: those calls trap)
+# fib(0) .. fib(9), and fib(0) .. fib(15) (recursion 15 levels deep)
 write("recursion", HDR + REC, "// fib(0) .. fib(9)", 10, 10, lst([fib(n) for n in range(10)]))
-write("recursion_deep", HDR + REC, "// fib(0) .. fib(15): recursion deeper than the unrolled depth", 16, 16,
-      lst([fib(n) for n in range(16)]))
+write("recursion_deep", HDR + REC, "// fib(0) .. fib(15)", 16, 16, lst([fib(n) for n in range(16)]))

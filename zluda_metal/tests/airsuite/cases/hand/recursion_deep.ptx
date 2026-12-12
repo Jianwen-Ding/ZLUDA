@@ -1,7 +1,7 @@
 .version 8.0
 .target sm_80
 .address_size 64
-// fib(0) .. fib(15): recursion deeper than the unrolled depth
+// fib(0) .. fib(15)
 
 // a recursive .func (each call has its own parameters and registers): fib(n) for n = tid.x.
 // spec: PTX ISA 7.1 Function Declarations and Definitions, 9.7.12.2 call (a function may call itself; the ISA

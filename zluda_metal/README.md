@@ -65,7 +65,10 @@ runtime's private export tables (`cuGetExportTable`). Managed and mapped host me
 ZLUDA's emitter produces IR for AMDGPU. `air_lower.cpp`:
 
 1. links the Metal helper library and inlines everything into the kernels
-   (Metal has no recursion; helpers become `alwaysinline`);
+   (Metal has no calls; helpers become `alwaysinline`). A recursive PTX
+   function first becomes a loop over a per-thread stack of frames
+   (`ZLUDA_METAL_STACK_SIZE` bytes per thread and function, 16 KiB by
+   default; an overflow traps);
 2. runs SROA/InstCombine and `InferAddressSpaces` on the flat address space,
    then recovers pointer provenance from PTX's integer pointer arithmetic
    (`ptrtoint`/`add`/`inttoptr`, also through loop phis and compares) so that

@@ -52,6 +52,8 @@
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/PromoteMemToReg.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/ADT/PostOrderIterator.h>
@@ -3791,6 +3793,329 @@ static void halfSignOps(Module &m)
     }
 }
 
+// ---- Recursion ----
+// AIR has no recursive calls. A function that calls itself becomes a loop over a per-thread stack of frames, so
+// that the depth is bounded by memory only (as a CUDA thread's stack): every value of the function that lives
+// across a block boundary is first demoted to a local variable, and every local variable (the PTX function's
+// registers, .local and .param variables, and those) gets a slot in the frame. A recursive call stores its
+// arguments and its return point in a new frame and jumps to the start of the body; a return dispatches on the
+// frame's return point, to the code after the call or out of the function. A call beyond the stack's capacity
+// traps (CUDA: a stack overflow is a launch failure). ZLUDA_METAL_STACK_SIZE sets the capacity in bytes per
+// thread and recursive function (default 16 KiB). Mutual recursion first inlines the other functions of the cycle
+// into one of them, which then calls only itself.
+static uint64_t recursionStackBytes()
+{
+    if (const char *s = getenv("ZLUDA_METAL_STACK_SIZE"))
+        if (uint64_t v = strtoull(s, nullptr, 0))
+            return v;
+    return 16384;
+}
+
+static void selfRecursionToLoop(Function &f)
+{
+    LLVMContext &c = f.getContext();
+    const DataLayout &dl = f.getParent()->getDataLayout();
+    Type *i32 = Type::getInt32Ty(c), *i8 = Type::getInt8Ty(c), *i64 = Type::getInt64Ty(c);
+    Type *rt = f.getReturnType();
+    SmallVector<CallInst *, 8> calls;
+    SmallVector<ReturnInst *, 4> rets;
+    for (Instruction &i : instructions(f))
+    {
+        if (auto *ci = dyn_cast<CallInst>(&i); ci && ci->getCalledFunction() == &f)
+            calls.push_back(ci);
+        else if (auto *r = dyn_cast<ReturnInst>(&i))
+            rets.push_back(r);
+    }
+    if (calls.empty())
+        return;
+    // the translator's registers are local variables: to SSA first, so that a frame holds only what lives across
+    // a block boundary
+    {
+        SmallVector<AllocaInst *, 32> promotable;
+        for (Instruction &i : f.getEntryBlock())
+            if (auto *ai = dyn_cast<AllocaInst>(&i); ai && isAllocaPromotable(ai))
+                promotable.push_back(ai);
+        if (!promotable.empty())
+        {
+            DominatorTree dt(f);
+            PromoteMemToReg(promotable, dt);
+        }
+    }
+    for (Instruction &i : instructions(f))
+        if (isa<InvokeInst>(&i) || isa<CallBrInst>(&i))
+            fail("recursive function " + f.getName() + " has an instruction the stack transform does not handle");
+    // the lifetime markers of the locals would see frame addresses
+    SmallVector<Instruction *, 8> markers;
+    for (Instruction &i : instructions(f))
+        if (auto *ii = dyn_cast<IntrinsicInst>(&i))
+            if (ii->getIntrinsicID() == Intrinsic::lifetime_start || ii->getIntrinsicID() == Intrinsic::lifetime_end)
+                markers.push_back(ii);
+    for (Instruction *i : markers)
+        i->eraseFromParent();
+
+    unsigned las = dl.getAllocaAddrSpace();
+    for (Instruction &i : instructions(f))
+        if (auto *ai = dyn_cast<AllocaInst>(&i))
+        {
+            las = ai->getAddressSpace();
+            break;
+        }
+    BasicBlock *body = &f.getEntryBlock();
+    BasicBlock *e0 = BasicBlock::Create(c, "rec.entry", &f, body);
+    IRBuilder<> eb(e0);
+    // function-level state (not in a frame)
+    std::set<AllocaInst *> fnLevel;
+    auto fnAlloca = [&](Type *t, const char *n) {
+        AllocaInst *a = eb.CreateAlloca(t, las, nullptr, n);
+        fnLevel.insert(a);
+        return a;
+    };
+    AllocaInst *sp = fnAlloca(i32, "rec.sp");
+    AllocaInst *retReg = rt->isVoidTy() ? nullptr : fnAlloca(rt, "rec.ret");
+    AllocaInst *pending = fnAlloca(i32, "rec.pending");
+    SmallVector<AllocaInst *, 8> argX;
+    for (Argument &a : f.args())
+        argX.push_back(fnAlloca(a.getType(), "rec.argx"));
+    // frame state of our own: the return point and the arguments
+    AllocaInst *retK = eb.CreateAlloca(i32, las, nullptr, "rec.retk");
+    SmallVector<AllocaInst *, 8> argSlot;
+    for (Argument &a : f.args())
+        argSlot.push_back(eb.CreateAlloca(a.getType(), las, nullptr, "rec.arg"));
+    eb.CreateStore(eb.getInt32(0), sp);
+    eb.CreateStore(eb.getInt32(0), retK);
+    for (Argument &a : f.args())
+        eb.CreateStore(&a, argSlot[a.getArgNo()]);
+    eb.CreateBr(body);
+    // the body reads its arguments from the frame
+    {
+        IRBuilder<> bb(body, body->getFirstInsertionPt());
+        for (Argument &a : f.args())
+        {
+            Value *v = bb.CreateLoad(a.getType(), argSlot[a.getArgNo()], a.getName());
+            a.replaceUsesWithIf(v, [&](Use &u) { return cast<Instruction>(u.getUser())->getParent() != e0; });
+        }
+    }
+    // returns: the value in rec.ret, then the dispatch
+    BasicBlock *retBlock = BasicBlock::Create(c, "rec.return", &f);
+    BasicBlock *exitBlock = BasicBlock::Create(c, "rec.exit", &f);
+    for (ReturnInst *r : rets)
+    {
+        IRBuilder<> rb(r);
+        if (retReg)
+            rb.CreateStore(r->getReturnValue(), retReg);
+        rb.CreateBr(retBlock);
+        r->eraseFromParent();
+    }
+    {
+        IRBuilder<> xb(exitBlock);
+        if (retReg)
+            xb.CreateRet(xb.CreateLoad(rt, retReg));
+        else
+            xb.CreateRetVoid();
+    }
+    // calls: arguments and return point, then the push
+    BasicBlock *pushBlock = BasicBlock::Create(c, "rec.push", &f);
+    BasicBlock *trapBlock = BasicBlock::Create(c, "rec.overflow", &f);
+    IRBuilder<> rbd(retBlock);
+    Value *k = rbd.CreateLoad(i32, retK, "rec.k");
+    Value *spv = rbd.CreateLoad(i32, sp);
+    rbd.CreateStore(rbd.CreateSub(spv, rbd.getInt32(1)), sp);
+    SwitchInst *sw = rbd.CreateSwitch(k, exitBlock, calls.size());
+    unsigned idx = 0;
+    for (CallInst *ci : calls)
+    {
+        idx++;
+        BasicBlock *cont = ci->getParent()->splitBasicBlock(ci->getNextNode(), "rec.cont");
+        sw->addCase(rbd.getInt32(idx), cont);
+        if (!ci->getType()->isVoidTy())
+        {
+            IRBuilder<> cb(cont, cont->getFirstInsertionPt());
+            ci->replaceAllUsesWith(cb.CreateLoad(rt, retReg, "rec.result"));
+        }
+        IRBuilder<> b(ci);
+        for (unsigned a = 0; a < ci->arg_size(); a++)
+            b.CreateStore(ci->getArgOperand(a), argX[a]);
+        b.CreateStore(b.getInt32(idx), pending);
+        ci->getParent()->getTerminator()->eraseFromParent();
+        b.SetInsertPoint(ci->getParent());
+        b.CreateBr(pushBlock);
+        ci->eraseFromParent();
+    }
+    IRBuilder<> pb(pushBlock);
+    Value *spn = pb.CreateAdd(pb.CreateLoad(i32, sp), pb.getInt32(1));
+    auto *full = cast<ICmpInst>(pb.CreateICmpUGE(spn, pb.getInt32(0))); // the capacity, below
+    BasicBlock *pushOk = BasicBlock::Create(c, "rec.push.ok", &f);
+    pb.CreateCondBr(full, trapBlock, pushOk);
+    pb.SetInsertPoint(pushOk);
+    pb.CreateStore(spn, sp);
+    pb.CreateStore(pb.CreateLoad(i32, pending), retK);
+    for (Argument &a : f.args())
+        pb.CreateStore(pb.CreateLoad(a.getType(), argX[a.getArgNo()]), argSlot[a.getArgNo()]);
+    pb.CreateBr(body);
+    {
+        IRBuilder<> tb(trapBlock);
+        tb.CreateCall(Intrinsic::getDeclaration(f.getParent(), Intrinsic::trap));
+        tb.CreateUnreachable();
+    }
+
+    // every value used outside its block, and every phi, to a local variable (Reg2Mem)
+    {
+        SmallVector<Instruction *, 64> esc;
+        for (BasicBlock &bb : f)
+        {
+            if (&bb == e0)
+                continue;
+            for (Instruction &i : bb)
+            {
+                if (isa<AllocaInst>(&i) || isa<PHINode>(&i) || i.getType()->isVoidTy())
+                    continue;
+                for (User *u : i.users())
+                    if (cast<Instruction>(u)->getParent() != &bb || isa<PHINode>(u))
+                    {
+                        esc.push_back(&i);
+                        break;
+                    }
+            }
+        }
+        for (Instruction *i : esc)
+            DemoteRegToStack(*i, false, &*e0->getFirstInsertionPt());
+        SmallVector<PHINode *, 16> phis;
+        for (BasicBlock &bb : f)
+            for (PHINode &p : bb.phis())
+                phis.push_back(&p);
+        for (PHINode *p : phis)
+            DemotePHIToStack(p, &*e0->getFirstInsertionPt());
+    }
+
+    // the frame: every local variable but the function-level ones, at its offset
+    SmallVector<AllocaInst *, 32> locals;
+    for (Instruction &i : instructions(f))
+        if (auto *ai = dyn_cast<AllocaInst>(&i); ai && !fnLevel.count(ai))
+            locals.push_back(ai); // a variable size fails below
+    uint64_t off = 0, maxAlign = 16;
+    std::vector<uint64_t> offs;
+    for (AllocaInst *ai : locals)
+    {
+        auto sz = ai->getAllocationSize(dl);
+        if (!sz)
+            fail("recursive function " + f.getName() + " has a variable-sized local");
+        uint64_t al = std::max<uint64_t>(ai->getAlign().value(), dl.getABITypeAlign(ai->getAllocatedType()).value());
+        maxAlign = std::max(maxAlign, al);
+        off = alignTo(off, al);
+        offs.push_back(off);
+        off += sz->getFixedValue();
+    }
+    uint64_t frameSize = std::max<uint64_t>(alignTo(off, maxAlign), maxAlign);
+    uint64_t depth = std::max<uint64_t>(recursionStackBytes() / frameSize, 2);
+    full->setOperand(1, ConstantInt::get(i32, depth));
+    if (getenv("ZLUDA_AIR_DEBUG_RECURSION"))
+        errs() << "recursion: " << f.getName() << ": frame " << frameSize << " bytes, depth " << depth << "\n";
+    IRBuilder<> fb(e0, e0->getFirstInsertionPt());
+    auto *frames = fb.CreateAlloca(ArrayType::get(i8, depth * frameSize), las, nullptr, "rec.frames");
+    frames->setAlignment(Align(maxAlign));
+    for (size_t n = 0; n < locals.size(); n++)
+    {
+        AllocaInst *ai = locals[n];
+        SmallVector<Use *, 16> uses;
+        for (Use &u : ai->uses())
+            uses.push_back(&u);
+        for (Use *u : uses)
+        {
+            auto *user = cast<Instruction>(u->getUser());
+            IRBuilder<> ub(user);
+            Value *s = ub.CreateZExt(ub.CreateLoad(i32, sp), i64);
+            Value *p = ub.CreateGEP(i8, frames, ub.CreateAdd(ub.CreateMul(s, ub.getInt64(frameSize)), ub.getInt64(offs[n])));
+            u->set(p);
+        }
+        ai->eraseFromParent();
+    }
+}
+
+// direct calls between the module's definitions: the functions on a cycle, by strongly connected component
+static std::vector<std::vector<Function *>> recursiveComponents(Module &m)
+{
+    std::map<Function *, std::vector<Function *>> callees;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *cb = dyn_cast<CallBase>(&i))
+                if (Function *g = cb->getCalledFunction(); g && !g->isDeclaration())
+                    callees[&f].push_back(g);
+    std::map<Function *, int> index, low;
+    std::set<Function *> onStack;
+    std::vector<Function *> stack;
+    std::vector<std::vector<Function *>> out;
+    int counter = 0;
+    std::function<void(Function *)> visit = [&](Function *f) {
+        index[f] = low[f] = counter++;
+        stack.push_back(f);
+        onStack.insert(f);
+        for (Function *g : callees[f])
+        {
+            if (!index.count(g))
+            {
+                visit(g);
+                low[f] = std::min(low[f], low[g]);
+            }
+            else if (onStack.count(g))
+                low[f] = std::min(low[f], index[g]);
+        }
+        if (low[f] == index[f])
+        {
+            std::vector<Function *> comp;
+            Function *g;
+            do
+            {
+                g = stack.back();
+                stack.pop_back();
+                onStack.erase(g);
+                comp.push_back(g);
+            } while (g != f);
+            bool self = std::find(callees[f].begin(), callees[f].end(), f) != callees[f].end();
+            if (comp.size() > 1 || self)
+                out.push_back(comp);
+        }
+    };
+    for (Function &f : m)
+        if (!f.isDeclaration() && !index.count(&f))
+            visit(&f);
+    return out;
+}
+
+static void eliminateRecursion(Module &m)
+{
+    for (int round = 0; round < 32; round++)
+    {
+        auto comps = recursiveComponents(m);
+        if (comps.empty())
+            return;
+        for (auto &comp : comps)
+        {
+            // the member the others' cycles go through: the one with the most callers in the component
+            std::set<Function *> members(comp.begin(), comp.end());
+            Function *root = comp.back();
+            for (int k = 0; k < 64; k++)
+            {
+                SmallVector<CallBase *, 8> other;
+                for (Instruction &i : instructions(*root))
+                    if (auto *cb = dyn_cast<CallBase>(&i))
+                        if (Function *g = cb->getCalledFunction(); g && g != root && members.count(g))
+                            other.push_back(cb);
+                if (other.empty())
+                    break;
+                for (CallBase *cb : other)
+                {
+                    InlineFunctionInfo ifi;
+                    if (!InlineFunction(*cb, ifi).isSuccess())
+                        fail("mutually recursive function " + cb->getCalledFunction()->getName() +
+                             " could not be inlined into " + root->getName());
+                }
+            }
+            selfRecursionToLoop(*root);
+        }
+    }
+    fail("recursion could not be turned into a loop");
+}
+
 // CUDA's device faults (src/cuda.rs, sticky context errors): a `trap` (llvm.trap; the AGX trap instruction does
 // nothing, ptx-re-blockers B21) and a failed device assert (__assertfail) record themselves in the module variable
 // __zluda_fault ([8 x i32]: 0 flags, bit 0 trap, bit 1 assert; 1 line; 2-3 message, 4-5 file, 6-7 function, as
@@ -4649,7 +4974,7 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     resolveGenericWindows(m);
     for (Function &f : m)
         if (!f.isDeclaration() && f.getCallingConv() != CallingConv::AMDGPU_KERNEL && !f.use_empty())
-            fail("function could not be inlined into its kernel (recursion is not supported): " + f.getName());
+            fail("function could not be inlined into its kernel: " + f.getName());
     if (getenv("ZLUDA_AIR_DEBUG_RESOLVED"))
         m.print(errs(), nullptr);
     for (Function &f : m)
@@ -4931,6 +5256,7 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
         main->setTargetTriple(mainTriple);
         lap("link-impl");
         adaptHelperCalls(*main);
+        eliminateRecursion(*main);
         faultReporting(*main);
         if (g_fp_fast)
             fastFPHelpers(*main);

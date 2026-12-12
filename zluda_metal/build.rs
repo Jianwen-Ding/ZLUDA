@@ -116,7 +116,7 @@ fn main() {
     // 3. The CUDA libraries' device code (src/mlirlib.rs): each library's generator (LIB/gen_kernels.py) writes MLIR
     //    in the GPU dialect, compiled by the LLVM fork's MLIR (GPU -> AIR -> AGX object, mlir/build.sh). Without
     //    mlir-opt (ZLUDA_MLIR_OPT, or a sibling llvm-project build) the checked-in LIB/zluda_LIB.agx.o is used.
-    for lib in ["blas", "fft", "rand", "sparse"] {
+    for lib in ["blas", "fft", "rand", "sparse", "solver"] {
         build_mlir_lib(&out, lib);
     }
 }
@@ -132,6 +132,26 @@ fn build_mlir_lib(out: &std::path::Path, lib: &str) {
         PathBuf::from("../../llvm-project/build/bin/mlir-opt")
     });
     if mlir_opt.exists() {
+        // the generated MLIR and mlir-opt's identity: an unchanged library is not compiled again
+        let key = Command::new("python3")
+            .arg(format!("{lib}/gen_kernels.py"))
+            .env("PYTHONPATH", "mlir")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let meta = std::fs::metadata(&mlir_opt).ok();
+                let stamp = meta.map(|m| format!("{} {:?}", m.len(), m.modified().ok())).unwrap_or_default();
+                let mut k = format!("{} {stamp}\n", mlir_opt.display()).into_bytes();
+                k.extend(o.stdout);
+                k
+            });
+        let key_file = out.join(format!("zluda_{lib}.key"));
+        if let Some(k) = &key {
+            if dst.exists() && std::fs::read(&key_file).ok().as_ref() == Some(k) {
+                return;
+            }
+        }
         let status = Command::new("sh")
             .arg("mlir/build.sh")
             .arg(format!("{lib}/gen_kernels.py"))
@@ -140,6 +160,9 @@ fn build_mlir_lib(out: &std::path::Path, lib: &str) {
             .status()
             .expect("failed to run mlir/build.sh");
         if status.success() {
+            if let Some(k) = key {
+                let _ = std::fs::write(&key_file, k);
+            }
             return;
         }
         println!("cargo:warning=mlir/build.sh failed for {lib}: using the checked-in {checked_in}");

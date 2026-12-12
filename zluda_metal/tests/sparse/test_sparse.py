@@ -139,9 +139,9 @@ def opmat(a, op):
     return a.conj().T
 
 
-def spmv_case(s, fmt, vt, it, base, op, m, n, alpha=1.5, beta=-0.5, nan_y=False):
+def spmv_case(s, fmt, vt, it, base, op, m, n, alpha=1.5, beta=-0.5, nan_y=False, density=0.2, a=None):
     dt = DT[vt]
-    a = rmat(m, n, 0.2, dt)
+    a = rmat(m, n, density, dt) if a is None else a.astype(dt)
     rows, cols = (m, n) if op == OPN else (n, m)
     x = rvec(cols, dt)
     y = rvec(rows, dt)
@@ -216,9 +216,9 @@ def spmv_device_pointers(s):
     assert rel(got, 3.0 * (a @ x) + y) < 2e-5
 
 
-def spmm_case(s, fmt, vt, opa, opb, order_b, order_c, m, k, n, it=I32, base=0):
+def spmm_case(s, fmt, vt, opa, opb, order_b, order_c, m, k, n, it=I32, base=0, density=0.25):
     dt = DT[vt]
-    a = rmat(m, k, 0.25, dt) if opa == OPN else rmat(k, m, 0.25, dt)
+    a = rmat(m, k, density, dt) if opa == OPN else rmat(k, m, density, dt)
     bshape = (k, n) if opb == OPN else (n, k)
     b = rvec(bshape, dt)
     c = rvec((m, n), dt)
@@ -402,6 +402,28 @@ def conversions(s):
 
 
 @case
+def transpose_sizes(s):
+    """Csr2cscEx2 counts and scans the column pointers: column counts around the scan's SIMD-group (32) and block
+    (1024) sizes, an empty matrix and one dense column"""
+    for m, n, d in ((5, 1, 0.5), (7, 31, 0.3), (7, 32, 0.3), (7, 33, 0.3), (3, 1023, 0.2), (3, 1024, 0.2),
+                    (3, 1025, 0.2), (4, 2049, 0.1), (2, 5000, 0.05), (6, 40, 0.0), (300, 3, 1.0)):
+        a = rmat(m, n, d, np.float32)
+        nnz = a.nnz
+        pp = s.dev(a.indptr.astype(np.int32))
+        pi = s.dev(a.indices.astype(np.int32) if nnz else np.zeros(1, np.int32))
+        pv = s.dev(a.data if nnz else np.zeros(1, np.float32))
+        k = max(nnz, 1)
+        cv, cp, ci = s.dev(np.zeros(k, np.float32)), s.dev(np.zeros(n + 1, np.int32)), s.dev(np.zeros(k, np.int32))
+        s.ok(s.l.cusparseCsr2cscEx2(s.h, m, n, nnz, pv, pp, pi, cv, cp, ci, R32F, 1, 0, 1, None), "csr2csc %dx%d" % (m, n))
+        csc = a.tocsc()
+        csc.sort_indices()
+        assert np.array_equal(s.get(cp, np.int32, n + 1), csc.indptr), (m, n)
+        if nnz:
+            assert np.array_equal(s.get(ci, np.int32, nnz), csc.indices), (m, n)
+            assert np.array_equal(s.get(cv, np.float32, nnz), csc.data), (m, n)
+
+
+@case
 def errors(s):
     d = c_void_p()
     assert s.l.cusparseCreateDnMat(ctypes.byref(d), 10, 10, 5, 0, R32F, COL) == 3  # ld < rows
@@ -420,6 +442,47 @@ def errors(s):
     s.ok(s.l.cusparseGetVersion(s.h, ctypes.byref(v)), "version")
     s.l.cusparseGetErrorName.restype = ctypes.c_char_p
     assert s.l.cusparseGetErrorName(3) == b"CUSPARSE_STATUS_INVALID_VALUE"
+
+
+@case
+def degenerate_shapes(s):
+    """empty matrices, no entries, one row / column, a dense row (longer than a SIMD group's sweep)"""
+    for fmt in ("csr", "csc", "coo"):
+        for (m, n) in ((1, 1), (1, 50), (50, 1), (7, 9)):
+            spmv_case(s, fmt, R32F, I32, 0, OPN, m, n, density=0.0)
+            spmv_case(s, fmt, R32F, I32, 0, OPT, m, n, density=1.0)
+    heavy = sp.lil_matrix((40, 3000))
+    heavy[5, :] = rng.standard_normal(3000)
+    heavy[30, ::7] = rng.standard_normal(len(range(0, 3000, 7)))
+    heavy = heavy.tocsr()
+    for op in (OPN, OPT):
+        for fmt in ("csr", "coo"):
+            spmv_case(s, fmt, R64F, I32, 0, op, 40, 3000, a=heavy)
+    spmm_case(s, "csr", R32F, OPN, OPN, COL, COL, 9, 11, 3, density=0.0)
+    spmm_case(s, "coo", R32F, OPN, OPN, COL, ROW, 1, 40, 2, density=1.0)
+
+
+@case
+def random_sweep(s):
+    """seeded random formats, types, index widths, bases, ops, shapes and densities"""
+    r = np.random.default_rng(13)
+    vts = (R32F, R64F, C32F, C64F)
+    for _ in range(24):
+        fmt = ("csr", "csc", "coo")[int(r.integers(0, 3))]
+        vt = vts[int(r.integers(0, 4))]
+        op = int(r.integers(0, 3)) if vt in (C32F, C64F) else int(r.integers(0, 2))
+        m, n = int(r.integers(1, 120)), int(r.integers(1, 120))
+        dens = float(r.choice([0.0, 0.01, 0.1, 0.5]))
+        beta = float(r.choice([0.0, 1.0, -0.25]))
+        spmv_case(s, fmt, vt, (I32, I64)[int(r.integers(0, 2))], int(r.integers(0, 2)), op, m, n, beta=beta,
+                  density=dens)
+    for _ in range(10):
+        fmt = ("csr", "csc", "coo")[int(r.integers(0, 3))]
+        vt = vts[int(r.integers(0, 4))]
+        ops = (OPN, OPT, OPC) if vt in (C32F, C64F) else (OPN, OPT)
+        spmm_case(s, fmt, vt, ops[int(r.integers(0, len(ops)))], ops[int(r.integers(0, len(ops)))],
+                  (COL, ROW)[int(r.integers(0, 2))], (COL, ROW)[int(r.integers(0, 2))], int(r.integers(1, 40)),
+                  int(r.integers(1, 40)), int(r.integers(1, 9)), density=float(r.choice([0.0, 0.05, 0.3])))
 
 
 def main():

@@ -245,6 +245,25 @@ def attributes_and_errors(s):
     l.cublasLtMatmulDescDestroy(desc)
 
 
+@case
+def random_sweep(s):
+    """seeded random shapes (1 to 70, crossing the GEMM tiles), types, transposes, orders, batches, scalars and
+    epilogues"""
+    r = np.random.default_rng(17)
+    combos = ((R32F, R32F, COMPUTE_32F), (R64F, R64F, COMPUTE_64F), (R16F, R16F, COMPUTE_32F),
+              (R16BF, R16BF, COMPUTE_32F), (R16F, R32F, COMPUTE_32F))
+    for _ in range(20):
+        ab, cd, comp = combos[int(r.integers(0, len(combos)))]
+        m, n, k = (int(r.integers(1, 70)) for _ in range(3))
+        orders = tuple(bool(r.integers(0, 2)) for _ in range(3))
+        orders = orders + (orders[2],)
+        batch = int(r.integers(1, 4))
+        epi = ("default", "relu", "bias", "gelu_bias")[int(r.integers(0, 4))]
+        matmul(s, m, n, k, ab, cd, comp, ta=int(r.integers(0, 2)), tb=int(r.integers(0, 2)), orders=orders,
+               batch=batch, bcast_a=batch > 1 and bool(r.integers(0, 2)), alpha=float(r.choice([1.0, -0.5, 2.0])),
+               beta=float(r.choice([0.0, 1.0, 0.25])), same_cd=bool(r.integers(0, 2)), epi=epi)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))

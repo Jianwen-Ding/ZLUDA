@@ -454,6 +454,36 @@ for dt in (np.float32, np.float64):
                             e = max(e, rel(b.get(px, x0), want))
                     return e, tol(dt, n)
 
+                @case
+                def trsv_trsm_small(b, dt=dt, uplo=uplo, trans=trans, diag=diag):
+                    """systems of at most 32 unknowns (solved in registers): trsv with both increment signs,
+                    trsm from the left"""
+                    e, worst = 0.0, 1
+                    for n in (1, 5, 31, 32):
+                        lda = n + 2
+                        A, Am = colmajor(n, n, lda, dt)
+                        A *= dt(2.0 / n)
+                        for i in range(n):
+                            A[i, i] += 1
+                        Am = A.astype(np.float64)[:n, :n].T
+                        op = tri_of(Am, uplo, diag)
+                        op = op if trans == N else op.T
+                        pa, _ = b.dev(A)
+                        for inc in (1, -2):
+                            x, ix, xv = vec(n, inc, dt)
+                            px, x0 = b.dev(x)
+                            b.call("cublas%strsv_v2" % P(dt), b.h, uplo, trans, diag, n, c_void_p(pa), lda, c_void_p(px), inc)
+                            want = x0.astype(np.float64).copy()
+                            want[ix] = np.linalg.solve(op, xv)
+                            e = max(e, rel(b.get(px, x0), want))
+                        B, Bm = colmajor(n, 9, n + 1, dt)
+                        pb, b0 = b.dev(B)
+                        b.call("cublas%strsm_v2" % P(dt), b.h, LEFT, uplo, trans, diag, n, 9, ptr(0.5, ctype(dt))[0],
+                               c_void_p(pa), lda, c_void_p(pb), n + 1)
+                        e = max(e, rel(b.get(pb, b0).astype(np.float64)[:9, :n].T, np.linalg.solve(op, 0.5 * Bm)))
+                        worst = max(worst, n)
+                    return e, tol(dt, worst) * 4
+
     for trans, m, n, kl, ku in ((N, 50, 40, 3, 6), (T, 37, 64, 0, 2)):
         @case
         def gbmv(b, dt=dt, trans=trans, m=m, n=n, kl=kl, ku=ku):

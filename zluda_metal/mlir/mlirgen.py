@@ -237,6 +237,11 @@ class Kernel:
     def if_(self, cond, results=()):
         return _If(self, cond, results)
 
+    def while_(self, carried):
+        """with k.while_([v0, ...]) as w: (w.args: the values at the test) c = ...; w.do(c) (w.args: the values
+        in the body) ...; k.yield_(new values); afterwards w.results are the values when c was false"""
+        return _While(self, carried)
+
     def yield_(self, *vs):
         if vs:
             self.emit("scf.yield %s : %s" % (", ".join("%" + v for v in vs), ", ".join(self.ty(v) for v in vs)))
@@ -293,6 +298,51 @@ class _For:
         k.ind -= 1
         k.emit("}")
         k._last_for = self
+        return False
+
+
+class _While:
+    def __init__(self, k, carried):
+        self.k, self.carried = k, list(carried)
+
+    def _fresh_args(self, base):
+        k = self.k
+        args = [k.fresh(base) for _ in self.carried]
+        for a, c in zip(args, self.carried):
+            k.types[a] = k.ty(c)
+        return args
+
+    def __enter__(self):
+        k = self.k
+        tys = ", ".join(k.ty(c) for c in self.carried)
+        base = k.fresh("w")
+        self.results = ["%s#%d" % (base, j) for j in range(len(self.carried))]
+        for r, c in zip(self.results, self.carried):
+            k.types[r] = k.ty(c)
+        self.args = self._fresh_args("wa")
+        k.emit("%%%s:%d = scf.while (%s) : (%s) -> (%s) {" % (
+            base, len(self.carried), ", ".join("%%%s = %%%s" % (a, c) for a, c in zip(self.args, self.carried)),
+            tys, tys))
+        k.ind += 1
+        return self
+
+    def do(self, cond):
+        k = self.k
+        tys = ", ".join(k.ty(c) for c in self.carried)
+        k.emit("scf.condition(%%%s) %s : %s" % (cond, ", ".join("%" + a for a in self.args), tys))
+        k.ind -= 1
+        self.args = self._fresh_args("wb")
+        k.emit("} do {")
+        k.emit("^bb0(%s):" % ", ".join("%%%s: %s" % (a, k.ty(c)) for a, c in zip(self.args, self.carried)))
+        k.ind += 1
+        return self.args
+
+    def __exit__(self, *exc):
+        if exc[0]:
+            return False
+        k = self.k
+        k.ind -= 1
+        k.emit("}")
         return False
 
 

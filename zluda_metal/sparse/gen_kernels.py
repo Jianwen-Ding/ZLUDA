@@ -249,27 +249,47 @@ def count(it):
     return k.text()
 
 
+def simd_scan(k, v, lane):
+    """the inclusive prefix sum of v (i32) over the SIMD-group's lanes, by shuffles up"""
+    for off in (1, 2, 4, 8, 16):
+        r = k.fresh("sh")
+        k.emit("%%%s, %%%s_ok = gpu.shuffle up %%%s, %%%s, %%%s : i32" % (
+            r, r, v, k.const(off, "i32"), k.const(32, "i32")))
+        k.types[r] = "i32"
+        v = k.select(k.cmpi("uge", lane, off), k.add(v, r), v)
+    return v
+
+
 def scan():
-    """exclusive prefix sum of a[0..n) in place, a[n] = the total; one block of 1024 threads"""
-    k = Kernel("scan", [("n", "i32"), ("a", buf("i32"))], workgroup=[("part", "memref<1024xi32, 3>")])
+    """exclusive prefix sum of a[0..n) in place, a[n] = the total; one block of 1024 threads: each sums its chunk,
+    the chunk sums are scanned by SIMD-group shuffles and then across the 32 SIMD-groups"""
+    k = Kernel("scan", [("n", "i32"), ("a", buf("i32"))], workgroup=[("gs", "memref<32xi32, 3>")])
     k.ids()
     tid = k.from_index(k.tid)
+    lane = k.remu(tid, 32)
+    grp = k.divu(tid, 32)
     chunk = k.divu(k.add("n", 1023), 1024)
     lo = k.minu(k.mul(tid, chunk), "n")
     hi = k.minu(k.add(lo, chunk), "n")
     with k.for_(lo, hi, 1, [k.const(0, "i32")]) as (i, (s,)):
         k.yield_(k.add(s, k.load("a", i)))
-    k.store(k._last_for.results[0], "part", k.tid)
-    k.barrier()
-    with k.if_(k.cmpi("eq", tid, 0)):
-        with k.for_(0, 1024, 1, [k.const(0, "i32")]) as (i, (s,)):
-            pv = k.load("part", i)
-            k.store(s, "part", i)
-            k.yield_(k.add(s, pv))
-        k.store(k._last_for.results[0], "a", "n")
+    own = k._last_for.results[0]
+    inc = simd_scan(k, own, lane)
+    with k.if_(k.cmpi("eq", lane, 31)):
+        k.store(inc, "gs", grp)
         k.yield_()
     k.barrier()
-    with k.for_(lo, hi, 1, [k.load("part", k.tid)]) as (i, (s,)):
+    with k.if_(k.cmpi("eq", grp, 0)):
+        gv = k.load("gs", lane)
+        gi = simd_scan(k, gv, lane)
+        k.store(k.sub(gi, gv), "gs", lane)
+        with k.if_(k.cmpi("eq", lane, 31)):
+            k.store(gi, "a", "n")
+            k.yield_()
+        k.yield_()
+    k.barrier()
+    start = k.add(k.load("gs", grp), k.sub(inc, own))
+    with k.for_(lo, hi, 1, [start]) as (i, (s,)):
         av = k.load("a", i)
         k.store(s, "a", i)
         k.yield_(k.add(s, av))

@@ -317,6 +317,78 @@ def errors(f):
     assert v.value >= 10000
 
 
+@case
+def smem_limits(f):
+    """lengths around the one-launch (threadgroup memory) limits: 2048 (single), 1024 (double)"""
+    for n in (512, 2048, 2187, 2400, 4096):
+        c2c(f, [n], 2, False, FWD)
+    for n in (1024, 2048):
+        c2c(f, [n], 1, True, INV)
+    # Bluestein whose power-of-two convolution fits (m = 2048 for n = 1009) and one whose does not
+    c2c(f, [1009], 1, False, FWD)
+    c2c(f, [1031], 1, True, FWD)
+
+
+@case
+def in_place_stage_counts(f):
+    # one pass (16), one launch in threadgroup memory (256), several passes (8192), Bluestein (17), 2-D (16 x 256)
+    for dims in ([16], [256], [8192], [17], [16, 256]):
+        c2c(f, dims, 2, False, FWD, in_place=True)
+
+
+@case
+def input_preserved(f):
+    """an out-of-place C2C / Z2Z transform leaves its input as it was"""
+    for n, double in ((256, False), (8192, False), (97, False), (64, True)):
+        x = crand((3, n), double)
+        h = f.plan([n], Z2Z if double else C2C, 3)
+        pi, po = f.dev(x), f.dev(np.zeros_like(x))
+        ex = f.l.cufftExecZ2Z if double else f.l.cufftExecC2C
+        f.ok(ex(h, pi, po, FWD), "exec")
+        assert np.array_equal(f.get(pi, x.dtype, x.size).reshape(x.shape), x), "input of length %d changed" % n
+        f.destroy(h)
+
+
+@case
+def round_trip(f):
+    """inverse(forward(x)) = n x, in place, single and double"""
+    for n, double in ((1000, False), (2048, False), (17 * 19, False), (512, True)):
+        x = crand((2, n), double)
+        h = f.plan([n], Z2Z if double else C2C, 2)
+        p = f.dev(x)
+        ex = f.l.cufftExecZ2Z if double else f.l.cufftExecC2C
+        f.ok(ex(h, p, p, FWD), "forward")
+        f.ok(ex(h, p, p, INV), "inverse")
+        e = rel(f.get(p, x.dtype, x.size).reshape(x.shape) / n, x)
+        assert e < tol(double, n) * 2, "length %d: relative error %g" % (n, e)
+        f.destroy(h)
+
+
+@case
+def multi_axis_smem(f):
+    """non-last axes in threadgroup memory (inner > 1)"""
+    c2c(f, [64, 48], 1, False, FWD)
+    c2c(f, [16, 32, 8], 2, False, INV)
+    c2c(f, [32, 32], 1, True, FWD)
+    r2c(f, [48, 64], 1, False)
+    c2r(f, [64, 30], 1, False)
+
+
+@case
+def random_sweep(f):
+    """random lengths (1 to 3000), batches, directions, precisions and placements (seeded)"""
+    r = np.random.default_rng(11)
+    for _ in range(24):
+        n = int(r.integers(1, 3000))
+        double = bool(r.integers(0, 4) == 0)
+        c2c(f, [n], int(r.integers(1, 4)), double, FWD if r.integers(0, 2) else INV, in_place=bool(r.integers(0, 2)))
+    for _ in range(8):
+        dims = [int(r.integers(1, 40)) for _ in range(int(r.integers(2, 4)))]
+        c2c(f, dims, 1, False, FWD)
+        r2c(f, dims, 1, False)
+        c2r(f, dims, 1, False)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--lib", default=os.path.join(HERE, "..", "..", "target", "release", "libzluda_metal.so"))

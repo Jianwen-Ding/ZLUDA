@@ -368,7 +368,8 @@ unsafe fn normal(g: curandGenerator_t, out: *mut c_void, n: usize, mean: f64, st
     if n % 2 != 0 {
         return Err(CURAND_STATUS_LENGTH_NOT_MULTIPLE);
     }
-    pseudo(g, out, n, size, &format!("prng_normal_{t}"), if double { 4 } else { 2 }, vec![m, s, i32a(log as i32)])
+    // a Box-Muller pair of elements takes two words per f32 uniform pair, four for f64: one or two per element
+    pseudo(g, out, n, size, &format!("prng_normal_{t}"), if double { 2 } else { 1 }, vec![m, s, i32a(log as i32)])
 }
 
 entry! {

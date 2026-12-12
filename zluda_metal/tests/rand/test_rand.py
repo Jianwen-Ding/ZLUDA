@@ -69,14 +69,16 @@ class Rand:
         return np.frombuffer(self.cu.read(p, n * np.dtype(dtype).itemsize), dtype=dtype).copy()
 
 
-def moments(x, mean, var, what):
+def moments(x, mean, var, what, mu4=None):
+    """mu4: the fourth central moment, when the tails are heavier than a normal's (3 var^2)"""
     n = len(x)
     m = float(np.mean(x))
     v = float(np.var(x))
     se = math.sqrt(var / n)
     assert abs(m - mean) < 6 * se + 1e-12, "%s: mean %g, expected %g (se %g)" % (what, m, mean, se)
-    # the variance's standard error, for a distribution with finite fourth moment (roughly var * sqrt(2 / n) * k)
-    assert abs(v - var) < 8 * var * math.sqrt(2.0 / n) + 1e-12, "%s: variance %g, expected %g" % (what, v, var)
+    # the sample variance's standard error is sqrt((mu4 - var^2) / n)
+    vse = math.sqrt(((3 * var * var) if mu4 is None else mu4) - var * var) / math.sqrt(n)
+    assert abs(v - var) < 6 * vse + 1e-12, "%s: variance %g, expected %g (se %g)" % (what, v, var, vse)
 
 
 def chi2_uniform(x, bins=64):
@@ -162,7 +164,7 @@ def poisson(r):
     g = r.gen(PSEUDO["xorwow"], 77)
     for lam in (0.3, 4.0, 11.5, 12.0, 30.0, 1000.0, 1e5):
         x = r.run(g, "curandGeneratePoisson", np.uint32, 1 << 14, c_double(lam)).astype(np.float64)
-        moments(x, lam, lam, "poisson %g" % lam)
+        moments(x, lam, lam, "poisson %g" % lam, mu4=lam * (1 + 3 * lam))
         if lam < 20:
             # the frequency of 0 against exp(-lambda)
             p0 = math.exp(-lam)
@@ -245,6 +247,66 @@ def errors(r):
     r.ok(r.l.curandGetVersion(ctypes.byref(v)), "version")
     assert v.value >= 10000
     r.l.curandDestroyGenerator(g)
+
+
+@case
+def stream_continuation_all_kinds(r):
+    """every distribution continues its stream across calls (one call of a + b = calls of a and b), including
+    odd counts (normals come in Box-Muller pairs; cuRAND needs an even count for them) and 64-bit values"""
+    cases = (("curandGenerateUniform", np.float32, ()), ("curandGenerateUniformDouble", np.float64, ()),
+             ("curandGenerateNormal", np.float32, (c_float(0.0), c_float(1.0))),
+             ("curandGenerateNormalDouble", np.float64, (c_double(1.0), c_double(2.0))),
+             ("curandGenerateLogNormal", np.float32, (c_float(0.0), c_float(0.5))),
+             ("curandGeneratePoisson", np.uint32, (c_double(30.0),)))
+    for fn, dt, extra in cases:
+        even = fn.startswith(("curandGenerateNormal", "curandGenerateLogNormal"))
+        a, b = (300, 500) if even else (301, 499)
+        g = r.gen(PSEUDO["philox"], 77)
+        whole = r.run(g, fn, dt, a + b, *extra)
+        g2 = r.gen(PSEUDO["philox"], 77)
+        parts = np.concatenate([r.run(g2, fn, dt, a, *extra), r.run(g2, fn, dt, b, *extra)])
+        assert np.array_equal(whole, parts), "%s does not continue its stream" % fn
+        r.l.curandDestroyGenerator(g)
+        r.l.curandDestroyGenerator(g2)
+
+
+@case
+def poisson_lambdas(r):
+    """the mean and variance at both sides of the method switch (inversion below 12, PTRS above), tiny and large
+    lambdas, and the probabilities of 0 and 1 for a small lambda"""
+    g = r.gen(PSEUDO["philox"], 3)
+    for lam in (1e-3, 0.5, 11.9, 12.0, 12.1, 250.0, 1e5):
+        x = r.run(g, "curandGeneratePoisson", np.uint32, 1 << 15, c_double(lam)).astype(np.float64)
+        moments(x, lam, lam, "poisson %g" % lam, mu4=lam * (1 + 3 * lam))
+    x = r.run(g, "curandGeneratePoisson", np.uint32, 1 << 15, c_double(0.7))
+    for kk in (0, 1, 2):
+        want = math.exp(-0.7) * 0.7 ** kk / math.factorial(kk)
+        got = float(np.mean(x == kk))
+        assert abs(got - want) < 5 * math.sqrt(want * (1 - want) / len(x)), "P(%d) = %g, expected %g" % (kk, got, want)
+    r.l.curandDestroyGenerator(g)
+
+
+@case
+def sobol_offset_and_dims(r):
+    """a quasi-random offset skips points of every dimension; normals from Sobol points are the quantiles"""
+    for ty in (SOBOL32, SCRAMBLED_SOBOL32):
+        dims = 3
+        g = r.gen(ty)
+        r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g, dims), "dims")
+        whole = r.run(g, "curandGenerateUniform", np.float32, 64 * dims).reshape(dims, 64)
+        g2 = r.gen(ty)
+        r.ok(r.l.curandSetQuasiRandomGeneratorDimensions(g2, dims), "dims")
+        r.ok(r.l.curandSetGeneratorOffset(g2, 16), "offset")
+        tail = r.run(g2, "curandGenerateUniform", np.float32, 48 * dims).reshape(dims, 48)
+        assert np.array_equal(tail, whole[:, 16:]), "offset of %d" % ty
+        r.l.curandDestroyGenerator(g)
+        r.l.curandDestroyGenerator(g2)
+    import scipy.stats
+    g = r.gen(SOBOL32)
+    u = r.run(g, "curandGenerateUniformDouble", np.float64, 256)
+    g2 = r.gen(SOBOL32)
+    z = r.run(g2, "curandGenerateNormalDouble", np.float64, 256, c_double(0.0), c_double(1.0))
+    assert np.allclose(z, scipy.stats.norm.ppf(u), atol=1e-9), "normals are not the quantiles of the points"
 
 
 def main():

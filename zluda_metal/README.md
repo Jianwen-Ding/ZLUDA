@@ -29,7 +29,7 @@ Everything is built and tested with clang.
 | `cpp/metal_backend.cpp` | metal-cpp runtime: buffers, libraries, pipelines, dispatch |
 | `src/cuda.rs`, `src/cuda/*.rs` | CUDA driver API exported from `libzluda_metal.so`/`.dylib` (use it as `libcuda.so.1`); see [The CUDA driver API](#the-cuda-driver-api) |
 | `src/blas.rs`, `src/blaslt.rs`, `src/fft.rs`, `src/rand.rs`, `src/sparse.rs`, `src/solver.rs`, `src/nvml.rs` | cuBLAS, cuBLASLt, cuFFT, cuRAND, cuSPARSE, cuSOLVER and NVML; see [cuBLAS](#cublas-srcblasrs) and [The other CUDA libraries](#the-other-cuda-libraries) |
-| `mlir/`, `{blas,fft,rand,sparse}/gen_kernels.py` | the libraries' device code: MLIR GPU dialect generators and the MLIR -> AIR -> AGX build |
+| `mlir/`, `{blas,fft,rand,sparse,solver}/gen_kernels.py` | the libraries' device code: MLIR GPU dialect generators and the MLIR -> AIR -> AGX build |
 | `linux_shim/` | Linux test harness: an objc-compatible runtime + Foundation subset and a software `MTLDevice` that JIT-executes AIR, so the real metal-cpp code path runs on Linux |
 | `tests/` | cargo tests and the clang-only end-to-end suite |
 
@@ -223,7 +223,9 @@ onto the kernels:
   serves geam, dgmm and triangle-masked copies) to dense copies for gemv / gemm: symv, sbmv, spmv, gbmv, trmv,
   tbmv, tpmv, symm, trmm; syrk / syr2k / syrkx are GEMMs into a copy of C whose triangle is copied back.
 * trsv / tbsv / tpsv / trsm: one SIMD group per right-hand side (trsm: B's columns, or rows on the right); lane l
-  owns the elements i = l mod 32, the solved unknown is broadcast by a shuffle (no shared memory).
+  owns the elements i = l mod 32, the solved unknown is broadcast by a shuffle (no shared memory). Systems of at
+  most 32 unknowns (the blocked factorizations' trsm) are solved in registers: lane l loads its unknown and its
+  row of the triangle at once, then 32 unrolled steps.
 * complex data is the real type's memory interleaved; products are real fmas with per-operand conjugation.
 
 Predicted times (`ZLUDA_AGX_STATS`, `tests/blas/bench_blas.py`, the simulated M2 Max):
@@ -251,8 +253,9 @@ through links named after them: `libcublasLt.so.12`, `libcufft.so.11`, `libcuran
 `libcusolver.so.11`, `libnvidia-ml.so.1`. They are written from the libraries' documented APIs and published
 algorithms (no NVIDIA header or binary is used), and run on the AGX backend (`ZLUDA_METAL_BACKEND=agx`). Device
 code is MLIR GPU dialect written by each library's `gen_kernels.py` (on `mlir/mlirgen.py`, a small SSA emitter)
-and built like cuBLAS's (`mlir/build.sh`; checked-in objects `{fft,rand,sparse}/zluda_*.agx.o` when there is no
-`mlir-opt`). Calls are synchronous; streams are recorded. `ZLUDA_LIB_TRACE=1` prints why a call failed.
+and built like cuBLAS's (`mlir/build.sh`; checked-in objects `{fft,rand,sparse,solver}/zluda_*.agx.o` when there
+is no `mlir-opt`; `build.rs` compiles a library again only when its generated MLIR or `mlir-opt` changed). Calls
+are synchronous; streams are recorded. `ZLUDA_LIB_TRACE=1` prints why a call failed.
 
 * **cuBLASLt** (`src/blaslt.rs`): `cublasLtMatmul` with its descriptors, layouts, preferences and
   `MatmulAlgoGetHeuristic` (one algorithm), on cuBLAS's GemmEx kernels: f32, f64, f16 and bf16 (f16 / bf16 or f32
@@ -265,32 +268,44 @@ and built like cuBLAS's (`mlir/build.sh`; checked-in objects `{fft,rand,sparse}/
   layouts (`inembed` / `onembed`, strides, distances). Each axis is a chain of Stockham autosort passes of radix 16,
   8, 4, 2, 3, 5, 7, 11 or 13 (a thread per butterfly, twiddles from a table computed in f64 on the host, exact at
   quarter turns); other prime factors use Bluestein's algorithm (a chirp-z convolution by a power-of-two FFT).
+  A contiguous axis of at most 2048 points (f64: 1024) runs all its passes in one launch, a workgroup per
+  transform in threadgroup memory (`ZLUDA_FFT_NO_SMEM=1`: pass by pass). Contiguous C2C data is read and written
+  in place by the first and last pass (no copies); other layouts gather into and scatter out of a work buffer.
   The inverse is conj(F(conj x)) and is unnormalized, as in cuFFT. Real transforms gather to complex, transform
   and scatter the Hermitian half.
 * **cuRAND** host API (`src/rand.rs`, `rand/gen_kernels.py`): generators (device and host), seeds, offsets,
   orderings, `Generate`, `GenerateLongLong`, uniform, normal, log-normal (f32 / f64) and Poisson. Every
   pseudo-random type is our own Philox4x32-10 stream (counter-based, so offsets skip exactly; the streams are
   not NVIDIA's, so values differ from cuRAND's); normals by Box-Muller, Poisson by inversion (lambda < 12) or
-  PTRS. Quasi-random: Sobol 32 / 64 and their scrambled forms, up to 20000 dimensions, with direction numbers
+  PTRS, in f32 (lambda as two f32 words; the acceptance test in a form without cancellation), each element's
+  loop ending when it has its value. Quasi-random: Sobol 32 / 64 and their scrambled forms, up to 20000 dimensions, with direction numbers
   from our own primitive polynomials and initial values; normals from Sobol points by the inverse normal CDF.
 * **cuSPARSE** generic API (`src/sparse.rs`, `sparse/gen_kernels.py`): `SpMV`, `SpMM`, `Axpby`, `Gather`,
   `Scatter`, `SpVV`, `SparseToDense`, `DenseToSparse` (CSR), `Xcoo2csr`, `Xcsr2coo`, `Csr2cscEx2`, and the
   descriptors (CSR, CSC, COO; 32 / 64-bit indices; zero- or one-based; s / d / c / z values; const forms).
   Products run on CSR (a SIMD group per row for SpMV); other formats and transposes are converted on the device
-  by a counting sort (atomic counts, a scan, a fill and a per-row sort).
+  by a counting sort (atomic counts, a scan by SIMD-group shuffles, a fill and a per-row sort).
 * **cuSOLVER** dense (`src/solver.rs`): S / D `getrf getrs potrf potrs potrfBatched potrsBatched geqrf orgqr ormqr
   syevd gesvd`, the 64-bit `cusolverDnX` forms of getrf, getrs, potrf, potrs, geqrf and syevd, and their
-  `bufferSize` queries. LU and Cholesky are blocked right-looking factorizations (32-column panels) on cuBLAS's
-  kernels (iamax / swap / scal / ger in the panel, trsm and gemm / syrk on the trailing matrix); QR is Householder
-  (LAPACK's dlarfg / dlarf / dorg2r) by gemv and ger. syevd (cyclic Jacobi) and gesvd (one-sided Jacobi, m >= n)
-  run in f64 on the host over shared memory. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
+  `bufferSize` queries, and cuBLAS's `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` on
+  them. LU, Cholesky and QR are blocked right-looking factorizations (32-column panels): each panel is one launch
+  of our own kernels (`solver/gen_kernels.py`): LU with partial pivoting and QR with a thread per row of the panel
+  holding the row in registers (up to 1024 rows, f64 512; taller LU panels in device memory, taller QR panels
+  column by column), Cholesky's 32 x 32 diagonal block by one SIMD group; then the row swaps outside the panel and
+  cuBLAS's trsm and gemm / syrk on the trailing matrix. QR applies its panel blocked, as LAPACK's dlarft / dlarfb
+  (V and T from the panel kernel, three gemms). `ZLUDA_SOLVER_HOST_PANELS=1`: the panels column by column on
+  cuBLAS's level-1/2 kernels instead.
+  orgqr / ormqr apply the reflectors one at a time (dorg2r / dorm2r). syevd (cyclic Jacobi) and gesvd (one-sided
+  Jacobi, m >= n) run in f64 on the host over shared memory. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
   64-bit `Xgesvd`.
 * **NVML** (`src/nvml.rs`): init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,
   memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists
   (empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`.
 
 Tests (numpy / scipy references, on the AGX backend): `tests/{blaslt,fft,rand,sparse,solver,nvml}/test_*.py
---lib target/debug/libzluda_metal.so`.
+--lib target/debug/libzluda_metal.so`. `tests/libs/bench_libs.py --lib target/release/libzluda_metal.so [-k
+NAME]` adds up the simulator's predicted time of every launch of a call (`ZLUDA_AGX_STATS`) and names the
+slowest kernels; each case runs in its own process.
 
 ### Device runtime (`src/device_rt.rs`, `ptx/lib/metal_impl/devrt.inc`)
 

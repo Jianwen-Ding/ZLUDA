@@ -753,6 +753,61 @@ def trsv(p, t):
 """.format(p=p, t=t)
 
 
+def trsv32(p, t):
+    """trsv for n <= 32 in registers: lane l holds unknown e(l) (e(l) = l lower, n - 1 - l upper, so the system is
+    lower triangular in lane order) and row e(l) of the matrix, loaded at once; 32 unrolled steps, each a
+    division by the owner and a broadcast (a shuffle). Same arguments and grid as trsv."""
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mlir"))
+    from mlirgen import Kernel, buf
+    k = Kernel("%strsv32" % p, [("n", "i32"), ("a", buf(t)), ("ao", "i32"), ("ars", "i32"), ("acs", "i32"),
+                                ("lower", "i32"), ("unit", "i32"), ("alpha", t), ("x", buf(t)), ("xo", "i32"),
+                                ("xi", "i32"), ("xb", "i32")])
+    k.ids()
+    l = k.from_index(k.tid)
+    bi = k.from_index(k.bid)
+    base = k.add("xo", k.mul(bi, "xb"))
+    lw = k.cmpi("ne", "lower", 0)
+    nm1 = k.sub("n", 1)
+    act = k.cmpi("slt", l, "n")
+    zero, one = k.const(0.0, t), k.const(1.0, t)
+
+    def e(q):
+        return k.select(lw, q, k.sub(nm1, q))
+
+    el = e(l)
+    xa = k.add(base, k.mul(el, "xi"))
+    with k.if_(act, [t, t]) as f:
+        b = k.load("x", xa)
+        d = k.load("a", k.add("ao", k.mul(el, k.add("ars", "acs"))))
+        k.yield_(k.mul("alpha", b), k.select(k.cmpi("ne", "unit", 0), one, k.divf(one, d)))
+        f.else_()
+        k.yield_(zero, one)
+    x, dinv = f.results
+    row = k.add("ao", k.mul(el, "ars"))
+    arow = []
+    for s_ in range(32):
+        cs = k.const(s_, "i32")
+        with k.if_(k.band(act, k.band(k.cmpi("slt", cs, l), k.cmpi("slt", cs, "n"))), [t]) as f:
+            k.yield_(k.load("a", k.add(row, k.mul(e(cs), "acs"))))
+            f.else_()
+            k.yield_(zero)
+        arow.append(f.results[0])
+    c32 = k.const(32, "i32")
+    for s_ in range(32):
+        cs = k.const(s_, "i32")
+        x = k.select(k.cmpi("eq", l, cs), k.mul(x, dinv), x)
+        r = k.fresh("xs")
+        k.emit("%%%s, %%%s_ok = gpu.shuffle idx %%%s, %%%s, %%%s : %s" % (r, r, x, cs, c32, t))
+        k.types[r] = t
+        x = k.select(k.cmpi("sgt", l, cs), k.sub(x, k.mul(arow[s_], r)), x)
+    with k.if_(act):
+        k.store(x, "x", xa)
+        k.yield_()
+    return k.text()
+
+
 def gemv_ybeta(t, ind):
     """y[%iy] = alpha %sum + beta y[%iy] (y not read where beta is 0)"""
     s = """%bz = arith.cmpf oeq, %beta, %zero : {t}
@@ -1350,7 +1405,7 @@ def comb(name, vm, im, vt, it, count, t):
 def main():
     out = [hdr()]
     for p, t in TYPES.items():
-        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, geam, trsv, gemv_n, gemv_t):
+        for f in (axpy, scal, copy_swap, reduce1, amax1, rot, ger, geam, trsv, trsv32, gemv_n, gemv_t):
             out.append(f(p, t))
         out.append(gemm(p + "gemm", t, t, t, t, 2 if t == "f64" else 4))
     for p, t, tile in (("c", "f32", 2), ("z", "f64", 1)):

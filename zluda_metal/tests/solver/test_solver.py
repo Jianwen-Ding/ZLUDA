@@ -226,6 +226,30 @@ def geqrf_orgqr_ormqr(s):
 
 
 @case
+def geqrf_matches_lapack(s):
+    """the packed factor (R and the reflectors) and tau equal LAPACK's geqrf: panels factored in threadgroup memory
+    (a thread per row: up to 1024 rows in f32, 512 in f64) and panels too tall for it, wide matrices, lda padding
+    left alone"""
+    import scipy.linalg.lapack as lp
+    for p, dt, tol in TYPES:
+        for (m, n, pad) in ((5, 3, 0), (64, 64, 3), (100, 70, 0), (70, 100, 2), (250, 80, 0), (530, 40, 1), (33, 1, 0), (1030, 33, 0)):
+            a = s.mat(m, n, dt)
+            lda = m + pad
+            full = np.full((lda, n), 7.0, dt)
+            full[:m] = a
+            pa, tau, inf = s.put(full), s.cu.alloc(bytes(min(m, n) * np.dtype(dt).itemsize)), s.info()
+            s.ok(s.f("cusolverDn%sgeqrf" % p)(s.h, m, n, c_void_p(pa), lda, c_void_p(tau), None, 0, c_void_p(inf)),
+                 "geqrf")
+            assert s.read_info(inf) == 0
+            got = s.get(pa, (lda, n), dt)
+            assert np.all(got[m:] == 7.0), "%sgeqrf %dx%d: lda padding changed" % (p, m, n)
+            qr_ref, tau_ref, _, info = lp.dgeqrf(a.astype(np.float64))
+            assert info == 0
+            close(got[:m].astype(np.float64), qr_ref, tol * 4, "%sgeqrf %dx%d factor" % (p, m, n))
+            close(s.get(tau, (min(m, n),), dt).astype(np.float64), tau_ref, tol, "%sgeqrf %dx%d tau" % (p, m, n))
+
+
+@case
 def syevd(s):
     for p, dt, tol in TYPES:
         for n in (1, 4, 30):
@@ -375,6 +399,109 @@ def cublas_batched(s):
     # an invalid argument: info names it
     assert l.cublasSgetrsBatched(bh, 9, 2, 1, None, 2, None, None, 2, ctypes.byref(hinfo), 1) == 7 and hinfo.value == -2
     l.cublasDestroy_v2(bh)
+
+
+@case
+def getrf_matches_lapack(s):
+    """the pivots equal LAPACK's (scipy.linalg.lu_factor, double precision) and the padding rows of lda > m are
+    left alone; sizes cross the 32-column panels"""
+    import scipy.linalg
+    r = np.random.default_rng(5)
+    # panels of up to 1024 rows (f64: 512) are factored with a thread per row in registers, taller ones in device
+    # memory: (530, 70) and (1050, 64) have both
+    for p, dt, tol, shapes in (("D", np.float64, 1e-10, ((33, 33), (100, 64), (64, 100), (130, 130), (1, 7), (7, 1),
+                                                         (530, 70))),
+                               ("S", np.float32, 2e-4, ((1050, 64), (40, 40)))):
+        for (m, n) in shapes:
+            a = r.standard_normal((m, n)).astype(dt)
+            lda = m + 3
+            store = np.full((lda, n), 777.0, dt)
+            store[:m] = a
+            pa, ipiv, inf = s.put(store), s.cu.alloc(bytes(4 * min(m, n))), s.info()
+            s.ok(s.f("cusolverDn%sgetrf" % p)(s.h, m, n, c_void_p(pa), lda, None, c_void_p(ipiv), c_void_p(inf)),
+                 "getrf")
+            got = s.get(pa, (lda, n), dt)
+            assert np.all(got[m:] == 777.0), "padding rows changed"
+            lu, piv = scipy.linalg.lu_factor(a, check_finite=False)
+            mine = s.get(ipiv, (min(m, n),), np.int32)
+            assert np.array_equal(mine, piv[:min(m, n)] + 1), "%s %dx%d: pivots %s vs LAPACK %s" % (
+                p, m, n, mine[:8], piv[:8] + 1)
+            close(got[:m].astype(np.float64), lu.astype(np.float64), tol, "%s LU factors %dx%d" % (p, m, n))
+
+
+@case
+def getrf_singular_cases(s):
+    for p, dt, _ in TYPES:
+        # a zero column inside the second panel: info names it, the rest is still factored
+        n = 48
+        a = s.mat(n, n, dt)
+        a[:, 40] = 0
+        pa, ipiv, inf = s.put(a), s.cu.alloc(bytes(4 * n)), s.info()
+        s.ok(s.f("cusolverDn%sgetrf" % p)(s.h, n, n, c_void_p(pa), n, None, c_void_p(ipiv), c_void_p(inf)), "getrf")
+        assert s.read_info(inf) == 41, "info %d" % s.read_info(inf)
+        # the zero matrix: info 1, no interchanges
+        z = np.zeros((5, 5), dt)
+        pz = s.put(z)
+        s.ok(s.f("cusolverDn%sgetrf" % p)(s.h, 5, 5, c_void_p(pz), 5, None, c_void_p(ipiv), c_void_p(inf)), "getrf")
+        assert s.read_info(inf) == 1
+        assert list(s.get(ipiv, (5,), np.int32)) == [1, 2, 3, 4, 5]
+        # equal magnitudes: the first one is the pivot
+        o = np.ones((4, 4), dt)
+        o[2, 0] = -1
+        po = s.put(o)
+        s.ok(s.f("cusolverDn%sgetrf" % p)(s.h, 4, 4, c_void_p(po), 4, None, c_void_p(ipiv), c_void_p(inf)), "getrf")
+        assert s.get(ipiv, (1,), np.int32)[0] == 1
+
+
+@case
+def potrf_failures_and_padding(s):
+    for p, dt, tol in TYPES:
+        n = 50
+        a = s.mat(n, n, dt, spd=True)
+        for uplo in (LOWER, UPPER):
+            # not positive definite at order 40 (second panel)
+            b = a.astype(np.float64).copy()
+            b[39, 39] = -1e3
+            pa, inf = s.put(b.astype(dt)), s.info()
+            s.ok(s.f("cusolverDn%spotrf" % p)(s.h, uplo, n, c_void_p(pa), n, None, 0, c_void_p(inf)), "potrf")
+            assert s.read_info(inf) == 40, "info %d" % s.read_info(inf)
+            # lda > n: the padding and the other triangle are left alone
+            lda = n + 2
+            store = np.full((lda, n), 555.0)
+            store[:n] = a
+            pa = s.put(store.astype(dt))
+            s.ok(s.f("cusolverDn%spotrf" % p)(s.h, uplo, n, c_void_p(pa), lda, None, 0, c_void_p(inf)), "potrf")
+            assert s.read_info(inf) == 0
+            got = s.get(pa, (lda, n), dt).astype(np.float64)
+            assert np.all(got[n:] == 555.0), "padding changed"
+            other = np.triu(got[:n], 1) if uplo == LOWER else np.tril(got[:n], -1)
+            want = np.triu(a, 1) if uplo == LOWER else np.tril(a, -1)
+            assert np.array_equal(other, want.astype(dt).astype(np.float64)), "the other triangle changed"
+            f = np.tril(got[:n]) if uplo == LOWER else np.triu(got[:n]).T
+            close(f @ f.T, a.astype(np.float64), tol, "%spotrf lda %d" % (p, lda))
+
+
+@case
+def random_sweep(s):
+    """seeded random sizes: LU solves, Cholesky solves and QR, single and double"""
+    r = np.random.default_rng(9)
+    for _ in range(10):
+        p, dt, tol = TYPES[int(r.integers(0, 2))]
+        n = int(r.integers(1, 100))
+        a = s.mat(n, n, dt)
+        pa, ipiv, inf = s.put(a), s.cu.alloc(bytes(4 * n)), s.info()
+        s.ok(s.f("cusolverDn%sgetrf" % p)(s.h, n, n, c_void_p(pa), n, None, c_void_p(ipiv), c_void_p(inf)), "getrf")
+        b = s.mat(n, 2, dt)
+        pb = s.put(b)
+        s.ok(s.f("cusolverDn%sgetrs" % p)(s.h, OP_N, n, 2, c_void_p(pa), n, c_void_p(ipiv), c_void_p(pb), n,
+                                           c_void_p(inf)), "getrs")
+        close(a.astype(np.float64) @ s.get(pb, (n, 2), dt), b.astype(np.float64), tol * n, "getrs %d" % n)
+        spd = s.mat(n, n, dt, spd=True)
+        uplo = int(r.integers(0, 2))
+        pa, pb = s.put(spd), s.put(b)
+        s.ok(s.f("cusolverDn%spotrf" % p)(s.h, uplo, n, c_void_p(pa), n, None, 0, c_void_p(inf)), "potrf")
+        s.ok(s.f("cusolverDn%spotrs" % p)(s.h, uplo, n, 2, c_void_p(pa), n, c_void_p(pb), n, c_void_p(inf)), "potrs")
+        close(spd.astype(np.float64) @ s.get(pb, (n, 2), dt), b.astype(np.float64), tol * n, "potrs %d" % n)
 
 
 def main():

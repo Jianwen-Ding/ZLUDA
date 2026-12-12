@@ -272,12 +272,77 @@ def blu_post(p, t):
     return k.text()
 
 
+SMEM_MAX = {"c": 2048, "z": 1024}
+
+
+def smem(p, t):
+    """{p}fft_smem: whole transforms of length n <= SMEM_MAX in threadgroup memory, one workgroup per transform
+    (block t of the grid, then t + grid ...). The passes' radices are packed 5 bits each, pass q in
+    rad[q / 6] >> 5 (q % 6); the passes are radix_pass's, between two halves of the workgroup buffer, with a barrier
+    after each. x is read once (conjugated by sgn) and y written once."""
+    nmax = SMEM_MAX[p]
+    k = Kernel("%sfft_smem" % p, [
+        ("n", "i32"), ("inner", "i32"), ("ntr", "i32"), ("sgn", t), ("npass", "i32"), ("rad0", "i32"),
+        ("rad1", "i32"), ("x", buf(t)), ("y", buf(t)), ("tw", buf(t))],
+        workgroup=[("sm", "memref<%dx%s, 3>" % (4 * nmax, t))])
+    k.ids()
+    tid = k.from_index(k.tid)
+    bdim = k.from_index(k.bdim)
+    bid = k.from_index(k.bid)
+    gdim = k.from_index(k.gdim)
+    half = 2 * nmax
+    with k.for_(bid, "ntr", gdim) as tr:
+        base = k.add(k.mul(k.mul(k.divu(tr, "inner"), "n"), "inner"), k.remu(tr, "inner"))
+        with k.for_(tid, "n", bdim) as i:
+            c = load_cx(k, "x", k.add(base, k.mul(i, "inner")))
+            store_cx(k, Cx(c.re, k.mul(c.im, "sgn")), "sm", i)
+        k.barrier()
+        zero = k.const(0, "i32")
+        with k.for_(0, "npass", 1, [k.const(1, "i32"), zero, k.const(half, "i32")]) as (q, (ns, so, do)):
+            word = k.select(k.cmpi("ult", q, 6), "rad0", "rad1")
+            sh = k.mul(k.remu(q, 6), 5)
+            R = k.band(k.shru(word, sh), 31)
+            nr = k.divu("n", R)
+            nsr = k.mul(ns, R)
+            step = k.divu("n", nsr)
+            with k.for_(tid, nr, bdim) as j:
+                kk = k.remu(j, ns)
+                dst0 = k.add(k.mul(k.divu(j, ns), nsr), kk)
+                for Rc in RADICES:
+                    with k.if_(k.cmpi("eq", R, Rc)):
+                        v = []
+                        for r in range(Rc):
+                            src_i = k.add(j, k.mul(nr, r)) if r else j
+                            x = Cx(k.load("sm", k.add(so, k.mul(src_i, 2))),
+                                   k.load("sm", k.add(so, k.add(k.mul(src_i, 2), 1))))
+                            if r:
+                                w_ = load_cx(k, "tw", k.mul(k.mul(kk, step), r))
+                                x = cmul(k, x, w_)
+                            v.append(x)
+                        out = dft(k, v, Rc, t)
+                        for s_ in range(Rc):
+                            di = k.add(dst0, k.mul(ns, s_)) if s_ else dst0
+                            k.store(out[s_].re, "sm", k.add(do, k.mul(di, 2)))
+                            k.store(out[s_].im, "sm", k.add(do, k.add(k.mul(di, 2), 1)))
+                        k.yield_()
+            k.barrier()
+            k.yield_(nsr, do, so)
+        fin = k._last_for.results[1]
+        with k.for_(tid, "n", bdim) as i:
+            re = k.load("sm", k.add(fin, k.mul(i, 2)))
+            im = k.load("sm", k.add(fin, k.add(k.mul(i, 2), 1)))
+            store_cx(k, Cx(re, k.mul(im, "sgn")), "y", k.add(base, k.mul(i, "inner")))
+        # the buffer is reused by the next transform of this workgroup
+        k.barrier()
+    return k.text()
+
+
 def main():
     funcs = []
     for p, t in TYPES.items():
         for R in RADICES:
             funcs.append(radix_pass(p, t, R))
-        for f in (gather, scatter, blu_pre, blu_mul, blu_post):
+        for f in (gather, scatter, blu_pre, blu_mul, blu_post, smem):
             funcs.append(f(p, t))
     print(module("zluda_fft", funcs))
 

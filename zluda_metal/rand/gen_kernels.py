@@ -135,9 +135,12 @@ def prng_normal(t):
 
 
 def prng_poisson():
-    """Poisson(lambda) per element, from the element's own substream of uniforms"""
+    """Poisson(lambda) per element, from the element's own substream of uniforms. All in f32: lambda is carried as
+    a high and a low f32 word and the acceptance test of PTRS is written so that nothing large cancels (see
+    log_pmf). The loops end as soon as the element has its value."""
     k = Kernel("prng_poisson", PRNG_ARGS + [("lam", "f64"), ("out", buf("i32"))])
     lam = k.cast("truncf", "lam", "f32")
+    lam_lo = k.cast("truncf", k.sub("lam", k.cast("extf", lam, "f64")), "f32")
     small = k.cmpf("olt", "lam", k.const(12.0, "f64"))
     # PTRS constants
     slam = k.math("sqrt", lam)
@@ -147,7 +150,6 @@ def prng_poisson():
     invalpha = k.add(k.divf(k.const(1.1328, "f32"), k.sub(b, k.const(3.4, "f32"))), k.const(1.1239, "f32"))
     vr = k.sub(k.const(0.9277, "f32"), k.divf(k.const(3.6224, "f32"), k.sub(b, k.const(2.0, "f32"))))
     loginva = k.math("log", invalpha)
-    loglam64 = k.cast("extf", loglam, "f64")
     expneg = k.math("exp", k.neg(lam))
     with k.grid_loop("n") as e:
         g = pos(k, e)
@@ -160,65 +162,78 @@ def prng_poisson():
             return unif_f32(k, w[0]), unif_f32(k, w[1])
 
         with k.if_(small, ["i32"]) as f:
-            # inversion: the smallest k with F(k) >= u (bounded: lambda < 12 reaches F = 1 - 2^-24 long before)
+            # inversion: the smallest k with F(k) >= u (bounded: lambda < 12 reaches F = 1 - 2^-24 long before 64)
             u, _ = draw(k.const(0, "i32"))
-            with k.for_(0, 64, 1, [k.const(0, "i32"), expneg, expneg, k.const(0, "i32")]) as (it, (kk, p, cdf, done)):
-                stop = k.bor(k.cmpi("ne", done, 0), k.cmpf("oge", cdf, u))
-                with k.if_(stop, ["i32", "f32", "f32", "i32"]) as g2:
-                    k.yield_(kk, p, cdf, k.const(1, "i32"))
-                    g2.else_()
-                    k1 = k.add(kk, 1)
-                    p1 = k.mul(p, k.divf(lam, k.cast("uitofp", k1, "f32")))
-                    k.yield_(k1, p1, k.add(cdf, p1), done)
-                k.yield_(*g2.results)
-            loop = k._last_for
-            k.yield_(loop.results[0])
+            with k.while_([k.const(0, "i32"), expneg, expneg]) as w:
+                kk, p, cdf = w.args
+                w.do(k.band(k.cmpf("olt", cdf, u), k.cmpi("slt", kk, k.const(64, "i32"))))
+                kk, p, cdf = w.args
+                k1 = k.add(kk, 1)
+                p1 = k.mul(p, k.divf(lam, k.cast("uitofp", k1, "f32")))
+                k.yield_(k1, p1, k.add(cdf, p1))
+            k.yield_(w.results[0])
             f.else_()
-            # PTRS
-            init = [k.const(0, "i32"), k.const(0, "i32")]
-            with k.for_(0, 256, 1, init) as (it, (res, done)):
-                with k.if_(k.cmpi("ne", done, 0), ["i32", "i32"]) as g3:
-                    k.yield_(res, done)
-                    g3.else_()
-                    u0, v = draw(it)
-                    uu = k.sub(u0, k.const(0.5, "f32"))
-                    us = k.sub(k.const(0.5, "f32"), k.math("absf", uu))
-                    kf = k.math("floor", k.add(k.mul(k.add(k.divf(k.mul(a, k.const(2.0, "f32")), us), b), uu),
-                                               k.add(lam, k.const(0.43, "f32"))))
-                    ki = k.cast("fptosi", kf, "i32")
-                    quick = k.band(k.cmpf("oge", us, k.const(0.07, "f32")), k.cmpf("ole", v, vr))
-                    reject = k.bor(k.cmpf("olt", kf, k.const(0.0, "f32")),
-                                   k.band(k.cmpf("olt", us, k.const(0.013, "f32")), k.cmpf("ogt", v, us)))
-                    # log V + log(invalpha) - log(a / us^2 + b) <= -lambda + k log lambda - log k!   (in double)
-                    lhs = k.add(k.add(k.math("log", v), loginva),
-                                k.neg(k.math("log", k.add(k.divf(a, k.mul(us, us)), b))))
-                    lhs64 = k.cast("extf", lhs, "f64")
-                    k64 = k.cast("extf", kf, "f64")
-                    rhs = k.sub(k.add(k.neg("lam"), k.mul(k64, loglam64)), logfact(k, k64))
-                    accept = k.bor(quick, k.band(k.cmpi("eq", reject, 0, "i1"), k.cmpf("ole", lhs64, rhs)))
-                    k.yield_(ki, k.cast("extui", accept, "i32"))
-                k.yield_(*g3.results)
-            k.yield_(k._last_for.results[0])
+            # PTRS (Hormann 1993), at most 256 rounds
+            with k.while_([k.const(0, "i32"), k.const(0, "i32"), k.const(0, "i32")]) as w:
+                it, res, done = w.args
+                w.do(k.band(k.cmpi("eq", done, 0), k.cmpi("slt", it, k.const(256, "i32"))))
+                it, res, done = w.args
+                u0, v = draw(it)
+                uu = k.sub(u0, k.const(0.5, "f32"))
+                us = k.sub(k.const(0.5, "f32"), k.math("absf", uu))
+                kf = k.math("floor", k.add(k.mul(k.add(k.divf(k.mul(a, k.const(2.0, "f32")), us), b), uu),
+                                           k.add(lam, k.const(0.43, "f32"))))
+                ki = k.cast("fptosi", kf, "i32")
+                quick = k.band(k.cmpf("oge", us, k.const(0.07, "f32")), k.cmpf("ole", v, vr))
+                reject = k.bor(k.cmpf("olt", kf, k.const(0.0, "f32")),
+                               k.band(k.cmpf("olt", us, k.const(0.013, "f32")), k.cmpf("ogt", v, us)))
+                # log V + log(invalpha) - log(a / us^2 + b) <= -lambda + k log lambda - log k!
+                lhs = k.add(k.add(k.math("log", v), loginva),
+                            k.neg(k.math("log", k.add(k.divf(a, k.mul(us, us)), b))))
+                rhs = log_pmf(k, kf, lam, lam_lo, loglam)
+                accept = k.bor(quick, k.band(k.cmpi("eq", reject, 0, "i1"), k.cmpf("ole", lhs, rhs)))
+                k.yield_(k.add(it, 1), ki, k.cast("extui", accept, "i32"))
+            k.yield_(w.results[1])
         k.store(f.results[0], "out", e)
     return k.text()
 
 
-def logfact(k, x):
-    """log(x!) for an integral double x >= 0: a table below 10, Stirling's series above"""
-    t = "f64"
+def log1p_minus(k, t):
+    """log(1 + t) - t for t > -1, without cancellation near 0 (a series for |t| < 1/4)"""
+    c = k.const(0.0, "f32")
+    for n in range(12, 1, -1):
+        c = k.fma(c, t, k.const((-1.0) ** (n + 1) / n, "f32"))
+    ser = k.mul(k.mul(t, t), c)
+    # log1p accurately: u = 1 + t, log(u) * t / (u - 1) (t itself when u rounds to 1)
+    u = k.add(k.const(1.0, "f32"), t)
+    one = k.const(1.0, "f32")
+    lp = k.select(k.cmpf("oeq", u, one), t, k.mul(k.math("log", u), k.divf(t, k.sub(u, one))))
+    direct = k.sub(lp, t)
+    return k.select(k.cmpf("olt", k.math("absf", t), k.const(0.25, "f32")), ser, direct), lp
+
+
+def log_pmf(k, x, lam, lam_lo, loglam):
+    """log(lambda^x e^-lambda / x!) in f32 for an integral x >= 0, lambda = lam + lam_lo. Below 10 from a table of
+    log x!; above with y = x + 1, t = (lambda - y) / y and Stirling's series, as
+    y (log(1 + t) - t) - log(1 + t) - log(2 pi y) / 2 - 1 / (12 y) + 1 / (360 y^3) - 1 / (1260 y^5),
+    in which every term is small when x is near lambda"""
+    t = "f32"
     table = [math.lgamma(i + 1.0) for i in range(10)]
     r = k.const(table[9], t)
     for i in range(8, -1, -1):
         r = k.select(k.cmpf("oeq", x, k.const(float(i), t)), k.const(table[i], t), r)
+    low = k.sub(k.sub(k.mul(x, loglam), k.add(lam, lam_lo)), r)
     y = k.add(x, k.const(1.0, t))
+    d = k.add(k.sub(lam, y), lam_lo)
+    tt = k.divf(d, y)
+    f, lp = log1p_minus(k, tt)
     iy = k.divf(k.const(1.0, t), y)
     iy2 = k.mul(iy, iy)
-    # (y - 1/2) log y - y + log(2 pi) / 2 + 1 / (12 y) - 1 / (360 y^3) + 1 / (1260 y^5)
     ser = k.mul(iy, k.add(k.const(1.0 / 12, t), k.mul(iy2, k.add(k.const(-1.0 / 360, t),
                                                                   k.mul(iy2, k.const(1.0 / 1260, t))))))
-    st = k.add(k.add(k.sub(k.mul(k.sub(y, k.const(0.5, t)), k.math("log", y)), y),
-                     k.const(0.5 * math.log(2 * math.pi), t)), ser)
-    return k.select(k.cmpf("olt", x, k.const(9.5, t)), r, st)
+    high = k.sub(k.sub(k.sub(k.mul(y, f), lp), k.mul(k.const(0.5, t), k.math("log", y))),
+                 k.add(ser, k.const(0.5 * math.log(2 * math.pi), t)))
+    return k.select(k.cmpf("olt", x, k.const(9.5, t)), low, high)
 
 
 def inv_normal(k, u, t):

@@ -87,12 +87,22 @@ struct Bluestein {
     bft: Tmp,
 }
 
+#[derive(Clone, Copy)]
+enum Stage {
+    /// a Stockham pass of radix r of axis `axis` (ns: the product of the radices before it)
+    Pass { axis: usize, r: u32, ns: u32, inner: u32, ntr: u32 },
+    /// Bluestein's convolution along axis `axis`
+    Blu { axis: usize, inner: u32, ntr: u32 },
+    /// every pass of axis `axis` in one launch, in threadgroup memory ({p}fft_smem)
+    Smem { axis: usize, inner: u32, ntr: u32 },
+}
+
 enum Axis {
     Chain(Chain),
     Bluestein(Bluestein),
 }
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct Layout {
     stride: i64,
     dist: i64,
@@ -352,56 +362,134 @@ impl Plan {
         }
     }
 
-    /// The passes of one chain over `ntr` transforms of `src`; returns the buffer that holds the result
-    fn run_chain(&self, c: &Chain, inner: u32, ntr: u32, sgn: f64, src: u64, alt: u64) -> R<u64> {
-        let (mut x, mut y) = (src, alt);
-        let mut ns = 1u32;
-        for &r in &c.radices {
-            launch(&format!("{}fft_r{r}", self.p()), ntr as u64 * (c.n / r) as u64, &[
-                i32a(c.n as i32), i32a(inner as i32), i32a(ntr as i32), i32a(ns as i32), self.real(sgn), ptr(x), ptr(y),
-                ptr(c.tw.0),
-            ])?;
-            std::mem::swap(&mut x, &mut y);
-            ns *= r;
-        }
-        Ok(x)
-    }
-
-    /// Transforms the work buffer `cur` (the other one is free) along every axis; returns where the result is
-    fn transform(&self, sgn: f64) -> R<u64> {
+    /// The stages of a transform, in order: every Stockham pass of every axis (last axis first), and Bluestein's
+    /// convolution as one stage for an axis whose length has a large prime factor
+    fn stages(&self) -> Vec<Stage> {
         let total: u64 = self.dims.iter().map(|&d| d as u64).product::<u64>() * self.batch as u64;
-        let (mut cur, mut alt) = (self.work[0].0, self.work[1].0);
-        for (a, ax) in &self.axes {
+        let mut out = vec![];
+        for (ai, (a, ax)) in self.axes.iter().enumerate() {
             let inner: u32 = self.dims[a + 1..].iter().product();
             match ax {
+                // contiguous axes only: a workgroup reading one strided transform would not coalesce
+                Axis::Chain(c) if inner == 1 && self.smem_ok(c) => {
+                    out.push(Stage::Smem { axis: ai, inner, ntr: (total / c.n as u64) as u32 })
+                }
                 Axis::Chain(c) => {
                     let ntr = (total / c.n as u64) as u32;
-                    let r = self.run_chain(c, inner, ntr, sgn, cur, alt)?;
-                    if r != cur {
-                        std::mem::swap(&mut cur, &mut alt);
+                    let mut ns = 1;
+                    for &r in &c.radices {
+                        out.push(Stage::Pass { axis: ai, r, ns, inner, ntr });
+                        ns *= r;
                     }
                 }
-                Axis::Bluestein(b) => {
-                    let ntr = (total / b.n as u64) as u32;
-                    let s = self.scratch.as_ref().ok_or(CUFFT_INTERNAL_ERROR)?;
-                    let p = self.p();
-                    let (n, m) = (b.n as i32, b.m as i32);
-                    launch(&format!("{p}blu_pre"), ntr as u64 * b.m as u64, &[
-                        i32a(n), i32a(m), i32a(inner as i32), i32a(ntr as i32), self.real(sgn), ptr(cur), ptr(b.chirp.0),
-                        ptr(s[0].0),
-                    ])?;
-                    let a1 = self.run_chain(&b.chain, 1, ntr, 1.0, s[0].0, s[1].0)?;
-                    let a1alt = if a1 == s[0].0 { s[1].0 } else { s[0].0 };
-                    launch(&format!("{p}blu_mul"), ntr as u64 * b.m as u64, &[
-                        i32a(m), i32a((ntr as u64 * b.m as u64) as i32), ptr(a1), ptr(b.bft.0),
-                    ])?;
-                    let a2 = self.run_chain(&b.chain, 1, ntr, 1.0, a1, a1alt)?;
-                    launch(&format!("{p}blu_post"), ntr as u64 * b.n as u64, &[
-                        i32a(n), i32a(m), i32a(inner as i32), i32a(ntr as i32), self.real(sgn), self.real(1.0 / m as f64),
-                        ptr(a2), ptr(b.chirp.0), ptr(cur),
-                    ])?;
-                }
+                Axis::Bluestein(b) => out.push(Stage::Blu { axis: ai, inner, ntr: (total / b.n as u64) as u32 }),
             }
+        }
+        out
+    }
+
+    /// whether a chain runs in one launch in threadgroup memory: lengths up to 2048 (f32) / 1024 (f64), at least
+    /// two passes (one pass is as fast as a plain pass, which uses more threads)
+    fn smem_ok(&self, c: &Chain) -> bool {
+        let max = if self.double { 1024 } else { 2048 };
+        c.n <= max && (2..=12).contains(&c.radices.len()) && std::env::var_os("ZLUDA_FFT_NO_SMEM").is_none()
+    }
+
+    /// every pass of `c` over `ntr` transforms of x into y, one workgroup per transform
+    fn smem(&self, c: &Chain, inner: u32, ntr: u32, sgn: f64, x: u64, y: u64) -> R {
+        let mut rad = [0i32; 2];
+        for (q, &r) in c.radices.iter().enumerate() {
+            rad[q / 6] |= (r as i32) << (5 * (q % 6));
+        }
+        // threads: the butterflies of the pass with the most (the smallest radix), in SIMD groups, at most 256
+        let minr = *c.radices.iter().min().unwrap_or(&2);
+        let threads = (c.n / minr).clamp(32, 256).div_ceil(32) * 32;
+        let grid = ntr.clamp(1, 65535);
+        match LIB.launch(&format!("{}fft_smem", self.p()), [grid, 1, 1], [threads, 1, 1], &[
+            i32a(c.n as i32), i32a(inner as i32), i32a(ntr as i32), self.real(sgn), i32a(c.radices.len() as i32),
+            i32a(rad[0]), i32a(rad[1]), ptr(x), ptr(y), ptr(c.tw.0),
+        ]) {
+            Ok(()) => Ok(()),
+            Err(Fault::Sticky) => Err(CUFFT_EXEC_FAILED),
+            Err(Fault::Launch(e)) => Err(fail(e, CUFFT_EXEC_FAILED)),
+        }
+    }
+
+    fn pass(&self, c: &Chain, r: u32, ns: u32, inner: u32, ntr: u32, sgn: f64, x: u64, y: u64) -> R {
+        launch(&format!("{}fft_r{r}", self.p()), ntr as u64 * (c.n / r) as u64, &[
+            i32a(c.n as i32), i32a(inner as i32), i32a(ntr as i32), i32a(ns as i32), self.real(sgn), ptr(x), ptr(y),
+            ptr(c.tw.0),
+        ])
+    }
+
+    /// Runs one stage from `src` into `dst` (different buffers)
+    fn run_stage(&self, st: &Stage, sgn: f64, src: u64, dst: u64) -> R {
+        match *st {
+            Stage::Pass { axis, r, ns, inner, ntr } => match &self.axes[axis].1 {
+                Axis::Chain(c) => self.pass(c, r, ns, inner, ntr, sgn, src, dst),
+                Axis::Bluestein(_) => Err(CUFFT_INTERNAL_ERROR),
+            },
+            Stage::Smem { axis, inner, ntr } => match &self.axes[axis].1 {
+                Axis::Chain(c) => self.smem(c, inner, ntr, sgn, src, dst),
+                Axis::Bluestein(_) => Err(CUFFT_INTERNAL_ERROR),
+            },
+            Stage::Blu { axis, inner, ntr } => {
+                let Axis::Bluestein(b) = &self.axes[axis].1 else { return Err(CUFFT_INTERNAL_ERROR) };
+                let s = self.scratch.as_ref().ok_or(CUFFT_INTERNAL_ERROR)?;
+                let p = self.p();
+                let (n, m) = (b.n as i32, b.m as i32);
+                launch(&format!("{p}blu_pre"), ntr as u64 * b.m as u64, &[
+                    i32a(n), i32a(m), i32a(inner as i32), i32a(ntr as i32), self.real(sgn), ptr(src), ptr(b.chirp.0),
+                    ptr(s[0].0),
+                ])?;
+                // the power-of-two convolution: forward, pointwise product with B, forward of the conjugate
+                let (mut x, mut y) = (s[0].0, s[1].0);
+                for round in 0..2 {
+                    if self.smem_ok(&b.chain) {
+                        self.smem(&b.chain, 1, ntr, 1.0, x, y)?;
+                        std::mem::swap(&mut x, &mut y);
+                    } else {
+                        let mut ns = 1;
+                        for &r in &b.chain.radices {
+                            self.pass(&b.chain, r, ns, 1, ntr, 1.0, x, y)?;
+                            std::mem::swap(&mut x, &mut y);
+                            ns *= r;
+                        }
+                    }
+                    if round == 0 {
+                        launch(&format!("{p}blu_mul"), ntr as u64 * b.m as u64, &[
+                            i32a(m), i32a((ntr as u64 * b.m as u64) as i32), ptr(x), ptr(b.bft.0),
+                        ])?;
+                    }
+                }
+                launch(&format!("{p}blu_post"), ntr as u64 * b.n as u64, &[
+                    i32a(n), i32a(m), i32a(inner as i32), i32a(ntr as i32), self.real(sgn), self.real(1.0 / m as f64),
+                    ptr(x), ptr(b.chirp.0), ptr(dst),
+                ])
+            }
+        }
+    }
+
+    /// Runs the stages from `src` to `dst` through the work buffers (a stage never writes `src`): `src` may be the
+    /// user's input and `dst` the user's output, or both a work buffer; with no stage (every length 1) `src` is
+    /// copied by the caller. Returns where the result is.
+    fn run_stages(&self, stages: &[Stage], sgn: f64, src: u64, dst: Option<u64>) -> R<u64> {
+        let w = [self.work[0].0, self.work[1].0];
+        let mut cur = src;
+        for (i, st) in stages.iter().enumerate() {
+            let next = match dst {
+                Some(d) if i + 1 == stages.len() => d,
+                // the work buffer that is not the current one
+                _ => {
+                    if cur == w[0] {
+                        w[1]
+                    } else {
+                        w[0]
+                    }
+                }
+            };
+            self.run_stage(st, sgn, cur, next)?;
+            cur = next;
         }
         Ok(cur)
     }
@@ -433,13 +521,25 @@ impl Plan {
             Kind::C2R => (2, 2),
         };
         let total = self.dims.iter().map(|&d| d as u64).product::<u64>() * self.batch as u64;
+        let sgn = if direction == CUFFT_INVERSE { -1.0 } else { 1.0 };
+        let stages = self.stages();
+        // contiguous complex data: the first stage reads the input and the last writes the output (no copies); an
+        // in-place transform of one stage still goes through a work buffer
+        let (full, _) = self.basic(false);
+        let w = [self.work[0].0, self.work[1].0];
+        let user = |a: u64| w.contains(&a);
+        if self.kind == Kind::C2C && il == full && ol == full && !stages.is_empty() && !user(input) && !user(output)
+            && (input != output || stages.len() > 1)
+        {
+            self.run_stages(&stages, sgn, input, Some(output))?;
+            return Ok(());
+        }
         let i32c = |v: i64| i32::try_from(v).map_err(|_| CUFFT_INVALID_SIZE);
         launch(&format!("{p}fft_gather"), total, &[
             i32a(n0), i32a(n1), i32a(n2), i32a(self.batch as i32), i32a(gmode), ptr(input), i32a(i32c(il.stride)?),
             i32a(i32c(il.dist)?), i32a(i32c(il.e1)?), i32a(i32c(il.e2)?), ptr(self.work[0].0),
         ])?;
-        let sgn = if direction == CUFFT_INVERSE { -1.0 } else { 1.0 };
-        let res = self.transform(sgn)?;
+        let res = self.run_stages(&stages, sgn, self.work[0].0, None)?;
         launch(&format!("{p}fft_scatter"), total, &[
             i32a(n0), i32a(n1), i32a(n2), i32a(self.batch as i32), i32a(smode), ptr(res), ptr(output),
             i32a(i32c(ol.stride)?), i32a(i32c(ol.dist)?), i32a(i32c(ol.e1)?), i32a(i32c(ol.e2)?),

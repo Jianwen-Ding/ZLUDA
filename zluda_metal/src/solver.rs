@@ -16,7 +16,25 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::blas::{self, cublasHandle_t, Elem};
-use crate::mlirlib::{read, read_slice, trace, write, write_slice, Tmp};
+use crate::mlirlib::{grid1, i32a, ptr, read, read_slice, trace, write, write_slice, DevLib, Fault, Tmp};
+
+/// The solver's own kernels (solver/gen_kernels.py): LU panels, row interchanges, Cholesky diagonal blocks
+pub(crate) static LIB: DevLib = DevLib::new("cuSOLVER", include_bytes!(concat!(env!("OUT_DIR"), "/zluda_solver.agx.o")));
+
+fn klaunch(name: &str, grid: u32, block: u32, args: &[crate::agx::Arg]) -> R {
+    match LIB.launch(name, [grid, 1, 1], [block, 1, 1], args) {
+        Ok(()) => Ok(()),
+        Err(Fault::Sticky) => Err(CUSOLVER_STATUS_EXECUTION_FAILED),
+        Err(Fault::Launch(e)) => {
+            trace("solver", e);
+            Err(CUSOLVER_STATUS_EXECUTION_FAILED)
+        }
+    }
+}
+
+fn tmp(bytes: u64) -> R<Tmp> {
+    Tmp::new(bytes).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)
+}
 use std::os::raw::{c_char, c_int, c_void};
 
 pub type cusolverStatus_t = c_int;
@@ -117,6 +135,62 @@ unsafe fn getrf<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T, lda:
     if m < 0 || n < 0 || lda < m.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
+    if pivot && std::env::var_os("ZLUDA_SOLVER_HOST_PANELS").is_none() {
+        return getrf_panels::<T>(bh, m, n, a, lda);
+    }
+    getrf_columns::<T>(bh, m, n, a, lda, pivot)
+}
+
+/// getrf by panel kernels: each 32-column panel factored by {p}getf2 (one workgroup), its interchanges applied to
+/// the other columns by {p}laswp, then U12 by trsm and the trailing matrix by gemm
+unsafe fn getrf_panels<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T, lda: c_int) -> R<(Vec<i32>, c_int)> {
+    let kmin = m.min(n);
+    if kmin == 0 {
+        return Ok((vec![], 0));
+    }
+    let p = T::P;
+    let pv = tmp(kmin as u64 * 4)?;
+    let inf = Tmp::with(&[0i32]).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
+    let (one, mone) = (T::from_f64(1.0), T::from_f64(-1.0));
+    let mut jj = 0;
+    while jj < kmin {
+        let jb = NB.min(kmin - jj);
+        let rows = (m - jj) as u32;
+        // a thread per row with the row in registers (getf2r) up to 1024 rows (f64: 512); taller panels in device
+        // memory (getf2)
+        let (kname, threads) = if rows <= if p == "s" { 1024 } else { 512 } {
+            (format!("{p}getf2r"), rows.div_ceil(32).max(1) * 32)
+        } else {
+            (format!("{p}getf2"), 256)
+        };
+        klaunch(&kname, 1, threads, &[
+            i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a as u64), ptr(pv.0), ptr(inf.0),
+        ])?;
+        if n > jb {
+            klaunch(&format!("{p}laswp"), grid1(n as u64, 256), 256, &[
+                i32a(n), i32a(lda), i32a(jj), i32a(jb), ptr(a as u64), ptr(pv.0),
+            ])?;
+        }
+        if jj + jb < n {
+            bl(blas::trsm::<T>(bh, LEFT, LOWER, OP_N, UNIT, jb, n - jj - jb, &one, at(a, lda, jj, jj), lda,
+                               at(a, lda, jj, jj + jb), lda))?;
+            if jj + jb < m {
+                bl(blas::gemm::<T>(bh, OP_N, OP_N, m - jj - jb, n - jj - jb, jb, &mone, at(a, lda, jj + jb, jj), lda,
+                                   0, at(a, lda, jj, jj + jb), lda, 0, &one, at(a, lda, jj + jb, jj + jb), lda, 0, 1))?;
+            }
+        }
+        jj += jb;
+    }
+    let piv = read_slice::<i32>(pv.0, kmin as usize).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    let info: i32 = read(inf.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+    Ok((piv, info))
+}
+
+/// getrf column by column on cuBLAS's level-1/2 kernels (no pivoting, or ZLUDA_SOLVER_HOST_PANELS)
+unsafe fn getrf_columns<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T, lda: c_int, pivot: bool) -> R<(Vec<i32>, c_int)> {
+    if m < 0 || n < 0 || lda < m.max(1) {
+        return Err(CUSOLVER_STATUS_INVALID_VALUE);
+    }
     let kmin = m.min(n);
     let mut piv = vec![0i32; kmin as usize];
     let mut inf = 0;
@@ -208,10 +282,25 @@ unsafe fn potrf<T: Elem>(h: &mut Handle, uplo: c_int, n: c_int, a: *mut T, lda: 
     let bh = h.bh();
     let (one, mone) = (T::from_f64(1.0), T::from_f64(-1.0));
     let lower = uplo == LOWER;
+    // the diagonal blocks by {p}potf2 (ZLUDA_SOLVER_HOST_PANELS: column by column on cuBLAS's kernels)
+    let dev_info = if std::env::var_os("ZLUDA_SOLVER_HOST_PANELS").is_none() {
+        Some(Tmp::with(&[0i32]).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?)
+    } else {
+        None
+    };
     let mut jj = 0;
     while jj < n {
         let jb = NB.min(n - jj);
-        for j in jj..jj + jb {
+        if let Some(inf) = &dev_info {
+            klaunch(&format!("{}potf2", T::P), 1, 32, &[
+                i32a(jb), i32a(lda), i32a(uplo), i32a(jj), ptr(a as u64), ptr(inf.0),
+            ])?;
+            let i: i32 = read(inf.0).ok_or(CUSOLVER_STATUS_INTERNAL_ERROR)?;
+            if i != 0 {
+                return Ok(i);
+            }
+        }
+        for j in (jj..jj + jb).filter(|_| dev_info.is_none()) {
             let d: T = rd(at(a, lda, j, j))?;
             let dv = d.to_f64();
             if !(dv > 0.0) {
@@ -274,41 +363,88 @@ unsafe fn geqrf<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T, lda:
     if m < 0 || n < 0 || lda < m.max(1) {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
-    let one = T::from_f64(1.0);
-    let zero = T::from_f64(0.0);
     let sz = std::mem::size_of::<T>() as u64;
     let w = Tmp::new(n.max(1) as u64 * sz).map_err(|_| CUSOLVER_STATUS_ALLOC_FAILED)?;
-    for j in 0..m.min(n) {
-        let len = m - j;
-        let alpha = rd(at(a, lda, j, j))?.to_f64();
-        let mut xnorm = T::from_f64(0.0);
-        if len > 1 {
-            bl(blas::nrm2::<T>(bh, len - 1, at(a, lda, j + 1, j), 1, &mut xnorm))?;
-        }
-        let xn = xnorm.to_f64();
-        let t = if xn == 0.0 {
-            0.0
-        } else {
-            let beta = -alpha.signum() * alpha.hypot(xn);
-            let beta = if alpha == 0.0 { -alpha.hypot(xn) } else { beta };
-            let t = (beta - alpha) / beta;
-            let inv = T::from_f64(1.0 / (alpha - beta));
-            bl(blas::scal::<T>(bh, len - 1, &inv, at(a, lda, j + 1, j), 1))?;
-            if j + 1 < n {
-                // A(j:m, j+1:n) -= tau v (v^T A(j:m, j+1:n)), v = (1, A(j+1:m, j))
-                wr(at(a, lda, j, j), one)?;
-                let w = w.0 as *mut T;
-                bl(blas::gemv::<T>(bh, OP_T, len, n - j - 1, &one, at(a, lda, j, j + 1), lda, at(a, lda, j, j), 1,
-                                   &zero, w, 1))?;
-                let mt = T::from_f64(-t);
-                bl(blas::ger::<T>(bh, len, n - j - 1, &mt, at(a, lda, j, j), 1, w, 1, at(a, lda, j, j + 1), lda))?;
-            }
-            wr(at(a, lda, j, j), T::from_f64(beta))?;
-            t
+    let kmin = m.min(n);
+    let p = T::P;
+    // panels of up to 1024 rows (f64: 512): factored by geqr2r (a thread per row) with V and T, then applied
+    // blocked; taller ones column by column (ZLUDA_SOLVER_HOST_PANELS: always)
+    let rows_max = if std::env::var_os("ZLUDA_SOLVER_HOST_PANELS").is_some() { 0 } else if p == "s" { 1024 } else { 512 };
+    let (v, tt) = if m.min(rows_max) > 0 {
+        (Some(tmp(m.min(rows_max) as u64 * NB as u64 * sz)?), Some(tmp((NB * NB) as u64 * sz)?))
+    } else {
+        (None, None)
+    };
+    let (one, zero, mone) = (T::from_f64(1.0), T::from_f64(0.0), T::from_f64(-1.0));
+    let mut jj = 0;
+    while jj < kmin {
+        let jb = NB.min(kmin - jj);
+        let rows = m - jj;
+        let blocked = match (&v, &tt) {
+            (Some(v), Some(tt)) if rows <= rows_max => Some((v, tt)),
+            _ => None,
         };
-        wr(tau.add(j as usize), T::from_f64(t))?;
+        let Some((v, tt)) = blocked else {
+            for j in jj..jj + jb {
+                geqr_column(bh, m, n, a, lda, tau, j, w.0 as *mut T)?;
+            }
+            jj += jb;
+            continue;
+        };
+        klaunch(&format!("{p}geqr2r"), 1, (rows as u32).div_ceil(32) * 32, &[
+            i32a(m), i32a(jb), i32a(lda), i32a(jj), ptr(a as u64), ptr(tau as u64), ptr(v.0), ptr(tt.0),
+        ])?;
+        let nt = n - jj - jb;
+        if nt > 0 {
+            // A(jj:, jj+jb:) = (I - V T V^T)^T A(jj:, jj+jb:) = A - V (T^T (V^T A))
+            let w1 = tmp(jb as u64 * nt as u64 * sz)?;
+            let w2 = tmp(jb as u64 * nt as u64 * sz)?;
+            let c = at(a, lda, jj, jj + jb);
+            let (vp, tp) = (v.0 as *const T, tt.0 as *const T);
+            bl(blas::gemm::<T>(bh, OP_T, OP_N, jb, nt, rows, &one, vp, rows, 0, c, lda, 0, &zero, w1.0 as *mut T, jb, 0,
+                               1))?;
+            bl(blas::gemm::<T>(bh, OP_T, OP_N, jb, nt, jb, &one, tp, jb, 0, w1.0 as *const T, jb, 0, &zero,
+                               w2.0 as *mut T, jb, 0, 1))?;
+            bl(blas::gemm::<T>(bh, OP_N, OP_N, rows, nt, jb, &mone, vp, rows, 0, w2.0 as *const T, jb, 0, &one, c, lda,
+                               0, 1))?;
+        }
+        jj += jb;
     }
     Ok(())
+}
+
+/// one column of geqrf on cuBLAS's level-1/2 kernels: the reflector of A(j:m, j), applied to A(j:m, j+1:n)
+unsafe fn geqr_column<T: Elem>(bh: cublasHandle_t, m: c_int, n: c_int, a: *mut T, lda: c_int, tau: *mut T, j: c_int,
+                               w: *mut T) -> R {
+    let one = T::from_f64(1.0);
+    let zero = T::from_f64(0.0);
+    let len = m - j;
+    let alpha = rd(at(a, lda, j, j))?.to_f64();
+    let mut xnorm = T::from_f64(0.0);
+    if len > 1 {
+        bl(blas::nrm2::<T>(bh, len - 1, at(a, lda, j + 1, j), 1, &mut xnorm))?;
+    }
+    let xn = xnorm.to_f64();
+    let t = if xn == 0.0 {
+        0.0
+    } else {
+        let beta = -alpha.signum() * alpha.hypot(xn);
+        let beta = if alpha == 0.0 { -alpha.hypot(xn) } else { beta };
+        let t = (beta - alpha) / beta;
+        let inv = T::from_f64(1.0 / (alpha - beta));
+        bl(blas::scal::<T>(bh, len - 1, &inv, at(a, lda, j + 1, j), 1))?;
+        if j + 1 < n {
+            // A(j:m, j+1:n) -= tau v (v^T A(j:m, j+1:n)), v = (1, A(j+1:m, j))
+            wr(at(a, lda, j, j), one)?;
+            bl(blas::gemv::<T>(bh, OP_T, len, n - j - 1, &one, at(a, lda, j, j + 1), lda, at(a, lda, j, j), 1, &zero,
+                               w, 1))?;
+            let mt = T::from_f64(-t);
+            bl(blas::ger::<T>(bh, len, n - j - 1, &mt, at(a, lda, j, j), 1, w, 1, at(a, lda, j, j + 1), lda))?;
+        }
+        wr(at(a, lda, j, j), T::from_f64(beta))?;
+        t
+    };
+    wr(tau.add(j as usize), T::from_f64(t))
 }
 
 /// H = I - tau v v^T applied to the rows r.. (left) or columns r.. (right) of C (m x n); v = (1, A(r+1.., j))

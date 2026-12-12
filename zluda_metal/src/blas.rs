@@ -1004,7 +1004,9 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
     if n <= 0 || nvec <= 0 {
         return Ok(());
     }
-    launch(&format!("{}trsv", T::P), [nvec as u32, 1, 1], [32, 1, 1], &[
+    // n <= 32: the system in registers (trsv32), the same arguments
+    let name = if n <= 32 { format!("{}trsv32", T::P) } else { format!("{}trsv", T::P) };
+    launch(&name, [nvec as u32, 1, 1], [32, 1, 1], &[
         i32v(n), Arg::Addr(a), i32v(0), i32v(rs), i32v(cs), i32v(lower as i32), i32v(unit as i32), Arg::Value(alpha.bytes()),
         Arg::Addr(x), i32v(xo), i32v(xi), i32v(xb),
     ])

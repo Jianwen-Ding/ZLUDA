@@ -53,6 +53,9 @@
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
+#include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/IR/CFG.h>
 
 #include <chrono>
 #include <cmath>
@@ -2245,9 +2248,44 @@ bool isDynamicSharedGlobal(const GlobalVariable &gv)
 
 // `u` uses a pointer of another address space than `p` (a .const variable moved to the device-globals buffer): use
 // `p` instead, rebuilding the address computations above the accesses in p's address space
-static void retypePointerUse(Use &u, Value *p)
+// phis and selects of such pointers get a copy in p's address space (`made`), whose operands are filled in as the
+// address computations that reach them are retyped (loops: the copy exists before its back edge's value)
+static void retypePointerUse(Use &u, Value *p, std::map<Instruction *, Instruction *> &made)
 {
     auto *user = cast<Instruction>(u.getUser());
+    if (isa<PHINode>(user) || isa<SelectInst>(user))
+    {
+        if (isa<SelectInst>(user) && u.getOperandNo() == 0)
+            fail("unsupported use of a .const variable's address: " + toString(user));
+        auto [it, fresh] = made.try_emplace(user, nullptr);
+        if (fresh)
+        {
+            Instruction *copy;
+            if (auto *phi = dyn_cast<PHINode>(user))
+            {
+                PHINode *np = PHINode::Create(p->getType(), phi->getNumIncomingValues(), phi->getName(), phi);
+                for (unsigned k = 0; k < phi->getNumIncomingValues(); k++)
+                    np->addIncoming(PoisonValue::get(p->getType()), phi->getIncomingBlock(k));
+                copy = np;
+            }
+            else
+            {
+                auto *sel = cast<SelectInst>(user);
+                copy = SelectInst::Create(sel->getCondition(), PoisonValue::get(p->getType()),
+                                          PoisonValue::get(p->getType()), sel->getName(), sel);
+            }
+            it->second = copy;
+            copy->setOperand(u.getOperandNo(), p);
+            SmallVector<Use *, 8> uses;
+            for (Use &uu : user->uses())
+                uses.push_back(&uu);
+            for (Use *uu : uses)
+                retypePointerUse(*uu, copy, made);
+        }
+        else
+            it->second->setOperand(u.getOperandNo(), p);
+        return;
+    }
     if ((isa<LoadInst>(user) && u.getOperandNo() == 0) || (isa<StoreInst>(user) && u.getOperandNo() == 1) ||
         (isa<AtomicRMWInst>(user) && u.getOperandNo() == 0) || (isa<AtomicCmpXchgInst>(user) && u.getOperandNo() == 0) ||
         isa<PtrToIntInst>(user))
@@ -2264,7 +2302,7 @@ static void retypePointerUse(Use &u, Value *p)
         for (Use &gu : gep->uses())
             uses.push_back(&gu);
         for (Use *gu : uses)
-            retypePointerUse(*gu, ng);
+            retypePointerUse(*gu, ng, made);
         if (gep->use_empty())
             gep->eraseFromParent();
         return;
@@ -2456,6 +2494,7 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
                 cs.push_back(g.gv);
             convertUsersOfConstantsToInstructions(cs);
         }
+        std::map<Instruction *, Instruction *> made;
         for (const DeviceGlobal &g : globals.vars)
         {
             SmallVector<Use *, 8> uses;
@@ -2469,12 +2508,36 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
             {
                 // a .const variable: its uses become device-memory accesses (AIR has no address space casts)
                 for (Use *u : uses)
-                    retypePointerUse(*u, ptr);
+                    retypePointerUse(*u, ptr, made);
                 continue;
             }
             for (Use *u : uses)
                 u->set(ptr);
         }
+        // every operand of a copied phi / select is one of the moved variables' addresses, or nothing is
+        for (auto &[old, copy] : made)
+        {
+            for (unsigned k = 0; k < old->getNumOperands(); k++)
+                if (old->getOperand(k)->getType()->isPointerTy() && isa<PoisonValue>(copy->getOperand(k)) &&
+                    !isa<PoisonValue>(old->getOperand(k)))
+                    fail("unsupported use of a .const variable's address: " + toString(old));
+        }
+        // the old phis / selects and the address computations between them (loops) are dead now
+        SmallVector<WeakTrackingVH, 16> ops;
+        for (auto &[old, copy] : made)
+        {
+            for (Value *op : old->operands())
+                if (isa<Instruction>(op) && !made.count(cast<Instruction>(op)))
+                    ops.push_back(op);
+            old->replaceAllUsesWith(PoisonValue::get(old->getType()));
+        }
+        for (auto &[old, copy] : made)
+            old->dropAllReferences();
+        for (auto &[old, copy] : made)
+            old->eraseFromParent();
+        for (WeakTrackingVH &op : ops)
+            if (op)
+                RecursivelyDeleteTriviallyDeadInstructions(op);
     }
 
     // %dynamic_smem_size / the static .shared bytes of %total_smem_size (ptx/lib/metal_impl/sreg.inc)
@@ -3788,6 +3851,658 @@ static void faultReporting(Module &m)
     }
 }
 
+// ---- binary64 in software (the Metal path: Metal has no double) ----
+// Every binary64 operation of a kernel becomes a call to the helper library's exact integer implementations
+// (ptx/lib/metal_impl/softf64.inc, fop_64 of float.inc) on the bit patterns, in the rounding mode the kernel's
+// s.setreg regions give it (the MODE register's f64/f16 field, bits 2-3 of hw 6145; the f32 field for results in
+// binary32), and every binary64 value an i64. The helpers are kept in the module from linking (addSoftF64Roots)
+// until the rewrite has run after inlining (softF64).
+static const char *const SF64_HELPERS[] = {"fop_64",        "sf64_divsqrt",   "sf64_cmp",         "sf64_to_int",
+                                           "sf64_from_int", "sf64_to_narrow", "sf64_from_narrow", "sf64_rndint",
+                                           "sf64_class"};
+static bool isSoftF64Helper(const Function &f)
+{
+    StringRef n = f.getName();
+    if (!n.consume_front("__zluda_ptx_impl_"))
+        return false;
+    for (const char *h : SF64_HELPERS)
+        if (n == h)
+            return true;
+    return false;
+}
+static FunctionType *sf64HelperType(LLVMContext &c, StringRef n)
+{
+    Type *i64 = Type::getInt64Ty(c), *i32 = Type::getInt32Ty(c), *i1 = Type::getInt1Ty(c);
+    if (n == "fop_64")
+        return FunctionType::get(i64, {i64, i64, i64, i32}, false);
+    if (n == "sf64_divsqrt")
+        return FunctionType::get(i64, {i64, i64, i32}, false);
+    if (n == "sf64_cmp")
+        return FunctionType::get(i1, {i64, i64, i32}, false);
+    if (n == "sf64_class")
+        return FunctionType::get(i1, {i64, i32}, false);
+    return FunctionType::get(i64, {i64, i32}, false);
+}
+static bool typeHasDouble(Type *t)
+{
+    if (t->isDoubleTy())
+        return true;
+    for (Type *s : t->subtypes())
+        if (typeHasDouble(s))
+            return true;
+    return false;
+}
+static bool moduleUsesDouble(Module &m)
+{
+    for (GlobalVariable &gv : m.globals())
+        if (typeHasDouble(gv.getValueType()))
+            return true;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+        {
+            if (typeHasDouble(i.getType()))
+                return true;
+            for (Value *op : i.operands())
+                if (typeHasDouble(op->getType()))
+                    return true;
+        }
+    return false;
+}
+static void addSoftF64Roots(Module &m)
+{
+    std::vector<GlobalValue *> roots;
+    for (const char *n : SF64_HELPERS)
+        roots.push_back(cast<Function>(
+            m.getOrInsertFunction(std::string("__zluda_ptx_impl_") + n, sf64HelperType(m.getContext(), n)).getCallee()));
+    appendToCompilerUsed(m, roots);
+}
+
+// the rounding modes (RM_* of the helpers) at each instruction: binary64 (and f16) and binary32 fields
+struct SF64Modes
+{
+    std::map<const Instruction *, std::pair<int, int>> at;
+    static int fromAmd(uint64_t f)
+    {
+        switch (f & 3)
+        {
+        case 1: return 3; // toward +inf: RM_RP
+        case 2: return 2; // toward -inf: RM_RM
+        case 3: return 1; // toward zero: RM_RZ
+        default: return 0;
+        }
+    }
+    explicit SF64Modes(Function &f)
+    {
+        std::map<BasicBlock *, std::pair<int, int>> in;
+        std::vector<BasicBlock *> work{&f.getEntryBlock()};
+        in[&f.getEntryBlock()] = {0, 0};
+        std::set<BasicBlock *> done;
+        while (!work.empty())
+        {
+            BasicBlock *bb = work.back();
+            work.pop_back();
+            if (!done.insert(bb).second)
+                continue;
+            auto mode = in[bb];
+            for (Instruction &i : *bb)
+            {
+                if (auto *ci = dyn_cast<CallInst>(&i))
+                    if (Function *callee = ci->getCalledFunction(); callee && callee->getName() == "llvm.amdgcn.s.setreg")
+                    {
+                        auto *hw = dyn_cast<ConstantInt>(ci->getArgOperand(0));
+                        auto *v = dyn_cast<ConstantInt>(ci->getArgOperand(1));
+                        if (hw && v && hw->getZExtValue() == 6145)
+                            mode = {fromAmd(v->getZExtValue() >> 2), fromAmd(v->getZExtValue())};
+                    }
+                at[&i] = mode;
+            }
+            for (BasicBlock *s : successors(bb))
+                if (!in.count(s))
+                {
+                    in[s] = mode;
+                    work.push_back(s);
+                }
+        }
+    }
+    int f64(const Instruction *i) const { auto it = at.find(i); return it == at.end() ? 0 : it->second.first; }
+    int f32(const Instruction *i) const { auto it = at.find(i); return it == at.end() ? 0 : it->second.second; }
+};
+
+// the integer type code of the helpers (T_U8 16 .. T_S64 23) of an integer width; 0 if none
+static unsigned sf64IntCode(unsigned bits, bool isSigned)
+{
+    unsigned k = bits == 8 ? 0 : bits == 16 ? 1 : bits == 32 ? 2 : bits == 64 ? 3 : 99;
+    return k == 99 ? 0 : 16 + k + (isSigned ? 4 : 0);
+}
+
+static Type *sf64Retype(Type *t)
+{
+    LLVMContext &c = t->getContext();
+    if (t->isDoubleTy())
+        return Type::getInt64Ty(c);
+    if (auto *vt = dyn_cast<FixedVectorType>(t))
+        return FixedVectorType::get(sf64Retype(vt->getElementType()), vt->getNumElements());
+    if (auto *at = dyn_cast<ArrayType>(t))
+        return ArrayType::get(sf64Retype(at->getElementType()), at->getNumElements());
+    if (auto *st = dyn_cast<StructType>(t))
+    {
+        if (!typeHasDouble(st))
+            return st;
+        std::vector<Type *> el;
+        for (Type *e : st->elements())
+            el.push_back(sf64Retype(e));
+        return StructType::get(c, el, st->isPacked());
+    }
+    return t;
+}
+// a constant of a type with binary64 in it, as the same bits in the retyped type
+static Constant *sf64Const(Constant *k)
+{
+    Type *nt = sf64Retype(k->getType());
+    if (nt == k->getType())
+        return k;
+    if (isa<PoisonValue>(k))
+        return PoisonValue::get(nt);
+    if (isa<UndefValue>(k))
+        return UndefValue::get(nt);
+    if (k->isNullValue())
+        return Constant::getNullValue(nt);
+    if (k->getType()->isDoubleTy() || (k->getType()->isVectorTy() && k->getType()->getScalarType()->isDoubleTy()))
+        return ConstantExpr::getBitCast(k, nt);
+    std::vector<Constant *> el;
+    unsigned n = isa<StructType>(k->getType()) ? k->getType()->getStructNumElements()
+                                               : cast<ArrayType>(k->getType())->getNumElements();
+    for (unsigned i = 0; i < n; i++)
+        el.push_back(sf64Const(k->getAggregateElement(i)));
+    if (auto *st = dyn_cast<StructType>(nt))
+        return ConstantStruct::get(st, el);
+    return ConstantArray::get(cast<ArrayType>(nt), el);
+}
+
+// atomic read-modify-writes of binary64 values: compare-exchange loops on the bits, with fop_64 (atom / red .add.f64
+// round to nearest, keep subnormals); an exchange is one of the bits
+static void sf64Atomics(Function &f)
+{
+    SmallVector<AtomicRMWInst *, 4> rmws;
+    for (Instruction &i : instructions(f))
+        if (auto *rmw = dyn_cast<AtomicRMWInst>(&i); rmw && rmw->getValOperand()->getType()->isDoubleTy())
+            rmws.push_back(rmw);
+    LLVMContext &c = f.getContext();
+    Type *i64 = Type::getInt64Ty(c);
+    for (AtomicRMWInst *rmw : rmws)
+    {
+        IRBuilder<> b(rmw);
+        Value *ptr = rmw->getPointerOperand();
+        Value *val = b.CreateBitCast(rmw->getValOperand(), i64);
+        if (rmw->getOperation() == AtomicRMWInst::Xchg)
+        {
+            Value *x = b.CreateAtomicRMW(AtomicRMWInst::Xchg, ptr, val, rmw->getAlign(), rmw->getOrdering(),
+                                         rmw->getSyncScopeID());
+            rmw->replaceAllUsesWith(b.CreateBitCast(x, rmw->getType()));
+            rmw->eraseFromParent();
+            continue;
+        }
+        uint32_t op = 0;
+        switch (rmw->getOperation())
+        {
+        case AtomicRMWInst::FAdd: op = 0; break;
+        case AtomicRMWInst::FSub: op = 1; break;
+        case AtomicRMWInst::FMin: op = 4; break;
+        case AtomicRMWInst::FMax: op = 5; break;
+        default: fail("kernel " + f.getName() + " uses a binary64 atomic the Metal path does not emulate: " + toString(rmw));
+        }
+        BasicBlock *pre = rmw->getParent();
+        BasicBlock *rest = pre->splitBasicBlock(rmw->getIterator(), "sf64.atomic.end");
+        pre->getTerminator()->eraseFromParent();
+        b.SetInsertPoint(pre);
+        LoadInst *init = b.CreateAlignedLoad(i64, ptr, rmw->getAlign());
+        init->setAtomic(AtomicOrdering::Monotonic, rmw->getSyncScopeID());
+        BasicBlock *loop = BasicBlock::Create(c, "sf64.atomic", &f, rest);
+        b.CreateBr(loop);
+        b.SetInsertPoint(loop);
+        PHINode *old = b.CreatePHI(i64, 2);
+        Value *nw = b.CreateCall(f.getParent()->getOrInsertFunction("__zluda_ptx_impl_fop_64", sf64HelperType(c, "fop_64")),
+                                 {old, val, b.getInt64(0), b.getInt32(op)});
+        AtomicOrdering ord = rmw->getOrdering() == AtomicOrdering::Unordered ? AtomicOrdering::Monotonic : rmw->getOrdering();
+        AtomicCmpXchgInst *cx = b.CreateAtomicCmpXchg(ptr, old, nw, rmw->getAlign(), ord, AtomicOrdering::Monotonic,
+                                                      rmw->getSyncScopeID());
+        old->addIncoming(init, pre);
+        old->addIncoming(b.CreateExtractValue(cx, 0), loop);
+        b.CreateCondBr(b.CreateExtractValue(cx, 1), rest, loop);
+        b.SetInsertPoint(rest, rest->begin());
+        rmw->replaceAllUsesWith(b.CreateBitCast(old, rmw->getType()));
+        rmw->eraseFromParent();
+    }
+}
+
+static void softF64Function(Function &f)
+{
+    Module &m = *f.getParent();
+    LLVMContext &c = m.getContext();
+    Type *dbl = Type::getDoubleTy(c), *i64 = Type::getInt64Ty(c), *i32 = Type::getInt32Ty(c);
+    sf64Atomics(f);
+    SF64Modes modes(f);
+    auto helper = [&](const char *n) {
+        return m.getOrInsertFunction(std::string("__zluda_ptx_impl_") + n, sf64HelperType(c, n));
+    };
+    DenseMap<Value *, Value *> nv;
+    std::vector<std::pair<PHINode *, PHINode *>> phis;
+    std::vector<Instruction *> old;
+    auto bad = [&](Value *v) {
+        std::string s;
+        raw_string_ostream os(s);
+        v->print(os);
+        fail("kernel " + f.getName() + " uses a binary64 operation the Metal path does not emulate: " + os.str());
+    };
+    std::function<Value *(Value *)> I = [&](Value *v) -> Value * {
+        if (auto it = nv.find(v); it != nv.end())
+            return it->second;
+        if (auto *k = dyn_cast<Constant>(v))
+            return sf64Const(k);
+        bad(v);
+        return nullptr;
+    };
+    // a scalar binary64 operation applied to each element of a vector
+    auto lanes = [&](IRBuilder<> &b, Type *t, ArrayRef<Value *> ops, function_ref<Value *(ArrayRef<Value *>)> fn) {
+        auto *vt = dyn_cast<FixedVectorType>(t);
+        if (!vt)
+            return fn(ops);
+        Value *r = PoisonValue::get(vt);
+        for (unsigned e = 0; e < vt->getNumElements(); e++)
+        {
+            SmallVector<Value *, 3> el;
+            for (Value *o : ops)
+                el.push_back(o->getType()->isVectorTy() ? b.CreateExtractElement(o, e) : o);
+            r = b.CreateInsertElement(r, fn(el), e);
+        }
+        return r;
+    };
+    auto rmBits = [](int rm) { return (uint32_t)rm << 9; };
+    ReversePostOrderTraversal<Function *> rpot(&f);
+    for (BasicBlock *bb : rpot)
+        for (Instruction &inst : *bb)
+        {
+            Instruction *i = &inst;
+            bool dRes = typeHasDouble(i->getType());
+            bool dOp = false;
+            for (Value *o : i->operands())
+                dOp |= typeHasDouble(o->getType());
+            if (auto *ai = dyn_cast<AllocaInst>(i))
+            {
+                if (typeHasDouble(ai->getAllocatedType()))
+                    ai->setAllocatedType(sf64Retype(ai->getAllocatedType()));
+                continue;
+            }
+            if (auto *gep = dyn_cast<GetElementPtrInst>(i))
+            {
+                if (typeHasDouble(gep->getSourceElementType()))
+                {
+                    gep->setSourceElementType(sf64Retype(gep->getSourceElementType()));
+                    gep->setResultElementType(sf64Retype(gep->getResultElementType()));
+                }
+                continue;
+            }
+            if (!dRes && !dOp)
+                continue;
+            IRBuilder<> b(i);
+            int rm = modes.f64(i);
+            Value *r = nullptr; // the replacement (of the instruction's value, or of its i64 form if dRes)
+            auto fop = [&](uint32_t op, Value *x, Value *y, Value *z) {
+                return b.CreateCall(helper("fop_64"), {x, y, z, b.getInt32(op | rmBits(rm))});
+            };
+            auto divsqrt = [&](uint32_t op, Value *x, Value *y, int mode) {
+                return b.CreateCall(helper("sf64_divsqrt"), {x, y, b.getInt32(op | rmBits(mode))});
+            };
+            auto rndint = [&](Value *x, int mode) { return b.CreateCall(helper("sf64_rndint"), {x, b.getInt32(rmBits(mode))}); };
+            auto minmax = [&](Value *x, Value *y, bool isMax, bool nanProp) {
+                // (fop_64: PTX's min / max, NaN-propagating with .NaN)
+                return b.CreateCall(helper("fop_64"), {x, y, b.getInt64(0), b.getInt32((isMax ? 5 : 4) | (nanProp ? 1u << 16 : 0))});
+            };
+            auto toInt = [&](Value *x, Type *dt, bool isSigned, bool sat) -> Value * {
+                unsigned w = dt->getScalarSizeInBits();
+                unsigned code = sf64IntCode(w, isSigned);
+                if (!code)
+                    code = sf64IntCode(64, isSigned);
+                Value *v = b.CreateCall(helper("sf64_to_int"), {x, b.getInt32(code | (sat ? 32 : 0))});
+                if (sat && w < 64 && !sf64IntCode(w, isSigned))
+                {
+                    // (an odd width: clamp the 64-bit result to it)
+                    APInt lo = isSigned ? APInt::getSignedMinValue(w).sext(64) : APInt(64, 0);
+                    APInt hi = isSigned ? APInt::getSignedMaxValue(w).sext(64) : APInt::getMaxValue(w).zext(64);
+                    Value *lov = b.getInt(lo), *hiv = b.getInt(hi);
+                    v = isSigned ? b.CreateSelect(b.CreateICmpSLT(v, lov), lov, b.CreateSelect(b.CreateICmpSGT(v, hiv), hiv, v))
+                                 : b.CreateSelect(b.CreateICmpUGT(v, hiv), hiv, v);
+                }
+                return b.CreateTrunc(v, dt->getScalarType());
+            };
+            auto fromInt = [&](Value *x, bool isSigned, int mode) -> Value * {
+                unsigned w = x->getType()->getScalarSizeInBits();
+                unsigned code = sf64IntCode(w, isSigned);
+                if (!code)
+                {
+                    x = isSigned ? b.CreateSExt(x, i64) : b.CreateZExt(x, i64);
+                    code = sf64IntCode(64, isSigned);
+                }
+                else
+                    x = b.CreateZExt(x, i64);
+                return b.CreateCall(helper("sf64_from_int"), {x, b.getInt32(code | rmBits(mode))});
+            };
+            auto narrowCode = [&](Type *t) -> uint32_t {
+                if (t->isFloatTy())
+                    return 1;
+                if (t->isHalfTy())
+                    return 2;
+                if (t->isBFloatTy())
+                    return 3;
+                bad(i);
+                return 0;
+            };
+            auto toNarrow = [&](Value *x, Type *dt, int mode) -> Value * {
+                Type *st = dt->getScalarType();
+                Value *v = b.CreateCall(helper("sf64_to_narrow"), {x, b.getInt32((narrowCode(st) << 4) | rmBits(mode))});
+                return b.CreateBitCast(b.CreateTrunc(v, b.getIntNTy(st->getPrimitiveSizeInBits())), st);
+            };
+            auto fromNarrow = [&](Value *x) -> Value * {
+                Type *st = x->getType();
+                Value *bits = b.CreateZExt(b.CreateBitCast(x, b.getIntNTy(st->getPrimitiveSizeInBits())), i64);
+                return b.CreateCall(helper("sf64_from_narrow"), {bits, b.getInt32(narrowCode(st) << 4)});
+            };
+            auto cmp = [&](Value *x, Value *y, unsigned pred) -> Value * {
+                return b.CreateCall(helper("sf64_cmp"), {x, y, b.getInt32(pred)});
+            };
+            // a constrained intrinsic's rounding: its own directed one, or the region's. round.tonearest is the
+            // region's too: the inliner gives it to the operations of a helper inlined into a strictfp kernel (the
+            // translator's own constrained operations are round.dynamic)
+            auto crm = [&](CallInst *ci, int region) {
+                if (auto *cfp = dyn_cast<ConstrainedFPIntrinsic>(ci))
+                    if (auto r = cfp->getRoundingMode())
+                        switch (*r)
+                        {
+                        case RoundingMode::TowardZero: return 1;
+                        case RoundingMode::TowardNegative: return 2;
+                        case RoundingMode::TowardPositive: return 3;
+                        case RoundingMode::NearestTiesToAway: return 4;
+                        default: return region;
+                        }
+                return region;
+            };
+
+            if (auto *phi = dyn_cast<PHINode>(i))
+            {
+                PHINode *np = PHINode::Create(sf64Retype(phi->getType()), phi->getNumIncomingValues(), "", phi);
+                phis.push_back({phi, np});
+                r = np;
+            }
+            else if (auto *bo = dyn_cast<BinaryOperator>(i))
+            {
+                Value *x = I(bo->getOperand(0)), *y = I(bo->getOperand(1));
+                switch (bo->getOpcode())
+                {
+                case Instruction::FAdd: r = lanes(b, x->getType(), {x, y}, [&](ArrayRef<Value *> o) { return fop(0, o[0], o[1], b.getInt64(0)); }); break;
+                case Instruction::FSub: r = lanes(b, x->getType(), {x, y}, [&](ArrayRef<Value *> o) { return fop(1, o[0], o[1], b.getInt64(0)); }); break;
+                case Instruction::FMul: r = lanes(b, x->getType(), {x, y}, [&](ArrayRef<Value *> o) { return fop(2, o[0], o[1], b.getInt64(0)); }); break;
+                case Instruction::FDiv: r = lanes(b, x->getType(), {x, y}, [&](ArrayRef<Value *> o) { return divsqrt(0, o[0], o[1], rm); }); break;
+                default: bad(i);
+                }
+            }
+            else if (auto *uo = dyn_cast<UnaryOperator>(i); uo && uo->getOpcode() == Instruction::FNeg)
+            {
+                Value *x = I(uo->getOperand(0));
+                r = b.CreateXor(x, ConstantInt::get(x->getType(), APInt::getSignMask(64)));
+            }
+            else if (auto *fc = dyn_cast<FCmpInst>(i))
+            {
+                Value *x = I(fc->getOperand(0)), *y = I(fc->getOperand(1));
+                unsigned pred = fc->getPredicate();
+                r = lanes(b, x->getType(), {x, y}, [&](ArrayRef<Value *> o) { return cmp(o[0], o[1], pred); });
+            }
+            else if (auto *sel = dyn_cast<SelectInst>(i))
+                r = b.CreateSelect(sel->getCondition(), I(sel->getTrueValue()), I(sel->getFalseValue()));
+            else if (auto *ld = dyn_cast<LoadInst>(i))
+            {
+                LoadInst *nl = b.CreateAlignedLoad(sf64Retype(ld->getType()), ld->getPointerOperand(), ld->getAlign(), ld->isVolatile());
+                nl->setAtomic(ld->getOrdering(), ld->getSyncScopeID());
+                nl->copyMetadata(*ld);
+                r = nl;
+            }
+            else if (auto *st = dyn_cast<StoreInst>(i))
+            {
+                StoreInst *ns = b.CreateAlignedStore(I(st->getValueOperand()), st->getPointerOperand(), st->getAlign(), st->isVolatile());
+                ns->setAtomic(st->getOrdering(), st->getSyncScopeID());
+                ns->copyMetadata(*st);
+            }
+            else if (auto *bc = dyn_cast<BitCastInst>(i))
+            {
+                Value *src = typeHasDouble(bc->getSrcTy()) ? I(bc->getOperand(0)) : bc->getOperand(0);
+                Type *dt = sf64Retype(bc->getDestTy());
+                r = src->getType() == dt ? src : b.CreateBitCast(src, dt);
+            }
+            else if (auto *ee = dyn_cast<ExtractElementInst>(i))
+                r = b.CreateExtractElement(I(ee->getVectorOperand()), ee->getIndexOperand());
+            else if (auto *ie = dyn_cast<InsertElementInst>(i))
+                r = b.CreateInsertElement(I(ie->getOperand(0)), I(ie->getOperand(1)), ie->getOperand(2));
+            else if (auto *sv = dyn_cast<ShuffleVectorInst>(i))
+                r = b.CreateShuffleVector(I(sv->getOperand(0)), I(sv->getOperand(1)), sv->getShuffleMask());
+            else if (auto *ev = dyn_cast<ExtractValueInst>(i))
+                r = b.CreateExtractValue(I(ev->getAggregateOperand()), ev->getIndices());
+            else if (auto *iv = dyn_cast<InsertValueInst>(i))
+                r = b.CreateInsertValue(I(iv->getAggregateOperand()), typeHasDouble(iv->getInsertedValueOperand()->getType()) ? I(iv->getInsertedValueOperand()) : iv->getInsertedValueOperand(), iv->getIndices());
+            else if (auto *ce = dyn_cast<CastInst>(i))
+            {
+                Value *x = ce->getOperand(0);
+                switch (ce->getOpcode())
+                {
+                case Instruction::FPExt: r = lanes(b, i64, {x}, [&](ArrayRef<Value *> o) { return fromNarrow(o[0]); }); break;
+                case Instruction::FPTrunc:
+                {
+                    Type *st = ce->getDestTy()->getScalarType();
+                    int mode = st->isFloatTy() ? modes.f32(i) : rm;
+                    r = lanes(b, ce->getDestTy(), {I(x)}, [&](ArrayRef<Value *> o) { return toNarrow(o[0], st, mode); });
+                    break;
+                }
+                case Instruction::SIToFP:
+                case Instruction::UIToFP:
+                    r = lanes(b, sf64Retype(ce->getDestTy()), {x}, [&](ArrayRef<Value *> o) { return fromInt(o[0], ce->getOpcode() == Instruction::SIToFP, rm); });
+                    break;
+                case Instruction::FPToSI:
+                case Instruction::FPToUI:
+                    r = lanes(b, ce->getDestTy(), {I(x)}, [&](ArrayRef<Value *> o) { return toInt(o[0], ce->getDestTy(), ce->getOpcode() == Instruction::FPToSI, false); });
+                    break;
+                default: bad(i);
+                }
+            }
+            else if (auto *ci = dyn_cast<CallInst>(i))
+            {
+                Function *callee = ci->getCalledFunction();
+                if (!callee || !callee->isIntrinsic())
+                    bad(i);
+                Intrinsic::ID id = callee->getIntrinsicID();
+                unsigned n = ci->arg_size();
+                auto A = [&](unsigned k) { return typeHasDouble(ci->getArgOperand(k)->getType()) ? I(ci->getArgOperand(k)) : ci->getArgOperand(k); };
+                Type *rt = ci->getType();
+                Type *it = sf64Retype(rt);
+                switch (id)
+                {
+                case Intrinsic::fma:
+                case Intrinsic::fmuladd:
+                case Intrinsic::experimental_constrained_fma:
+                case Intrinsic::experimental_constrained_fmuladd:
+                {
+                    int mode = crm(ci, rm);
+                    r = lanes(b, it, {A(0), A(1), A(2)}, [&](ArrayRef<Value *> o) {
+                        return b.CreateCall(helper("fop_64"), {o[0], o[1], o[2], b.getInt32(3 | rmBits(mode))});
+                    });
+                    break;
+                }
+                case Intrinsic::experimental_constrained_fadd:
+                case Intrinsic::experimental_constrained_fsub:
+                case Intrinsic::experimental_constrained_fmul:
+                {
+                    int mode = crm(ci, rm);
+                    uint32_t op = id == Intrinsic::experimental_constrained_fadd ? 0 : id == Intrinsic::experimental_constrained_fsub ? 1 : 2;
+                    r = lanes(b, it, {A(0), A(1)}, [&](ArrayRef<Value *> o) {
+                        return b.CreateCall(helper("fop_64"), {o[0], o[1], b.getInt64(0), b.getInt32(op | rmBits(mode))});
+                    });
+                    break;
+                }
+                case Intrinsic::experimental_constrained_fdiv:
+                {
+                    int mode = crm(ci, rm);
+                    r = lanes(b, it, {A(0), A(1)}, [&](ArrayRef<Value *> o) { return divsqrt(0, o[0], o[1], mode); });
+                    break;
+                }
+                case Intrinsic::sqrt:
+                case Intrinsic::experimental_constrained_sqrt:
+                {
+                    int mode = crm(ci, rm);
+                    r = lanes(b, it, {A(0)}, [&](ArrayRef<Value *> o) { return divsqrt(1, o[0], b.getInt64(0), mode); });
+                    break;
+                }
+                case Intrinsic::fabs: r = b.CreateAnd(A(0), ConstantInt::get(it, APInt::getSignedMaxValue(64))); break;
+                case Intrinsic::copysign:
+                    r = b.CreateOr(b.CreateAnd(A(0), ConstantInt::get(it, APInt::getSignedMaxValue(64))),
+                                   b.CreateAnd(A(1), ConstantInt::get(it, APInt::getSignMask(64))));
+                    break;
+                case Intrinsic::minnum:
+                case Intrinsic::maxnum:
+                case Intrinsic::minimum:
+                case Intrinsic::maximum:
+                case Intrinsic::experimental_constrained_minnum:
+                case Intrinsic::experimental_constrained_maxnum:
+                {
+                    bool isMax = id == Intrinsic::maxnum || id == Intrinsic::maximum || id == Intrinsic::experimental_constrained_maxnum;
+                    bool prop = id == Intrinsic::minimum || id == Intrinsic::maximum;
+                    r = lanes(b, it, {A(0), A(1)}, [&](ArrayRef<Value *> o) { return minmax(o[0], o[1], isMax, prop); });
+                    break;
+                }
+                case Intrinsic::floor:
+                case Intrinsic::ceil:
+                case Intrinsic::trunc:
+                case Intrinsic::rint:
+                case Intrinsic::nearbyint:
+                case Intrinsic::roundeven:
+                case Intrinsic::round:
+                case Intrinsic::experimental_constrained_floor:
+                case Intrinsic::experimental_constrained_ceil:
+                case Intrinsic::experimental_constrained_trunc:
+                case Intrinsic::experimental_constrained_rint:
+                case Intrinsic::experimental_constrained_nearbyint:
+                case Intrinsic::experimental_constrained_roundeven:
+                case Intrinsic::experimental_constrained_round:
+                {
+                    int mode = (id == Intrinsic::floor || id == Intrinsic::experimental_constrained_floor)   ? 2
+                               : (id == Intrinsic::ceil || id == Intrinsic::experimental_constrained_ceil)   ? 3
+                               : (id == Intrinsic::trunc || id == Intrinsic::experimental_constrained_trunc) ? 1
+                               : (id == Intrinsic::round || id == Intrinsic::experimental_constrained_round) ? 4
+                               : (id == Intrinsic::roundeven || id == Intrinsic::experimental_constrained_roundeven) ? 0
+                                                                                                                      : crm(ci, rm);
+                    r = lanes(b, it, {A(0)}, [&](ArrayRef<Value *> o) { return rndint(o[0], mode); });
+                    break;
+                }
+                case Intrinsic::fptosi_sat:
+                case Intrinsic::fptoui_sat:
+                    r = lanes(b, rt, {A(0)}, [&](ArrayRef<Value *> o) { return toInt(o[0], rt, id == Intrinsic::fptosi_sat, true); });
+                    break;
+                case Intrinsic::experimental_constrained_fptosi:
+                case Intrinsic::experimental_constrained_fptoui:
+                    r = lanes(b, rt, {A(0)}, [&](ArrayRef<Value *> o) { return toInt(o[0], rt, id == Intrinsic::experimental_constrained_fptosi, false); });
+                    break;
+                case Intrinsic::experimental_constrained_sitofp:
+                case Intrinsic::experimental_constrained_uitofp:
+                {
+                    int mode = crm(ci, rm);
+                    r = lanes(b, it, {A(0)}, [&](ArrayRef<Value *> o) { return fromInt(o[0], id == Intrinsic::experimental_constrained_sitofp, mode); });
+                    break;
+                }
+                case Intrinsic::experimental_constrained_fpext:
+                    r = lanes(b, it, {A(0)}, [&](ArrayRef<Value *> o) { return fromNarrow(o[0]); });
+                    break;
+                case Intrinsic::experimental_constrained_fptrunc:
+                {
+                    Type *st = rt->getScalarType();
+                    int mode = crm(ci, st->isFloatTy() ? modes.f32(i) : rm);
+                    r = lanes(b, rt, {A(0)}, [&](ArrayRef<Value *> o) { return toNarrow(o[0], st, mode); });
+                    break;
+                }
+                case Intrinsic::experimental_constrained_fcmp:
+                case Intrinsic::experimental_constrained_fcmps:
+                {
+                    unsigned pred = cast<ConstrainedFPCmpIntrinsic>(ci)->getPredicate();
+                    r = lanes(b, rt, {A(0), A(1)}, [&](ArrayRef<Value *> o) { return cmp(o[0], o[1], pred); });
+                    break;
+                }
+                case Intrinsic::is_fpclass:
+                {
+                    Value *mask = ci->getArgOperand(1);
+                    r = lanes(b, rt, {A(0)}, [&](ArrayRef<Value *> o) {
+                        return b.CreateCall(helper("sf64_class"), {o[0], mask});
+                    });
+                    break;
+                }
+                case Intrinsic::canonicalize: r = A(0); break; // (no subnormal flushing in binary64)
+                default: bad(i);
+                }
+                (void)n;
+            }
+            else
+                bad(i);
+            if (r)
+            {
+                if (dRes)
+                    nv[i] = r;
+                else
+                    i->replaceAllUsesWith(r);
+            }
+            old.push_back(i);
+        }
+    for (auto &[op, np] : phis)
+        for (unsigned k = 0; k < op->getNumIncomingValues(); k++)
+            np->addIncoming(I(op->getIncomingValue(k)), op->getIncomingBlock(k));
+    for (Instruction *i : old)
+        if (!i->getType()->isVoidTy())
+            i->replaceAllUsesWith(PoisonValue::get(i->getType()));
+    for (auto it = old.rbegin(); it != old.rend(); ++it)
+        (*it)->eraseFromParent();
+    (void)dbl;
+    (void)i32;
+}
+
+static void softF64(Module &m)
+{
+    // global variables of binary64 types: the same bits as integers
+    std::vector<GlobalVariable *> gvs;
+    for (GlobalVariable &gv : m.globals())
+        if (typeHasDouble(gv.getValueType()))
+            gvs.push_back(&gv);
+    for (GlobalVariable *gv : gvs)
+    {
+        auto *ng = new GlobalVariable(m, sf64Retype(gv->getValueType()), gv->isConstant(), gv->getLinkage(),
+                                      gv->hasInitializer() ? sf64Const(gv->getInitializer()) : nullptr, "", gv,
+                                      gv->getThreadLocalMode(), gv->getAddressSpace(), gv->isExternallyInitialized());
+        ng->copyAttributesFrom(gv);
+        ng->takeName(gv);
+        gv->replaceAllUsesWith(ng);
+        gv->eraseFromParent();
+    }
+    for (Function &f : m)
+        if (!f.isDeclaration())
+            softF64Function(f);
+    // the helpers stay only where a kernel calls them; declarations of binary64 functions go
+    removeFromUsedLists(m, [](Constant *k) {
+        auto *f = dyn_cast<Function>(k);
+        return f && isSoftF64Helper(*f);
+    });
+    for (Function &f : m)
+        if (isSoftF64Helper(f) && !f.isDeclaration())
+            f.setLinkage(GlobalValue::InternalLinkage);
+    std::vector<Function *> dead;
+    for (Function &f : m)
+        if (f.isDeclaration() && f.use_empty() && typeHasDouble(f.getFunctionType()))
+            dead.push_back(&f);
+    for (Function *f : dead)
+        f->eraseFromParent();
+}
+
 void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals &globals)
 {
     // __zluda_no_f64() (zluda_ptx_metal_impl.cpp): Metal has no binary64, the AGX path emulates it. A constant before
@@ -3862,7 +4577,8 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
             kernelBodies.push_back(&f);
             continue;
         }
-        f.setLinkage(GlobalValue::InternalLinkage);
+        // the binary64 helpers of the Metal path stay (external) until softF64 has called them
+        f.setLinkage(!g_portable_air && isSoftF64Helper(f) ? GlobalValue::ExternalLinkage : GlobalValue::InternalLinkage);
         f.removeFnAttr(Attribute::NoInline);
         f.removeFnAttr(Attribute::OptimizeNone);
         f.addFnAttr(Attribute::AlwaysInline);
@@ -3892,6 +4608,13 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
     lap("prepare");
     runCleanup(m, true, true);
     lap("inline+cleanup");
+    // binary64 in software on the Metal path (after inlining: the rounding regions of the kernel are whole)
+    if (!g_portable_air && moduleUsesDouble(m))
+    {
+        softF64(m);
+        runCleanup(m, true, true);
+        lap("soft-f64");
+    }
     resolveCluster(m);
     // the per-thread stack before PointerRecovery: alloca's integer results keep their local provenance (isspacep)
     resolveLocalStack(m);
@@ -4004,7 +4727,8 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
             fail("unresolved external function: " + f.getName());
     for (Function &f : m)
         f.setCallingConv(CallingConv::C);
-    // Metal GPUs have no double precision arithmetic (portable AIR keeps it: air-emulate-f64)
+    // Metal GPUs have no double precision arithmetic (portable AIR keeps it: air-emulate-f64); softF64 has replaced
+    // every binary64 value with its bits, so this only catches what it missed
     if (!getenv("ZLUDA_METAL_ALLOW_F64") && !g_portable_air)
         for (Function &f : m)
             for (Instruction &i : instructions(f))
@@ -4177,6 +4901,9 @@ extern "C" int zluda_air_lower(const ZludaAirInput *input, ZludaAirOutput *outpu
                 if (Function *f = main->getFunction(std::string("__zluda_ptx_impl_") + n); f && f->isDeclaration())
                     f->setName(std::string("__zluda_ptx_impl_") + n + "_fast");
         std::string mainDL = main->getDataLayoutStr(), mainTriple = main->getTargetTriple();
+        // binary64 on the Metal path: the software implementation stays linked until softF64 has run
+        if (!g_portable_air && moduleUsesDouble(*main))
+            addSoftF64Roots(*main);
         if (Linker::linkModules(*main, std::move(impl), Linker::LinkOnlyNeeded))
             fail("failed to link Metal implementation library");
         main->setDataLayout(mainDL);

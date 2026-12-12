@@ -61,8 +61,13 @@ there for the others.
 No proprietary tool takes part. The PTX is written by hand or by `gen.py`: none comes from nvcc, and none is taken
 from other projects' corpora (some of those are nvcc output). No Apple compiler or Metal toolchain is used.
 
+## binary64 on the Metal path
+
+Metal has no `double`. `air_lower` (softF64) rewrites every binary64 operation of a kernel into integer helpers
+(`ptx/lib/metal_impl/softf64.inc`, `fop_64` of `float.inc`) on the bit patterns, correctly rounded in the mode the
+instruction or the kernel's rounding region gives it. The AIR check rejects any `double` left in the AIR. The `f64`
+cases test that exactly, subnormals and directed roundings included.
+
 ## Known limits (`expected.json`)
 
-* **binary64 on the Metal path.** Metal has no `double`, and `air_lower` rejects a kernel with `f64` arithmetic.
-  The AGX backend emulates binary64. `f64` cases that only move bits pass (`abs`, `min`/`max`, `testp`, which ZLUDA
-  computes with integers).
+None at present: every case passes. A case that is expected not to pass goes into `expected.json` with its reason.

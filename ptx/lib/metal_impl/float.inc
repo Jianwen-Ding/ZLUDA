@@ -16,7 +16,7 @@
         return a;
     }
     // the sum, exact or with the shifted-out bits jammed into bit 0 (enough for one rounding to
-    // at most 24 bits of precision)
+    // at most 59 bits of precision: binary64's 53 included)
     static inline XF xf_add(XF a, XF b, int rm)
     {
         if (a.c == XF_NAN || b.c == XF_NAN)
@@ -51,6 +51,60 @@
             return xf_fin(a.s, a.m - mb, a.e);
         return xf_fin(b.s, mb - a.m, a.e);
     }
+    // 128-bit magnitudes (binary64 products), as two words
+    struct U128
+    {
+        uint64_t hi, lo;
+    };
+    static inline U128 u128_mul(uint64_t a, uint64_t b)
+    {
+        uint64_t a0 = a & 0xFFFFFFFFu, a1 = a >> 32, b0 = b & 0xFFFFFFFFu, b1 = b >> 32;
+        uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+        uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFu) + (p10 & 0xFFFFFFFFu);
+        return U128{p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32), (mid << 32) | (p00 & 0xFFFFFFFFu)};
+    }
+    static inline int u128_bitlen(U128 v) { return v.hi ? 64 + xf_bitlen(v.hi) : xf_bitlen(v.lo); }
+    static inline U128 u128_shl(U128 v, int s)
+    {
+        if (s <= 0)
+            return v;
+        if (s >= 128)
+            return U128{0, 0};
+        if (s >= 64)
+            return U128{v.lo << (s - 64), 0};
+        return U128{(v.hi << s) | (v.lo >> (64 - s)), v.lo << s};
+    }
+    // shifted right, the shifted-out bits jammed into bit 0
+    static inline U128 u128_shr_jam(U128 v, int s)
+    {
+        if (s <= 0)
+            return v;
+        if (s >= 128)
+            return U128{0, (v.hi | v.lo) != 0};
+        U128 r;
+        bool st;
+        if (s >= 64)
+        {
+            st = v.lo != 0 || (s > 64 && (v.hi << (128 - s)) != 0);
+            r = U128{0, s == 64 ? v.hi : v.hi >> (s - 64)};
+        }
+        else
+        {
+            st = (v.lo << (64 - s)) != 0;
+            r = U128{v.hi >> s, (v.lo >> s) | (v.hi << (64 - s))};
+        }
+        r.lo |= st;
+        return r;
+    }
+    // (-1)^s v 2^e as an XF of at most 62 bits (xf_n61), exact or with the shifted-out bits jammed into bit 0:
+    // enough for one rounding to at most 59 bits of precision
+    static inline XF xf_from128(bool s, U128 v, int e)
+    {
+        int n = u128_bitlen(v);
+        if (n <= 62)
+            return xf_fin(s, v.lo, e);
+        return xf_fin(s, u128_shr_jam(v, n - 62).lo, e + (n - 62));
+    }
     static inline XF xf_mul(XF a, XF b)
     {
         if (a.c == XF_NAN || b.c == XF_NAN)
@@ -62,26 +116,73 @@
                 return xf_nan();
             return xf_inf(s);
         }
-        return xf_fin(s, a.m * b.m, a.e + b.e);
+        return xf_from128(s, u128_mul(a.m, b.m), a.e + b.e);
     }
+    // a * b + c with one rounding: the product is exact (128 bits) when it is added
     static inline XF xf_fma(XF a, XF b, XF c, int rm)
     {
         XF p = xf_mul(a, b);
-        if (p.c == XF_FIN && c.c == XF_FIN && p.m == 0 && c.m == 0)
+        if (p.c != XF_FIN || c.c != XF_FIN)
+            return xf_add(p, c, rm);
+        if (p.m == 0 && c.m == 0)
             return xf_fin(p.s == c.s ? p.s : rm == RM_RM, 0, 0);
-        return xf_add(p, c, rm);
+        if (p.m == 0)
+            return c;
+        U128 P = u128_mul(a.m, b.m);
+        if (c.m == 0 || u128_bitlen(P) <= 62)
+            return xf_add(p, c, rm);
+        // both magnitudes with their leading bit at bit 125, the smaller one aligned (jammed) to the larger one
+        int sp = 125 - (u128_bitlen(P) - 1), sc = 125 - (xf_bitlen(c.m) - 1);
+        U128 x = u128_shl(P, sp), y = u128_shl(U128{0, c.m}, sc);
+        int ex = a.e + b.e - sp, ey = c.e - sc;
+        bool sx = p.s, sy = c.s;
+        if (ex < ey)
+        {
+            U128 t = x;
+            x = y;
+            y = t;
+            int te = ex;
+            ex = ey;
+            ey = te;
+            bool ts = sx;
+            sx = sy;
+            sy = ts;
+        }
+        y = u128_shr_jam(y, ex - ey);
+        U128 r;
+        bool rs = sx;
+        if (sx == sy)
+        {
+            r.lo = x.lo + y.lo;
+            r.hi = x.hi + y.hi + (r.lo < x.lo);
+        }
+        else
+        {
+            bool xge = x.hi > y.hi || (x.hi == y.hi && x.lo >= y.lo);
+            if (x.hi == y.hi && x.lo == y.lo)
+                return xf_fin(rm == RM_RM, 0, 0);
+            if (!xge)
+            {
+                U128 t = x;
+                x = y;
+                y = t;
+                rs = sy;
+            }
+            r.lo = x.lo - y.lo;
+            r.hi = x.hi - y.hi - (x.lo < y.lo);
+        }
+        return xf_from128(rs, r, ex);
     }
-    // quotient of finite nonzero values with >= p + 4 bits and a jammed sticky bit
+    // quotient of finite nonzero values with >= p + 4 bits and a jammed sticky bit (p <= 58)
     static inline XF xf_div_fin(XF x, XF y, int p)
     {
-        // mantissas normalized to p bits (p <= 30): q = (mx << (p + 4)) / my
+        // mantissas normalized to p bits: q = (mx << (p + 4)) / my, by restoring division
         int sx = p - xf_bitlen(x.m), sy = p - xf_bitlen(y.m);
-        uint64_t mx = x.m << sx, my = y.m << sy;
-        uint64_t num = mx << (p + 4);
-        uint64_t q = 0, r = 0;
-        for (int i = 2 * p + 4; i >= 0; i--)
+        uint64_t mx = sx >= 0 ? x.m << sx : x.m >> -sx, my = sy >= 0 ? y.m << sy : y.m >> -sy;
+        uint64_t q = mx >= my, r = mx >= my ? mx - my : mx;
+        for (int i = 0; i < p + 4; i++)
         {
-            r = (r << 1) | ((num >> i) & 1);
+            r <<= 1;
             q <<= 1;
             if (r >= my)
             {
@@ -117,17 +218,18 @@
             return x;
         if (x.s)
             return xf_nan();
-        // n = m * 2^k with 2 (p + 4) + 2 bits and an even exponent
+        // n = m * 2^k with 2 (p + 4) + 2 bits (p <= 58: at most 126) and an even exponent
         int k = 2 * (p + 4) + 2 - xf_bitlen(x.m);
         if (k < 0)
             k = 0;
         if ((x.e - k) & 1)
             k++;
-        uint64_t n = x.m << k;
+        U128 n = u128_shl(U128{0, x.m}, k);
         uint64_t r = 0, rem = 0;
-        for (int i = 62; i >= 0; i -= 2)
+        for (int i = 126; i >= 0; i -= 2)
         {
-            rem = (rem << 2) | ((n >> i) & 3);
+            uint64_t d = i >= 64 ? (n.hi >> (i - 64)) & 3 : (n.lo >> i) & 3;
+            rem = (rem << 2) | d;
             uint64_t t = (r << 2) | 1;
             r <<= 1;
             if (rem >= t)

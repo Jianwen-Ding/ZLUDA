@@ -168,6 +168,9 @@ PTX ──ZLUDA──▶ portable AIR (.metallib) ──llvm-air2agx──▶ AG
   gives each operation its PTX rounding and denormal mode (`!agx.keep-denormals` for IEEE binary32
   operations, which the AGX ALU otherwise flushes). Helpers can request IEEE binary32 operations with
   `__zluda_ieee_*_f32`.
+* Metal AIR (non-portable) has no `double`: `air_lower.cpp` (softF64) rewrites a kernel's binary64
+  operations, after inlining, into integer helpers on the bit patterns (`ptx/lib/metal_impl/softf64.inc`
+  and `fop_64`), correctly rounded in each operation's mode (the same mode-register dataflow).
 * Instructions outside ZLUDA's grammar are lowered by `ptx_parser/src/helpers.rs` and
   `helper_table/` (one module per family: video, misc, cvt, float, matrix, tensor, memory) to calls of
   helpers in `ptx/lib/metal_impl/*.inc`, written from PTX-formalization's Sail model.

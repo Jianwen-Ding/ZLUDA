@@ -108,7 +108,11 @@ def check_air(text):
 
 def air_case(path, p2m):
     """compile the module of a harness program, verify and check every kernel's AIR"""
-    module, _ = ptxconf.split_program(open(path, errors="replace").read())
+    src_text = open(path, errors="replace").read()
+    module, _ = ptxconf.split_program(src_text)
+    # a case's own requirements on its AIR: `// air-require: REGEX >= N` (all kernels' AIR together)
+    reqs = re.findall(r"^//\s*air-require:\s*(.+?)\s*>=\s*(\d+)\s*$", src_text, re.M)
+    all_air = []
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "m.ptx")
         open(src, "w").write(module)
@@ -132,6 +136,11 @@ def air_case(path, p2m):
             if v.returncode != 0:
                 problems.append("%s: verifier: %s" % (f, v.stderr.strip()[:300]))
             problems += ["%s: %s" % (f, x) for x in check_air(d.stdout)]
+            all_air.append(d.stdout)
+        for rx, n in reqs:
+            c = len(re.findall(rx, "\n".join(all_air)))
+            if c < int(n):
+                problems.append("air-require %s: %d, at least %s" % (rx, c, n))
         if problems:
             return {"air": "FAIL", "air_detail": "; ".join(problems)[:600]}
         return {"air": "OK", "air_detail": "%d kernel(s)" % len(files)}

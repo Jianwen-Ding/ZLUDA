@@ -5040,6 +5040,52 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
             u->eraseFromParent();
         }
     }
+    // Metal's atomics are relaxed: an acquire / release / seq_cst atomic is a relaxed one with a fence of its scope
+    // before it (release) and after it (acquire), as PTX's release and acquire patterns (memory consistency model:
+    // a release operation is a fence.acq_rel followed by a strong write, an acquire one a strong read followed by
+    // a fence.acq_rel)
+    for (Function &f : m)
+    {
+        SmallVector<Instruction *, 16> ordered;
+        for (Instruction &i : instructions(f))
+            if (isa<AtomicRMWInst>(&i) || isa<AtomicCmpXchgInst>(&i) ||
+                (isa<LoadInst>(&i) && cast<LoadInst>(&i)->isAtomic()) ||
+                (isa<StoreInst>(&i) && cast<StoreInst>(&i)->isAtomic()))
+                ordered.push_back(&i);
+        for (Instruction *i : ordered)
+        {
+            AtomicOrdering o = AtomicOrdering::Monotonic;
+            SyncScope::ID ss = SyncScope::System;
+            if (auto *ld = dyn_cast<LoadInst>(i))
+                o = ld->getOrdering(), ss = ld->getSyncScopeID();
+            else if (auto *st = dyn_cast<StoreInst>(i))
+                o = st->getOrdering(), ss = st->getSyncScopeID();
+            else if (auto *rmw = dyn_cast<AtomicRMWInst>(i))
+                o = rmw->getOrdering(), ss = rmw->getSyncScopeID();
+            else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(i))
+                o = cx->getSuccessOrdering(), ss = cx->getSyncScopeID();
+            if (ss == SyncScope::SingleThread)
+                continue;
+            bool rel = isReleaseOrStronger(o), acq = isAcquireOrStronger(o);
+            if (!rel && !acq)
+                continue;
+            if (rel)
+                new FenceInst(m.getContext(), AtomicOrdering::SequentiallyConsistent, ss, i);
+            if (acq && !isa<StoreInst>(i))
+                (new FenceInst(m.getContext(), AtomicOrdering::SequentiallyConsistent, ss))->insertAfter(i);
+            if (auto *ld = dyn_cast<LoadInst>(i))
+                ld->setOrdering(AtomicOrdering::Monotonic);
+            else if (auto *st = dyn_cast<StoreInst>(i))
+                st->setOrdering(AtomicOrdering::Monotonic);
+            else if (auto *rmw = dyn_cast<AtomicRMWInst>(i))
+                rmw->setOrdering(AtomicOrdering::Monotonic);
+            else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(i))
+            {
+                cx->setSuccessOrdering(AtomicOrdering::Monotonic);
+                cx->setFailureOrdering(AtomicOrdering::Monotonic);
+            }
+        }
+    }
     // ---- Phase 4: instruction / intrinsic lowering ----
     for (Function &f : m)
     {
@@ -5055,7 +5101,10 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
             else if (auto *fence = dyn_cast<FenceInst>(i))
             {
                 IRBuilder<> b(fence);
-                unsigned scope = fence->getSyncScopeID() == SyncScope::SingleThread ? SCOPE_THREADGROUP : SCOPE_DEVICE;
+                SyncScope::ID fs = fence->getSyncScopeID();
+                unsigned scope = fs == SyncScope::SingleThread || fs == m.getContext().getOrInsertSyncScopeID("workgroup")
+                                     ? SCOPE_THREADGROUP
+                                     : SCOPE_DEVICE;
                 callAir(b, "air.atomic.fence", b.getVoidTy(),
                         {b.getInt32(3), b.getInt32(MEMORY_ORDER_SEQ_CST), b.getInt32(scope)});
                 fence->eraseFromParent();

@@ -61,6 +61,14 @@ there for the others.
 No proprietary tool takes part. The PTX is written by hand or by `gen.py`: none comes from nvcc, and none is taken
 from other projects' corpora (some of those are nvcc output). No Apple compiler or Metal toolchain is used.
 
+## Memory ordering
+
+Metal's atomics are relaxed. `air_lower` puts a fence of the operation's scope before every release (or stronger)
+atomic and after every acquire (or stronger) one. `fence.sc` / `fence.acq_rel` / `membar` are fences of their scope.
+The Linux device runs on x86, whose ordering hides a missing fence, so `hand/message_passing` also states the
+fences its AIR must contain. A case can require things of its AIR with a comment line
+`// air-require: REGEX >= N`: the AIR of all its kernels must match REGEX at least N times.
+
 ## binary64 on the Metal path
 
 Metal has no `double`. `air_lower` (softF64) rewrites every binary64 operation of a kernel into integer helpers

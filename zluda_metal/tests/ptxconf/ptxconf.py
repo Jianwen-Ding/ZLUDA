@@ -165,7 +165,19 @@ def parse_launch(body):
     parts.append(cur)
     grid, block = dim(parts[0]), dim(parts[1])
     shared = int(parts[2].strip(), 0) if len(parts) > 2 else 0
-    return name, grid, block, shared, split_list(args)
+    # arguments: commas inside {...} (an array parameter's elements) do not separate them
+    out, depth, cur = [], 0, ""
+    for c in args:
+        depth += c == "{"
+        depth -= c == "}"
+        if c == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += c
+    if cur.strip():
+        out.append(cur.strip())
+    return name, grid, block, shared, out
 
 
 def kernel_params(module, name):
@@ -526,6 +538,17 @@ def run_program(path, lib):
                         if b.ptr is None:
                             b.ptr = cuda.alloc(bytes(b.data))
                         v = b.ptr.to_bytes(8, "little")
+                    elif i < len(ptys) and ptys[i][1] is not None:
+                        # an array parameter (a struct passed by value): {e0, e1, ...} of the element type, the
+                        # rest zero
+                        ty, n = ptys[i]
+                        if ty not in SIZES or not a.startswith("{"):
+                            raise Unsupported("array param " + a[:40])
+                        els = split_list(a)
+                        if len(els) > n:
+                            raise Unsupported("array param: %d elements for %d" % (len(els), n))
+                        v = b"".join(parse_value(e, ty).to_bytes(SIZES[ty], "little") for e in els)
+                        v = v.ljust(n * SIZES[ty], b"\0")
                     else:
                         ty = ptys[i][0] if i < len(ptys) else "u64"
                         if ty not in SIZES:

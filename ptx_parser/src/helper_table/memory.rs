@@ -799,8 +799,19 @@ pub(super) fn lower<'i>(opcode: &str, base: &str, m: &[&str], ops: &[HOp<'i>]) -
                 arguments: ast::LdArgs { dst: d.op.clone(), src: a },
             }))
         }
-        // fence.proxy.* (asynchronous operations complete at issue), and the fence forms the grammar lacks: a
-        // SIMD group runs until a barrier, so no reordering is observable
+        // fence.sc / fence.acq_rel (and fence.mbarrier_init.release.cluster): a memory fence of the scope (a cluster
+        // is ordered at the device's); SIMD groups run concurrently and memory is weakly ordered on Metal
+        "fence" if ops.is_empty() && !has(m, "proxy") && (has(m, "sc") || has(m, "acq_rel") || has(m, "release")) => {
+            let data = if has(m, "cta") {
+                crate::MemScope::Cta
+            } else if has(m, "sys") {
+                crate::MemScope::Sys
+            } else {
+                crate::MemScope::Gpu
+            };
+            Some(Ok(ast::Instruction::Membar { data }))
+        }
+        // fence.proxy.*: the asynchronous proxies' operations complete at issue here, so they are ordered already
         "fence" if ops.len() <= 2 => Call::new("mem_fence").build(),
         "isspacep" => {
             // isspacep.space p, a;  a is a generic address (decided statically, air_lower.cpp resolveIsSpacep)

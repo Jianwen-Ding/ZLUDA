@@ -28,6 +28,8 @@ Everything is built and tested with clang.
 | `../ptx/lib/zluda_ptx_metal_impl.cpp` | Metal versions of the `__zluda_ptx_impl_*` helpers (sregs, shuffles, votes, bit ops, ...) compiled to bitcode by clang at build time |
 | `cpp/metal_backend.cpp` | metal-cpp runtime: buffers, libraries, pipelines, dispatch |
 | `src/cuda.rs`, `src/cuda/*.rs` | CUDA driver API exported from `libzluda_metal.so`/`.dylib` (use it as `libcuda.so.1`); see [The CUDA driver API](#the-cuda-driver-api) |
+| `src/blas.rs`, `src/blaslt.rs`, `src/fft.rs`, `src/rand.rs`, `src/sparse.rs`, `src/solver.rs`, `src/nvml.rs` | cuBLAS, cuBLASLt, cuFFT, cuRAND, cuSPARSE, cuSOLVER and NVML; see [cuBLAS](#cublas-srcblasrs) and [The other CUDA libraries](#the-other-cuda-libraries) |
+| `mlir/`, `{blas,fft,rand,sparse}/gen_kernels.py` | the libraries' device code: MLIR GPU dialect generators and the MLIR -> AIR -> AGX build |
 | `linux_shim/` | Linux test harness: an objc-compatible runtime + Foundation subset and a software `MTLDevice` that JIT-executes AIR, so the real metal-cpp code path runs on Linux |
 | `tests/` | cargo tests and the clang-only end-to-end suite |
 
@@ -181,9 +183,10 @@ PTX ──ZLUDA──▶ portable AIR (.metallib) ──llvm-air2agx──▶ AG
 The library also exports cuBLAS's entry points (an application linked with cuBLAS uses it through a
 `libcublas.so.12` link to `libzluda_metal.so`), on the AGX backend. Its device code is written in MLIR's GPU
 dialect (`blas/gen_kernels.py`) and compiled by the LLVM fork's MLIR, GPU -> AIR -> AGX object
-(`blas/build.sh`: `convert-gpu-to-air`, `gpu-module-to-binary` with `#air.target<chip = "agx-g14c">`); build.rs
-runs it when `mlir-opt` exists (`ZLUDA_MLIR_OPT`, or `../../llvm-project/build/bin/mlir-opt`, a build with
-`-DLLVM_ENABLE_PROJECTS=mlir`) and otherwise uses the checked-in `blas/zluda_blas.agx.o`.
+(`mlir/build.sh`, shared by every library: `convert-gpu-to-air`, `gpu-module-to-binary` with
+`#air.target<chip = "agx-g14c">`); build.rs runs it when `mlir-opt` exists (`ZLUDA_MLIR_OPT`, or
+`../../llvm-project/build/bin/mlir-opt`, a build with `-DLLVM_ENABLE_PROJECTS=mlir`) and otherwise uses the
+checked-in `blas/zluda_blas.agx.o`.
 
 * handle, stream, pointer mode (host and device scalars), math mode, atomics mode, SM count target, workspace,
   `GetProperty`, `GetCudartVersion`; `Set/GetVector`, `Set/GetMatrix` and their `Async` forms (synchronous)
@@ -195,9 +198,10 @@ runs it when `mlir-opt` exists (`ZLUDA_MLIR_OPT`, or `../../llvm-project/build/b
   `gemm gemm3m gemmStridedBatched gemmBatched`; `Hgemm`, `HgemmStridedBatched`, `GemmEx`, `GemmStridedBatchedEx`,
   `GemmBatchedEx` for f16 / bf16 data (float accumulation, output in the data type or f32), f32 and f64
 * the `_64` entry points of all of these (dimensions beyond int32: `CUBLAS_STATUS_NOT_SUPPORTED`)
+* S / D `getrfBatched getrsBatched getriBatched matinvBatched geqrfBatched` (on cuSOLVER's code, `src/solver.rs`)
 * not implemented (not exported): the complex level 2 / 3 routines other than gemv / gemm (hemv, herk, ...), `Icamax`,
-  `Crot` with a complex sine, packed rank updates (`spr`, `spr2`), the batched LU / QR / least-squares routines,
-  cublasLt; matrices beyond 2^31 elements
+  `Crot` with a complex sine, packed rank updates (`spr`, `spr2`), `gelsBatched` and the complex batched LU / QR;
+  matrices beyond 2^31 elements
 
 Argument checks follow cuBLAS's documented rules (`CUBLAS_STATUS_INVALID_VALUE` for bad enums, negative
 dimensions, short leading dimensions, zero increments, in-place geam other than C = A / B). How the routines map
@@ -239,6 +243,54 @@ Double precision is emulated (AIR's portable passes). `tests/blas/test_blas.py` 
 numpy (transposes, leading dimensions, negative increments, batches, both pointer modes, structured storage,
 argument errors). The kernels' object is 376 KB (49 kernels; the f64 ones are most of it: emulated doubles); it
 loads in 0.3 ms (kernels' code is copied out when first used).
+
+### The other CUDA libraries
+
+Like cuBLAS, these are exported from `libzluda_metal.so` and serve applications linked with NVIDIA's libraries
+through links named after them: `libcublasLt.so.12`, `libcufft.so.11`, `libcurand.so.10`, `libcusparse.so.12`,
+`libcusolver.so.11`, `libnvidia-ml.so.1`. They are written from the libraries' documented APIs and published
+algorithms (no NVIDIA header or binary is used), and run on the AGX backend (`ZLUDA_METAL_BACKEND=agx`). Device
+code is MLIR GPU dialect written by each library's `gen_kernels.py` (on `mlir/mlirgen.py`, a small SSA emitter)
+and built like cuBLAS's (`mlir/build.sh`; checked-in objects `{fft,rand,sparse}/zluda_*.agx.o` when there is no
+`mlir-opt`). Calls are synchronous; streams are recorded. `ZLUDA_LIB_TRACE=1` prints why a call failed.
+
+* **cuBLASLt** (`src/blaslt.rs`): `cublasLtMatmul` with its descriptors, layouts, preferences and
+  `MatmulAlgoGetHeuristic` (one algorithm), on cuBLAS's GemmEx kernels: f32, f64, f16 and bf16 (f16 / bf16 or f32
+  output), column- and row-major layouts in any mix (each case is one column-major GEMM), strided batches with
+  broadcast operands, host or device scalars, and the `DEFAULT`, `RELU`, `BIAS`, `RELU_BIAS`, `GELU`, `GELU_BIAS`
+  epilogues (applied to D on the host, over shared memory). Not supported: auxiliary-output and gradient epilogues,
+  the tiled int8 orders, FP8.
+* **cuFFT** (`src/fft.rs`, `fft/gen_kernels.py`): plans `Plan1d/2d/3d/Many`, `MakePlan*` (and `Many64`),
+  `Estimate*`, `GetSize*`, work areas; `ExecC2C/Z2Z/R2C/D2Z/C2R/Z2D` in place or out of place, batched, advanced
+  layouts (`inembed` / `onembed`, strides, distances). Each axis is a chain of Stockham autosort passes of radix 16,
+  8, 4, 2, 3, 5, 7, 11 or 13 (a thread per butterfly, twiddles from a table computed in f64 on the host, exact at
+  quarter turns); other prime factors use Bluestein's algorithm (a chirp-z convolution by a power-of-two FFT).
+  The inverse is conj(F(conj x)) and is unnormalized, as in cuFFT. Real transforms gather to complex, transform
+  and scatter the Hermitian half.
+* **cuRAND** host API (`src/rand.rs`, `rand/gen_kernels.py`): generators (device and host), seeds, offsets,
+  orderings, `Generate`, `GenerateLongLong`, uniform, normal, log-normal (f32 / f64) and Poisson. Every
+  pseudo-random type is our own Philox4x32-10 stream (counter-based, so offsets skip exactly; the streams are
+  not NVIDIA's, so values differ from cuRAND's); normals by Box-Muller, Poisson by inversion (lambda < 12) or
+  PTRS. Quasi-random: Sobol 32 / 64 and their scrambled forms, up to 20000 dimensions, with direction numbers
+  from our own primitive polynomials and initial values; normals from Sobol points by the inverse normal CDF.
+* **cuSPARSE** generic API (`src/sparse.rs`, `sparse/gen_kernels.py`): `SpMV`, `SpMM`, `Axpby`, `Gather`,
+  `Scatter`, `SpVV`, `SparseToDense`, `DenseToSparse` (CSR), `Xcoo2csr`, `Xcsr2coo`, `Csr2cscEx2`, and the
+  descriptors (CSR, CSC, COO; 32 / 64-bit indices; zero- or one-based; s / d / c / z values; const forms).
+  Products run on CSR (a SIMD group per row for SpMV); other formats and transposes are converted on the device
+  by a counting sort (atomic counts, a scan, a fill and a per-row sort).
+* **cuSOLVER** dense (`src/solver.rs`): S / D `getrf getrs potrf potrs potrfBatched potrsBatched geqrf orgqr ormqr
+  syevd gesvd`, the 64-bit `cusolverDnX` forms of getrf, getrs, potrf, potrs, geqrf and syevd, and their
+  `bufferSize` queries. LU and Cholesky are blocked right-looking factorizations (32-column panels) on cuBLAS's
+  kernels (iamax / swap / scal / ger in the panel, trsm and gemm / syrk on the trailing matrix); QR is Householder
+  (LAPACK's dlarfg / dlarf / dorg2r) by gemv and ger. syevd (cyclic Jacobi) and gesvd (one-sided Jacobi, m >= n)
+  run in f64 on the host over shared memory. Not implemented: complex types, `sytrf`, `gesvdj`, `syevj`, the
+  64-bit `Xgesvd`.
+* **NVML** (`src/nvml.rs`): init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,
+  memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists
+  (empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`.
+
+Tests (numpy / scipy references, on the AGX backend): `tests/{blaslt,fft,rand,sparse,solver,nvml}/test_*.py
+--lib target/debug/libzluda_metal.so`.
 
 ### Device runtime (`src/device_rt.rs`, `ptx/lib/metal_impl/devrt.inc`)
 

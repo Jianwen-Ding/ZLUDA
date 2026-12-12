@@ -559,7 +559,7 @@ unsafe fn ptrs(p: *const *const c_void, i: c_int) -> Result<u64, cublasStatus_t>
 
 // ------------------------------------------------------------------------------------------------- mixed precision
 
-fn half_to_f32(h: u16) -> f32 {
+pub(crate) fn half_to_f32(h: u16) -> f32 {
     let s = ((h >> 15) as u32) << 31;
     let e = ((h >> 10) & 31) as i32;
     let m = (h & 1023) as u32;

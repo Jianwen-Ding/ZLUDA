@@ -6,6 +6,7 @@
 //! and can be used as `libcuda.so.1`.
 pub mod agx;
 pub mod blas;
+pub mod blaslt;
 pub mod fft;
 mod backend;
 pub mod compile;

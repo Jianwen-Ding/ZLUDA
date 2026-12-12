@@ -102,7 +102,7 @@ def pairs(xs, ys, rng, extra):
 # --------------------------------------------------------------------------------------------- PTX templates
 # operand kinds: ptx type of the value; how it is held in a buffer and in a register
 def buf_type(t):
-    return {"pred": "u32", "u8": "u8", "s8": "u8", "b8": "u8", "f16x2": "b32", "bf16x2": "b32"}.get(t, t)
+    return {"pred": "u32", "u8": "u8", "s8": "u8", "b8": "u8", "f16x2": "b32", "bf16x2": "b32", "f32x2": "b64"}.get(t, t)
 
 
 def reg_type(t):
@@ -114,15 +114,19 @@ def reg_type(t):
         return "b16"
     if t in ("f16x2", "bf16x2"):
         return "b32"
+    if t == "f32x2":
+        return "b64"
     return t
 
 
 def ld_type(t):
-    return {"u8": "u8", "s8": "u8", "b8": "u8", "f16": "b16", "bf16": "b16", "f16x2": "b32", "bf16x2": "b32"}.get(t, t)
+    return {"u8": "u8", "s8": "u8", "b8": "u8", "f16": "b16", "bf16": "b16", "f16x2": "b32", "bf16x2": "b32",
+            "f32x2": "b64"}.get(t, t)
 
 
 def size(t):
-    return {"pred": 4, "u8": 1, "s8": 1, "b8": 1, "f16x2": 4, "bf16x2": 4}.get(t, R.width(t) // 8 if t in R.WIDTH else 4)
+    return {"pred": 4, "u8": 1, "s8": 1, "b8": 1, "f16x2": 4, "bf16x2": 4, "f32x2": 8}.get(
+        t, R.width(t) // 8 if t in R.WIDTH else 4)
 
 
 def out_store(t):
@@ -136,6 +140,8 @@ def out_store(t):
         return t, "b16"
     if t in ("f16x2", "bf16x2"):
         return "b32", "b32"
+    if t == "f32x2":
+        return "b64", "b64"
     return t, t
 
 
@@ -162,7 +168,8 @@ def kernel(instr, ins, outs, version="8.0", target="sm_80", extra_regs=""):
             body.append("    ld.global.%s %%%s, [%%ptr];" % (ld_type(t), nm))
     for k, t in enumerate(outs):
         regs.append("    .reg .%s %%d%d;" % (reg_type(t), k))
-    body.append("    " + instr.format(d0="%d0", d1="%d1", a="%a", b="%b", c="%c", e="%e"))
+    dn = {"d%d" % k: "%%d%d" % k for k in range(max(2, len(outs)))}
+    body.append("    " + instr.format(a="%a", b="%b", c="%c", e="%e", **dn))
     for k, t in enumerate(outs):
         bt, st = out_store(t)
         body.append("    ld.param.u64 %%ptr, [p_d%d];" % k)
@@ -212,14 +219,15 @@ def chunked(vals, per=8):
 
 
 def expect_elems(t, v):
-    """the .expect elements of one result: f16x2 / bf16x2 results are checked as two halves"""
-    if t in ("f16x2", "bf16x2"):
+    """the .expect elements of one result: f16x2 / bf16x2 / f32x2 results are checked as two lanes"""
+    if t in ("f16x2", "bf16x2", "f32x2"):
         h = t[:-2]
+        lw = 32 if t == "f32x2" else 16
         if v is NAN:
             raise ValueError("packed NaN")
         if isinstance(v, tuple):
             return [lit(x, h) for x in v]
-        return [lit(v & 0xFFFF, h), lit(v >> 16, h)]
+        return [lit(v & ((1 << lw) - 1), h), lit(v >> lw, h)]
     if t in ("u8", "s8", "b8"):
         return [lit(v, "u16")]
     bt, _ = out_store(t)
@@ -235,7 +243,7 @@ def program(name, desc, instr, ins, outs, vectors, ref, spec, tol=None, version=
             r = (r,)
         if any(x is None for x in r):
             continue
-        if any(x is NAN for x, t in zip(r, outs) if t in ("f16x2", "bf16x2")):
+        if any(x is NAN for x, t in zip(r, outs) if t in ("f16x2", "bf16x2", "f32x2")):
             continue
         if any(isinstance(x, tuple) and NAN in x for x in r):
             r = tuple(tuple(NAN if y is NAN else y for y in x) if isinstance(x, tuple) else x for x in r)
@@ -262,7 +270,7 @@ def program(name, desc, instr, ins, outs, vectors, ref, spec, tol=None, version=
         elems = []
         for r in results:
             elems += expect_elems(t, r[k])
-        et = t[:-2] if t in ("f16x2", "bf16x2") else ("u16" if t in ("u8", "s8", "b8") else out_store(t)[0])
+        et = t[:-2] if t in ("f16x2", "bf16x2", "f32x2") else ("u16" if t in ("u8", "s8", "b8") else out_store(t)[0])
         mods = ""
         if et in ("f16", "bf16", "f32", "f64"):
             if "nan" in elems:
@@ -1414,6 +1422,8 @@ def build():
     gen_half(rng)
     gen_cvt(rng)
     gen_more(random.Random(20261214))
+    import gen_alu
+    gen_alu.build(sys.modules[__name__], random.Random(20261215))
     return CASES
 
 

@@ -463,6 +463,20 @@
         return r;
     }
 
+    // mul.{bf16x2,f16x2}.atype.ctype d, a, c with a cross-type c (ISA 9.7.5.4): d[i] = a[i] * convert(c[i]),
+    // the conversion and the product to nearest; ctrl as fop with the c type in bits 20-23
+    uint32_t FUNC(fmul_cross)(uint32_t a, uint32_t c, uint32_t ctrl)
+    {
+        uint32_t t = (ctrl >> 4) & 15, ct = (ctrl >> 20) & 15;
+        uint32_t r = 0;
+        for (int i = 0; i < 2; i++)
+        {
+            uint64_t cv = xfin(xdec_t((c >> (16 * i)) & 0xFFFF, ct, false), t, RM_RN, 0, 0, 0, false);
+            r |= (uint32_t)f_elem((a >> (16 * i)) & 0xFFFF, cv, 0, (ctrl & ~(15u << 20) & ~F_PK & ~15u) | 2u) << (16 * i);
+        }
+        return r;
+    }
+
     // ---------------------------------------------------------------- alternate floating point x4 (exec_altfp)
     // element type codes: 0 e5m2x4 1 e4m3x4 2 e3m2x4 3 e2m3x4 4 e2m1x4 5 e2m1p4x4 6 ue8m0x4
     static inline XF alt4_elem(uint32_t k, uint32_t v, int i)
@@ -520,6 +534,32 @@
     // cmp code: 0 eq 1 ne 2 lt 3 le 4 gt 5 ge 6 equ 7 neu 8 ltu 9 leu 10 gtu 11 geu 12 num 13 nan
     static inline bool f_cmp(uint32_t cmpc, uint32_t t, uint64_t a, uint64_t b, bool ftz)
     {
+        if (t_int(t))
+        {
+            // integer sources (set / setp with an f16 / bf16 destination or two destinations): the
+            // width and signedness of the type; lo ls hi hs are lt le gt ge on unsigned types
+            int w = t_iw(t);
+            uint64_t m = w == 64 ? ~0ull : (1ull << w) - 1;
+            a &= m;
+            b &= m;
+            int c;
+            if (t_signed(t))
+            {
+                int64_t x = (int64_t)(a << (64 - w)) >> (64 - w), y = (int64_t)(b << (64 - w)) >> (64 - w);
+                c = x < y ? -1 : x > y;
+            }
+            else
+                c = a < b ? -1 : a > b;
+            switch (cmpc % 6)
+            {
+            case 0: return c == 0;
+            case 1: return c != 0;
+            case 2: return c < 0;
+            case 3: return c <= 0;
+            case 4: return c > 0;
+            default: return c >= 0;
+            }
+        }
         if (ftz)
         {
             a = flush_bits(a, t);
@@ -553,11 +593,13 @@
         default: return v;
         }
     }
-    // ctrl: 0-3 cmp, 4-7 source type, 8 packed source, 9-10 BoolOp (0 none 1 and 2 or 3 xor), 11 .ftz, 12 negate c
+    // ctrl: 0-3 cmp, 4-7 source type (bit 13: + 16, the integer types), 8 packed source, 9-10 BoolOp (0 none 1 and
+    // 2 or 3 xor), 11 .ftz, 12 negate c
+    static inline uint32_t cmp_t(uint32_t ctrl) { return ((ctrl >> 4) & 15) | ((ctrl >> 9) & 16); }
     typedef uint32_t PredPair __attribute__((ext_vector_type(2)));
     PredPair FUNC(fsetp_pair)(uint32_t a, uint32_t b, bool c, uint32_t ctrl)
     {
-        uint32_t t = (ctrl >> 4) & 15, bop = (ctrl >> 9) & 3;
+        uint32_t t = cmp_t(ctrl), bop = (ctrl >> 9) & 3;
         bool cc = (ctrl & (1u << 12)) ? !c : c;
         bool r0 = bool_op(bop, f_cmp(ctrl & 15, t, a & 0xFFFF, b & 0xFFFF, ctrl & (1u << 11)), cc);
         bool r1 = bool_op(bop, f_cmp(ctrl & 15, t, a >> 16, b >> 16, ctrl & (1u << 11)), cc);
@@ -568,16 +610,36 @@
     bool FUNC(fsetp_16)(uint16_t a, uint16_t b, bool c, uint32_t ctrl);
     bool FUNC(fsetp_32)(uint32_t a, uint32_t b, bool c, uint32_t ctrl)
     {
-        uint32_t t = (ctrl >> 4) & 15, bop = (ctrl >> 9) & 3;
+        uint32_t t = cmp_t(ctrl), bop = (ctrl >> 9) & 3;
         bool cc = (ctrl & (1u << 12)) ? !c : c;
         return bool_op(bop, f_cmp(ctrl & 15, t, a, b, ctrl & (1u << 11)), cc);
     }
     bool FUNC(fsetp_16)(uint16_t a, uint16_t b, bool c, uint32_t ctrl)
     {
-        uint32_t t = (ctrl >> 4) & 15, bop = (ctrl >> 9) & 3;
+        uint32_t t = cmp_t(ctrl), bop = (ctrl >> 9) & 3;
         bool cc = (ctrl & (1u << 12)) ? !c : c;
         return bool_op(bop, f_cmp(ctrl & 15, t, a, b, ctrl & (1u << 11)), cc);
     }
+    bool FUNC(fsetp_64)(uint64_t a, uint64_t b, bool c, uint32_t ctrl)
+    {
+        uint32_t t = cmp_t(ctrl), bop = (ctrl >> 9) & 3;
+        bool cc = (ctrl & (1u << 12)) ? !c : c;
+        return bool_op(bop, f_cmp(ctrl & 15, t, a, b, ctrl & (1u << 11)), cc);
+    }
+    // setp.CmpOp{.BoolOp}{.ftz}.type p|q, a, b{, {!}c} on a scalar type (ISA 9.7.7.2):
+    // p = BoolOp(t, c), q = BoolOp(!t, c)
+#define FSETP2(SN, ST) \
+    PredPair FUNC(fsetp2_##SN)(ST a, ST b, bool c, uint32_t ctrl) \
+    { \
+        uint32_t t = cmp_t(ctrl), bop = (ctrl >> 9) & 3; \
+        bool cc = (ctrl & (1u << 12)) ? !c : c; \
+        bool v = f_cmp(ctrl & 15, t, a, b, ctrl & (1u << 11)); \
+        return PredPair{bool_op(bop, v, cc), bool_op(bop, !v, cc)}; \
+    } \
+    bool FUNC(fsetp2_##SN##_hi)(ST a, ST b, bool c, uint32_t ctrl) { return __zluda_ptx_impl_fsetp2_##SN(a, b, c, ctrl).y; }
+    FSETP2(16, uint16_t)
+    FSETP2(32, uint32_t)
+    FSETP2(64, uint64_t)
     // set: dst type in bits 16-20 (cvt type codes), its "true" value 1.0 or all ones
     static inline uint64_t set_true(uint32_t dt)
     {
@@ -603,6 +665,8 @@
     FSET(32, uint32_t, 16, uint16_t)
     FSET(16, uint16_t, 32, uint32_t)
     FSET(32, uint32_t, 32, uint32_t)
+    FSET(16, uint16_t, 64, uint64_t)
+    FSET(32, uint32_t, 64, uint64_t)
 
     // RN(sqrt x) of a binary32 x with IEEE subnormals: a subnormal m 2^-149 = 2m 2^-150 has the root
     // RN(sqrt(2m)) 2^-75 (2m < 2^24 converts exactly; the scaling is exact, the root normal), so the root itself
@@ -1009,6 +1073,21 @@
         XF q = xround_v(v, 21, -1022, 1023, RM_RN, 0, 0, false);
         uint64_t e = xenc_ieee(xround_t(q, T_F64, RM_RN, 0, 0, false), 53, 11, 64);
         return flush_bits(e, T_F64) & hi;
+    }
+
+    // rsqrt.approx.f64 (ISA 9.7.3.16, subnormals supported): 1 / sqrt(a) from the root to 57 bits, the quotient
+    // rounded once to nearest
+    uint64_t FUNC(frsqrt_f64)(uint64_t a)
+    {
+        XF x = xdec_t(a, T_F64, false);
+        if (x.c == XF_NAN || (x.s && !(x.c == XF_FIN && x.m == 0)))
+            return 0x7FFFFFFFFFFFFFFFull;
+        if (x.c == XF_INF)
+            return 0;
+        if (x.m == 0)
+            return (x.s ? 1ull << 63 : 0) | 0x7FF0000000000000ull;
+        XF one = xdec_t(0x3FF0000000000000ull, T_F64, false);
+        return xfin(xf_div(one, xf_sqrt(x, 53), 53), T_F64, RM_RN, 0, 0, 0, false);
     }
 
     // div.approx{.ftz}.f32 (divApprox): the quotient correctly rounded, except for 2^126 < |b|
@@ -1465,6 +1544,28 @@
 #undef ND_FMA
     uint32_t FUNC(fsincos_f32)(uint32_t a, uint32_t ctrl)
     {
+        if (ctrl & 2)
+        {
+            // .2pi (ISA 9.7.3.18 / 9.7.3.19): a in cycles. a - n for the nearest integer n is exact (both are
+            // multiples of the ulp of a, |a - n| <= 1/2), then the angle 2 pi (a - n) in [-pi, pi]
+            uint32_t ua = a & 0x7FFFFFFFu;
+            if ((ctrl & F_FTZ) && ua < 0x00800000u)
+                a &= 0x80000000u;
+            else if (ua < 0x7F800000u)
+            {
+                float x = __builtin_bit_cast(float, a);
+                float r = 0.0f;
+                if (ua < 0x4B000000u) // |a| < 2^23; beyond, a is an integer
+                {
+                    int n = (int)(x + (x < 0.0f ? -0.5f : 0.5f));
+                    r = x - (float)n;
+                }
+                a = __builtin_bit_cast(uint32_t, __zluda_nd_fmul_f32(r, 6.28318530717958647692f));
+                if (r == 0.0f)
+                    a = 0;
+            }
+            ctrl &= ~2u;
+        }
         bool issin = !(ctrl & 1), ftz = ctrl & F_FTZ;
         uint32_t pf = ftz ? PF_FTZ : 0;
 #ifndef ZLUDA_NO_FAST_PATHS
@@ -1618,4 +1719,10 @@
     {
         int32_t v = isMax ? (a > b ? a : b) : (a < b ? a : b);
         return v < 0 ? 0 : v;
+    }
+    // add.sat.u32 (ISA 9.7.1.1): the sum clamped to 0..0xFFFFFFFF
+    uint32_t FUNC(iadd_sat_u32)(uint32_t a, uint32_t b)
+    {
+        uint32_t r = a + b;
+        return r < a ? 0xFFFFFFFFu : r;
     }

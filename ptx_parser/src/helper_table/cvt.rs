@@ -325,10 +325,7 @@ pub(crate) fn grammar_override<'i, 'e>(
                 _ => "unsupported form".into(),
             };
             errors.push(PtxError::Todo(format!("cvt.{}: {e}", m.join("."))));
-            Some(ast::Instruction::Helper {
-                data: ast::HelperData::new("unsupported"),
-                arguments: ast::HelperArgs { dst: None, dst2: None, src1: None, src2: None, src3: None, src4: None, src5: None, src6: None },
-            })
+            Some(ast::Instruction::helper_without_operands("unsupported"))
         }
     }
 }

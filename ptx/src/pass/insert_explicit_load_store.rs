@@ -397,21 +397,14 @@ impl<'a, 'input> ast::VisitorMap<SpirvWord, SpirvWord, TranslateError>
     ) -> Result<SpirvWord, TranslateError> {
         if let Some(remap) = self.variables.get(&ident) {
             // a parameter used as a value (the `kparam+imm` of `cvta.param.u64 d, kparam+imm`, which
-            // expand_operands turns into an add): its address in its new space (insert_implicit_conversions takes it)
-            if let (
-                RemapAction::LDStSpaceChange { name, .. },
-                false,
-                Some((_, ast::StateSpace::Reg)),
-            ) = (remap, is_dst, type_space)
-            {
-                return Ok(*name);
-            }
-            // a kernel parameter as a .param::entry pointer operand of a helper function
-            // (tensormap.query.alloc_class_large.param [kparam])
+            // expand_operands turns into an add) or as a .param::entry pointer operand of a helper function
+            // (tensormap.query.alloc_class_large.param [kparam]): its address in its new space
             if let (RemapAction::LDStSpaceChange { name, new_space, .. }, false, Some((_, space))) =
                 (remap, is_dst, type_space)
             {
-                if space == *new_space && space == ast::StateSpace::ParamEntry {
+                if space == ast::StateSpace::Reg
+                    || (space == ast::StateSpace::ParamEntry && *new_space == ast::StateSpace::ParamEntry)
+                {
                     return Ok(*name);
                 }
             }

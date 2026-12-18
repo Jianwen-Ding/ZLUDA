@@ -2259,14 +2259,8 @@ impl SetpData {
         ftz: bool,
         type_: ScalarType,
     ) -> Self {
-        let flush_to_zero = match (ftz, type_) {
-            (_, ScalarType::F32) => Some(ftz),
-            // ".ftz applies only to .f32 comparisons": accepted and ignored for other types
-            _ => {
-                let _ = &state;
-                None
-            }
-        };
+        // ".ftz applies only to .f32 comparisons": accepted and ignored for other types
+        let flush_to_zero = (type_ == ScalarType::F32).then_some(ftz);
         let type_kind = type_.kind();
         let cmp_op = if type_kind == ScalarKind::Float {
             SetpCompareOp::Float(SetpCompareFloat::from(cmp_op))
@@ -3083,6 +3077,25 @@ impl SuldData {
     }
 }
 
+
+impl<T: Operand> Instruction<T> {
+    /// `Instruction::Helper` of `__zluda_ptx_impl_<name>` without operands
+    pub fn helper_without_operands(name: impl Into<String>) -> Self {
+        Instruction::Helper {
+            data: HelperData::new(name),
+            arguments: HelperArgs {
+                dst: None,
+                dst2: None,
+                src1: None,
+                src2: None,
+                src3: None,
+                src4: None,
+                src5: None,
+                src6: None,
+            },
+        }
+    }
+}
 
 /// Operand slots of `Instruction::Helper`: 0 = dst, 1 = dst2, 2.. = src1..src6.
 #[derive(Clone, PartialEq)]

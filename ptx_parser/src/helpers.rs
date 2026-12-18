@@ -281,19 +281,7 @@ fn helper_instruction_impl<'a, 'input>(
         Some(Err(e)) => {
             stream.input = &toks[end..];
             stream.state.errors.push(PtxError::Todo(format!("{opcode}: {e}")));
-            Ok(ast::Instruction::Helper {
-                data: ast::HelperData::new("unsupported"),
-                arguments: ast::HelperArgs {
-                    dst: None,
-                    dst2: None,
-                    src1: None,
-                    src2: None,
-                    src3: None,
-                    src4: None,
-                    src5: None,
-                    src6: None,
-                },
-            })
+            Ok(ast::Instruction::helper_without_operands("unsupported"))
         }
         None => Err(ErrMode::from_error_kind(stream, ErrorKind::Verify)),
     }

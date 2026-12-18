@@ -4514,10 +4514,7 @@ derive_parser!(
     prefetch{.space}.level [a] => {
         // a cache hint without effect on the results: a no-op helper (helper_table/memory.rs)
         let _ = (space, level, a);
-        ast::Instruction::Helper {
-            data: ast::HelperData::new("mem_nop"),
-            arguments: ast::HelperArgs { dst: None, dst2: None, src1: None, src2: None, src3: None, src4: None, src5: None, src6: None },
-        }
+        ast::Instruction::helper_without_operands("mem_nop")
     }
 
     .space: StateSpace =    { .global, .local };

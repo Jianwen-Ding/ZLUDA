@@ -169,422 +169,149 @@ impl Module {
     }
 }
 
-#[derive(Ord, PartialOrd, Eq, PartialEq, Hash, Copy, Clone, EnumIter)]
-enum PtxSpecialRegister {
-    Tid,
-    Ntid,
-    Ctaid,
-    Nctaid,
-    Clock,
-    LanemaskLe,
-    LanemaskLt,
-    LanemaskGe,
-    Laneid,
-    ClusterCtarank,
-    ClusterNctarank,
-    Clusterid,
-    Nclusterid,
-    ClusterCtaid,
-    ClusterNctaid,
-    IsExplicitCluster,
-    LanemaskEq,
-    LanemaskGt,
-    Clock64,
-    /// %clock_hi: the upper 32 bits of %clock64 (PTX ISA 10.23)
-    ClockHi,
-    Globaltimer,
-    GlobaltimerLo,
-    GlobaltimerHi,
-    Warpid,
-    Nwarpid,
-    Warpsize,
-    Smid,
-    Nsmid,
-    Gridid,
-    DynamicSmemSize,
-    TotalSmemSize,
-    AggrSmemSize,
-    ReservedSmemOffsetBegin,
-    ReservedSmemOffsetEnd,
-    ReservedSmemOffsetCap,
-    ReservedSmemOffset0,
-    ReservedSmemOffset1,
-    Perctamemoryoffset,
-    Perctamemorysize,
-    CurrentGraphExec,
-    /// %locality_domain_id / %locality_domain_supplemental_sm (PTX ISA 10.36, 10.37)
-    LocalityDomainId,
-    LocalityDomainSupplementalSm,
-    Envreg0,
-    Envreg1,
-    Envreg2,
-    Envreg3,
-    Envreg4,
-    Envreg5,
-    Envreg6,
-    Envreg7,
-    Envreg8,
-    Envreg9,
-    Envreg10,
-    Envreg11,
-    Envreg12,
-    Envreg13,
-    Envreg14,
-    Envreg15,
-    Envreg16,
-    Envreg17,
-    Envreg18,
-    Envreg19,
-    Envreg20,
-    Envreg21,
-    Envreg22,
-    Envreg23,
-    Envreg24,
-    Envreg25,
-    Envreg26,
-    Envreg27,
-    Envreg28,
-    Envreg29,
-    Envreg30,
-    Envreg31,
-    Pm0,
-    Pm1,
-    Pm2,
-    Pm3,
-    Pm4,
-    Pm5,
-    Pm6,
-    Pm7,
-    Pm0_64,
-    Pm1_64,
-    Pm2_64,
-    Pm3_64,
-    Pm4_64,
-    Pm5_64,
-    Pm6_64,
-    Pm7_64,
+// One row per special register: variant, name (`%name`, helper `__zluda_ptx_impl_sreg_name`), the helper's return
+// type, and `vector` for the .v4 registers whose helper takes the component index.
+macro_rules! special_registers {
+    ($($variant:ident => $name:literal, $ty:ident $(, $vector:ident)?;)+) => {
+        #[derive(Ord, PartialOrd, Eq, PartialEq, Hash, Copy, Clone, EnumIter)]
+        enum PtxSpecialRegister {
+            $($variant,)+
+        }
+
+        impl PtxSpecialRegister {
+            fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => concat!("%", $name),)+
+                }
+            }
+
+            fn get_unprefixed_function_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => concat!("sreg_", $name),)+
+                }
+            }
+
+            fn get_function_return_type(self) -> ast::ScalarType {
+                match self {
+                    $(Self::$variant => ast::ScalarType::$ty,)+
+                }
+            }
+
+            fn is_vector(self) -> bool {
+                match self {
+                    $(Self::$variant => special_registers!(@vector $($vector)?),)+
+                }
+            }
+        }
+    };
+    (@vector vector) => { true };
+    (@vector) => { false };
+}
+
+special_registers! {
+    Tid => "tid", U32, vector;
+    Ntid => "ntid", U32, vector;
+    Ctaid => "ctaid", U32, vector;
+    Nctaid => "nctaid", U32, vector;
+    Clock => "clock", U32;
+    LanemaskLe => "lanemask_le", U32;
+    LanemaskLt => "lanemask_lt", U32;
+    LanemaskGe => "lanemask_ge", U32;
+    Laneid => "laneid", U32;
+    ClusterCtarank => "cluster_ctarank", U32;
+    ClusterNctarank => "cluster_nctarank", U32;
+    Clusterid => "clusterid", U32, vector;
+    Nclusterid => "nclusterid", U32, vector;
+    ClusterCtaid => "cluster_ctaid", U32, vector;
+    ClusterNctaid => "cluster_nctaid", U32, vector;
+    IsExplicitCluster => "is_explicit_cluster", Pred;
+    LanemaskEq => "lanemask_eq", U32;
+    LanemaskGt => "lanemask_gt", U32;
+    Clock64 => "clock64", U64;
+    ClockHi => "clock_hi", U32;
+    Globaltimer => "globaltimer", U64;
+    GlobaltimerLo => "globaltimer_lo", U32;
+    GlobaltimerHi => "globaltimer_hi", U32;
+    Warpid => "warpid", U32;
+    Nwarpid => "nwarpid", U32;
+    Warpsize => "warpsize", U32;
+    Smid => "smid", U32;
+    Nsmid => "nsmid", U32;
+    Gridid => "gridid", U64;
+    DynamicSmemSize => "dynamic_smem_size", U32;
+    TotalSmemSize => "total_smem_size", U32;
+    AggrSmemSize => "aggr_smem_size", U32;
+    ReservedSmemOffsetBegin => "reserved_smem_offset_begin", U32;
+    ReservedSmemOffsetEnd => "reserved_smem_offset_end", U32;
+    ReservedSmemOffsetCap => "reserved_smem_offset_cap", U32;
+    ReservedSmemOffset0 => "reserved_smem_offset_0", U32;
+    ReservedSmemOffset1 => "reserved_smem_offset_1", U32;
+    Perctamemoryoffset => "perctamemoryoffset", U64;
+    Perctamemorysize => "perctamemorysize", U32;
+    CurrentGraphExec => "current_graph_exec", U64;
+    LocalityDomainId => "locality_domain_id", U32;
+    LocalityDomainSupplementalSm => "locality_domain_supplemental_sm", U32;
+    Envreg0 => "envreg0", U32;
+    Envreg1 => "envreg1", U32;
+    Envreg2 => "envreg2", U32;
+    Envreg3 => "envreg3", U32;
+    Envreg4 => "envreg4", U32;
+    Envreg5 => "envreg5", U32;
+    Envreg6 => "envreg6", U32;
+    Envreg7 => "envreg7", U32;
+    Envreg8 => "envreg8", U32;
+    Envreg9 => "envreg9", U32;
+    Envreg10 => "envreg10", U32;
+    Envreg11 => "envreg11", U32;
+    Envreg12 => "envreg12", U32;
+    Envreg13 => "envreg13", U32;
+    Envreg14 => "envreg14", U32;
+    Envreg15 => "envreg15", U32;
+    Envreg16 => "envreg16", U32;
+    Envreg17 => "envreg17", U32;
+    Envreg18 => "envreg18", U32;
+    Envreg19 => "envreg19", U32;
+    Envreg20 => "envreg20", U32;
+    Envreg21 => "envreg21", U32;
+    Envreg22 => "envreg22", U32;
+    Envreg23 => "envreg23", U32;
+    Envreg24 => "envreg24", U32;
+    Envreg25 => "envreg25", U32;
+    Envreg26 => "envreg26", U32;
+    Envreg27 => "envreg27", U32;
+    Envreg28 => "envreg28", U32;
+    Envreg29 => "envreg29", U32;
+    Envreg30 => "envreg30", U32;
+    Envreg31 => "envreg31", U32;
+    Pm0 => "pm0", U32;
+    Pm1 => "pm1", U32;
+    Pm2 => "pm2", U32;
+    Pm3 => "pm3", U32;
+    Pm4 => "pm4", U32;
+    Pm5 => "pm5", U32;
+    Pm6 => "pm6", U32;
+    Pm7 => "pm7", U32;
+    Pm0_64 => "pm0_64", U64;
+    Pm1_64 => "pm1_64", U64;
+    Pm2_64 => "pm2_64", U64;
+    Pm3_64 => "pm3_64", U64;
+    Pm4_64 => "pm4_64", U64;
+    Pm5_64 => "pm5_64", U64;
+    Pm6_64 => "pm6_64", U64;
+    Pm7_64 => "pm7_64", U64;
 }
 
 impl PtxSpecialRegister {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Tid => "%tid",
-            Self::Ntid => "%ntid",
-            Self::Ctaid => "%ctaid",
-            Self::Nctaid => "%nctaid",
-            Self::Clock => "%clock",
-            Self::LanemaskLe => "%lanemask_le",
-            Self::LanemaskLt => "%lanemask_lt",
-            Self::LanemaskGe => "%lanemask_ge",
-            Self::Laneid => "%laneid",
-            Self::ClusterCtarank => "%cluster_ctarank",
-            Self::ClusterNctarank => "%cluster_nctarank",
-            Self::Clusterid => "%clusterid",
-            Self::Nclusterid => "%nclusterid",
-            Self::ClusterCtaid => "%cluster_ctaid",
-            Self::ClusterNctaid => "%cluster_nctaid",
-            Self::IsExplicitCluster => "%is_explicit_cluster",
-            Self::LanemaskEq => "%lanemask_eq",
-            Self::LanemaskGt => "%lanemask_gt",
-            Self::Clock64 => "%clock64",
-            Self::ClockHi => "%clock_hi",
-            Self::Globaltimer => "%globaltimer",
-            Self::GlobaltimerLo => "%globaltimer_lo",
-            Self::GlobaltimerHi => "%globaltimer_hi",
-            Self::Warpid => "%warpid",
-            Self::Nwarpid => "%nwarpid",
-            Self::Warpsize => "%warpsize",
-            Self::Smid => "%smid",
-            Self::Nsmid => "%nsmid",
-            Self::Gridid => "%gridid",
-            Self::DynamicSmemSize => "%dynamic_smem_size",
-            Self::TotalSmemSize => "%total_smem_size",
-            Self::AggrSmemSize => "%aggr_smem_size",
-            Self::ReservedSmemOffsetBegin => "%reserved_smem_offset_begin",
-            Self::ReservedSmemOffsetEnd => "%reserved_smem_offset_end",
-            Self::ReservedSmemOffsetCap => "%reserved_smem_offset_cap",
-            Self::ReservedSmemOffset0 => "%reserved_smem_offset_0",
-            Self::ReservedSmemOffset1 => "%reserved_smem_offset_1",
-            Self::Perctamemoryoffset => "%perctamemoryoffset",
-            Self::Perctamemorysize => "%perctamemorysize",
-            Self::CurrentGraphExec => "%current_graph_exec",
-            Self::LocalityDomainId => "%locality_domain_id",
-            Self::LocalityDomainSupplementalSm => "%locality_domain_supplemental_sm",
-            Self::Envreg0 => "%envreg0",
-            Self::Envreg1 => "%envreg1",
-            Self::Envreg2 => "%envreg2",
-            Self::Envreg3 => "%envreg3",
-            Self::Envreg4 => "%envreg4",
-            Self::Envreg5 => "%envreg5",
-            Self::Envreg6 => "%envreg6",
-            Self::Envreg7 => "%envreg7",
-            Self::Envreg8 => "%envreg8",
-            Self::Envreg9 => "%envreg9",
-            Self::Envreg10 => "%envreg10",
-            Self::Envreg11 => "%envreg11",
-            Self::Envreg12 => "%envreg12",
-            Self::Envreg13 => "%envreg13",
-            Self::Envreg14 => "%envreg14",
-            Self::Envreg15 => "%envreg15",
-            Self::Envreg16 => "%envreg16",
-            Self::Envreg17 => "%envreg17",
-            Self::Envreg18 => "%envreg18",
-            Self::Envreg19 => "%envreg19",
-            Self::Envreg20 => "%envreg20",
-            Self::Envreg21 => "%envreg21",
-            Self::Envreg22 => "%envreg22",
-            Self::Envreg23 => "%envreg23",
-            Self::Envreg24 => "%envreg24",
-            Self::Envreg25 => "%envreg25",
-            Self::Envreg26 => "%envreg26",
-            Self::Envreg27 => "%envreg27",
-            Self::Envreg28 => "%envreg28",
-            Self::Envreg29 => "%envreg29",
-            Self::Envreg30 => "%envreg30",
-            Self::Envreg31 => "%envreg31",
-            Self::Pm0 => "%pm0",
-            Self::Pm1 => "%pm1",
-            Self::Pm2 => "%pm2",
-            Self::Pm3 => "%pm3",
-            Self::Pm4 => "%pm4",
-            Self::Pm5 => "%pm5",
-            Self::Pm6 => "%pm6",
-            Self::Pm7 => "%pm7",
-            Self::Pm0_64 => "%pm0_64",
-            Self::Pm1_64 => "%pm1_64",
-            Self::Pm2_64 => "%pm2_64",
-            Self::Pm3_64 => "%pm3_64",
-            Self::Pm4_64 => "%pm4_64",
-            Self::Pm5_64 => "%pm5_64",
-            Self::Pm6_64 => "%pm6_64",
-            Self::Pm7_64 => "%pm7_64",
-        }
-    }
-
     fn get_type(self) -> ast::Type {
-        match self {
-            PtxSpecialRegister::Tid
-            | PtxSpecialRegister::Ntid
-            | PtxSpecialRegister::Ctaid
-            | PtxSpecialRegister::Nctaid
-            | PtxSpecialRegister::Clusterid
-            | PtxSpecialRegister::Nclusterid
-            | PtxSpecialRegister::ClusterCtaid
-            | PtxSpecialRegister::ClusterNctaid => ast::Type::Vector(4, self.get_function_return_type()),
-            _ => ast::Type::Scalar(self.get_function_return_type()),
-        }
-    }
-
-    fn get_function_return_type(self) -> ast::ScalarType {
-        match self {
-            PtxSpecialRegister::Tid => ast::ScalarType::U32,
-            PtxSpecialRegister::Ntid => ast::ScalarType::U32,
-            PtxSpecialRegister::Ctaid => ast::ScalarType::U32,
-            PtxSpecialRegister::Nctaid => ast::ScalarType::U32,
-            PtxSpecialRegister::Clock => ast::ScalarType::U32,
-            PtxSpecialRegister::LanemaskLe => ast::ScalarType::U32,
-            PtxSpecialRegister::LanemaskLt => ast::ScalarType::U32,
-            PtxSpecialRegister::LanemaskGe => ast::ScalarType::U32,
-            PtxSpecialRegister::Laneid => ast::ScalarType::U32,
-            PtxSpecialRegister::IsExplicitCluster => ast::ScalarType::Pred,
-            PtxSpecialRegister::LanemaskEq => ast::ScalarType::U32,
-            PtxSpecialRegister::LanemaskGt => ast::ScalarType::U32,
-            PtxSpecialRegister::Clock64 => ast::ScalarType::U64,
-            PtxSpecialRegister::ClockHi => ast::ScalarType::U32,
-            PtxSpecialRegister::Globaltimer => ast::ScalarType::U64,
-            PtxSpecialRegister::GlobaltimerLo => ast::ScalarType::U32,
-            PtxSpecialRegister::GlobaltimerHi => ast::ScalarType::U32,
-            PtxSpecialRegister::Warpid => ast::ScalarType::U32,
-            PtxSpecialRegister::Nwarpid => ast::ScalarType::U32,
-            PtxSpecialRegister::Warpsize => ast::ScalarType::U32,
-            PtxSpecialRegister::Smid => ast::ScalarType::U32,
-            PtxSpecialRegister::Nsmid => ast::ScalarType::U32,
-            PtxSpecialRegister::Gridid => ast::ScalarType::U64,
-            PtxSpecialRegister::DynamicSmemSize => ast::ScalarType::U32,
-            PtxSpecialRegister::TotalSmemSize => ast::ScalarType::U32,
-            PtxSpecialRegister::AggrSmemSize => ast::ScalarType::U32,
-            PtxSpecialRegister::ReservedSmemOffsetBegin => ast::ScalarType::U32,
-            PtxSpecialRegister::ReservedSmemOffsetEnd => ast::ScalarType::U32,
-            PtxSpecialRegister::ReservedSmemOffsetCap => ast::ScalarType::U32,
-            PtxSpecialRegister::ReservedSmemOffset0 => ast::ScalarType::U32,
-            PtxSpecialRegister::ReservedSmemOffset1 => ast::ScalarType::U32,
-            PtxSpecialRegister::Perctamemoryoffset => ast::ScalarType::U64,
-            PtxSpecialRegister::Perctamemorysize => ast::ScalarType::U32,
-            PtxSpecialRegister::CurrentGraphExec => ast::ScalarType::U64,
-            PtxSpecialRegister::LocalityDomainId => ast::ScalarType::U32,
-            PtxSpecialRegister::LocalityDomainSupplementalSm => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg0 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg1 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg2 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg3 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg4 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg5 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg6 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg7 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg8 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg9 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg10 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg11 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg12 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg13 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg14 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg15 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg16 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg17 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg18 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg19 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg20 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg21 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg22 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg23 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg24 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg25 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg26 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg27 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg28 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg29 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg30 => ast::ScalarType::U32,
-            PtxSpecialRegister::Envreg31 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm0 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm1 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm2 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm3 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm4 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm5 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm6 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm7 => ast::ScalarType::U32,
-            PtxSpecialRegister::Pm0_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm1_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm2_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm3_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm4_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm5_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm6_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::Pm7_64 => ast::ScalarType::U64,
-            PtxSpecialRegister::ClusterCtarank
-            | PtxSpecialRegister::ClusterNctarank
-            | PtxSpecialRegister::Clusterid
-            | PtxSpecialRegister::Nclusterid
-            | PtxSpecialRegister::ClusterCtaid
-            | PtxSpecialRegister::ClusterNctaid => ast::ScalarType::U32,
+        if self.is_vector() {
+            ast::Type::Vector(4, self.get_function_return_type())
+        } else {
+            ast::Type::Scalar(self.get_function_return_type())
         }
     }
 
     fn get_function_input_type(self) -> Option<ast::ScalarType> {
-        match self {
-            PtxSpecialRegister::Tid
-            | PtxSpecialRegister::Ntid
-            | PtxSpecialRegister::Ctaid
-            | PtxSpecialRegister::Nctaid
-            | PtxSpecialRegister::Clusterid
-            | PtxSpecialRegister::Nclusterid
-            | PtxSpecialRegister::ClusterCtaid
-            | PtxSpecialRegister::ClusterNctaid => Some(ast::ScalarType::U8),
-            PtxSpecialRegister::ClusterCtarank
-            | PtxSpecialRegister::ClusterNctarank
-            | PtxSpecialRegister::IsExplicitCluster
-            | PtxSpecialRegister::Clock
-            | PtxSpecialRegister::LanemaskLe
-            | PtxSpecialRegister::LanemaskLt
-            | PtxSpecialRegister::LanemaskGe
-            | PtxSpecialRegister::Laneid => None,
-            _ => None,
-        }
-    }
-
-    fn get_unprefixed_function_name(self) -> &'static str {
-        match self {
-            PtxSpecialRegister::Tid => "sreg_tid",
-            PtxSpecialRegister::Ntid => "sreg_ntid",
-            PtxSpecialRegister::Ctaid => "sreg_ctaid",
-            PtxSpecialRegister::Nctaid => "sreg_nctaid",
-            PtxSpecialRegister::Clock => "sreg_clock",
-            PtxSpecialRegister::LanemaskLt => "sreg_lanemask_lt",
-            PtxSpecialRegister::LanemaskLe => "sreg_lanemask_le",
-            PtxSpecialRegister::LanemaskGe => "sreg_lanemask_ge",
-            PtxSpecialRegister::Laneid => "sreg_laneid",
-            PtxSpecialRegister::ClusterCtarank => "sreg_cluster_ctarank",
-            PtxSpecialRegister::ClusterNctarank => "sreg_cluster_nctarank",
-            PtxSpecialRegister::Clusterid => "sreg_clusterid",
-            PtxSpecialRegister::Nclusterid => "sreg_nclusterid",
-            PtxSpecialRegister::ClusterCtaid => "sreg_cluster_ctaid",
-            PtxSpecialRegister::ClusterNctaid => "sreg_cluster_nctaid",
-            PtxSpecialRegister::IsExplicitCluster => "sreg_is_explicit_cluster",
-            PtxSpecialRegister::LanemaskEq => "sreg_lanemask_eq",
-            PtxSpecialRegister::LanemaskGt => "sreg_lanemask_gt",
-            PtxSpecialRegister::Clock64 => "sreg_clock64",
-            PtxSpecialRegister::ClockHi => "sreg_clock_hi",
-            PtxSpecialRegister::Globaltimer => "sreg_globaltimer",
-            PtxSpecialRegister::GlobaltimerLo => "sreg_globaltimer_lo",
-            PtxSpecialRegister::GlobaltimerHi => "sreg_globaltimer_hi",
-            PtxSpecialRegister::Warpid => "sreg_warpid",
-            PtxSpecialRegister::Nwarpid => "sreg_nwarpid",
-            PtxSpecialRegister::Warpsize => "sreg_warpsize",
-            PtxSpecialRegister::Smid => "sreg_smid",
-            PtxSpecialRegister::Nsmid => "sreg_nsmid",
-            PtxSpecialRegister::Gridid => "sreg_gridid",
-            PtxSpecialRegister::DynamicSmemSize => "sreg_dynamic_smem_size",
-            PtxSpecialRegister::TotalSmemSize => "sreg_total_smem_size",
-            PtxSpecialRegister::AggrSmemSize => "sreg_aggr_smem_size",
-            PtxSpecialRegister::ReservedSmemOffsetBegin => "sreg_reserved_smem_offset_begin",
-            PtxSpecialRegister::ReservedSmemOffsetEnd => "sreg_reserved_smem_offset_end",
-            PtxSpecialRegister::ReservedSmemOffsetCap => "sreg_reserved_smem_offset_cap",
-            PtxSpecialRegister::ReservedSmemOffset0 => "sreg_reserved_smem_offset_0",
-            PtxSpecialRegister::ReservedSmemOffset1 => "sreg_reserved_smem_offset_1",
-            PtxSpecialRegister::Perctamemoryoffset => "sreg_perctamemoryoffset",
-            PtxSpecialRegister::Perctamemorysize => "sreg_perctamemorysize",
-            PtxSpecialRegister::CurrentGraphExec => "sreg_current_graph_exec",
-            PtxSpecialRegister::LocalityDomainId => "sreg_locality_domain_id",
-            PtxSpecialRegister::LocalityDomainSupplementalSm => "sreg_locality_domain_supplemental_sm",
-            PtxSpecialRegister::Envreg0 => "sreg_envreg0",
-            PtxSpecialRegister::Envreg1 => "sreg_envreg1",
-            PtxSpecialRegister::Envreg2 => "sreg_envreg2",
-            PtxSpecialRegister::Envreg3 => "sreg_envreg3",
-            PtxSpecialRegister::Envreg4 => "sreg_envreg4",
-            PtxSpecialRegister::Envreg5 => "sreg_envreg5",
-            PtxSpecialRegister::Envreg6 => "sreg_envreg6",
-            PtxSpecialRegister::Envreg7 => "sreg_envreg7",
-            PtxSpecialRegister::Envreg8 => "sreg_envreg8",
-            PtxSpecialRegister::Envreg9 => "sreg_envreg9",
-            PtxSpecialRegister::Envreg10 => "sreg_envreg10",
-            PtxSpecialRegister::Envreg11 => "sreg_envreg11",
-            PtxSpecialRegister::Envreg12 => "sreg_envreg12",
-            PtxSpecialRegister::Envreg13 => "sreg_envreg13",
-            PtxSpecialRegister::Envreg14 => "sreg_envreg14",
-            PtxSpecialRegister::Envreg15 => "sreg_envreg15",
-            PtxSpecialRegister::Envreg16 => "sreg_envreg16",
-            PtxSpecialRegister::Envreg17 => "sreg_envreg17",
-            PtxSpecialRegister::Envreg18 => "sreg_envreg18",
-            PtxSpecialRegister::Envreg19 => "sreg_envreg19",
-            PtxSpecialRegister::Envreg20 => "sreg_envreg20",
-            PtxSpecialRegister::Envreg21 => "sreg_envreg21",
-            PtxSpecialRegister::Envreg22 => "sreg_envreg22",
-            PtxSpecialRegister::Envreg23 => "sreg_envreg23",
-            PtxSpecialRegister::Envreg24 => "sreg_envreg24",
-            PtxSpecialRegister::Envreg25 => "sreg_envreg25",
-            PtxSpecialRegister::Envreg26 => "sreg_envreg26",
-            PtxSpecialRegister::Envreg27 => "sreg_envreg27",
-            PtxSpecialRegister::Envreg28 => "sreg_envreg28",
-            PtxSpecialRegister::Envreg29 => "sreg_envreg29",
-            PtxSpecialRegister::Envreg30 => "sreg_envreg30",
-            PtxSpecialRegister::Envreg31 => "sreg_envreg31",
-            PtxSpecialRegister::Pm0 => "sreg_pm0",
-            PtxSpecialRegister::Pm1 => "sreg_pm1",
-            PtxSpecialRegister::Pm2 => "sreg_pm2",
-            PtxSpecialRegister::Pm3 => "sreg_pm3",
-            PtxSpecialRegister::Pm4 => "sreg_pm4",
-            PtxSpecialRegister::Pm5 => "sreg_pm5",
-            PtxSpecialRegister::Pm6 => "sreg_pm6",
-            PtxSpecialRegister::Pm7 => "sreg_pm7",
-            PtxSpecialRegister::Pm0_64 => "sreg_pm0_64",
-            PtxSpecialRegister::Pm1_64 => "sreg_pm1_64",
-            PtxSpecialRegister::Pm2_64 => "sreg_pm2_64",
-            PtxSpecialRegister::Pm3_64 => "sreg_pm3_64",
-            PtxSpecialRegister::Pm4_64 => "sreg_pm4_64",
-            PtxSpecialRegister::Pm5_64 => "sreg_pm5_64",
-            PtxSpecialRegister::Pm6_64 => "sreg_pm6_64",
-            PtxSpecialRegister::Pm7_64 => "sreg_pm7_64",
-        }
+        self.is_vector().then_some(ast::ScalarType::U8)
     }
 }
 

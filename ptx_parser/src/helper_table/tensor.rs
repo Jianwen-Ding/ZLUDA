@@ -454,8 +454,8 @@ fn lower_tc_mma<'i>(m: &[&str], ops: &[HOp<'i>]) -> Result<ast::Instruction<Pars
     }
     x[4] = elem(&ops.get(i).ok_or("tcgen05.mma idesc")?.op)?;
     i += 1;
-    let mut en: Option<Op> = None;
-    let mut en_neg = false;
+    let en: Option<Op>;
+    let en_neg: bool;
     let mut zm = imm(0);
     let mut has_zm = false;
     let mut has_mask = false;

@@ -278,10 +278,8 @@ fn gemm_name(a: u32, b: u32, c: u32, d: u32) -> Option<&'static str> {
     })
 }
 
-/// What cublasLtMatmul would refuse before running: the data types, D's and C's shapes against op(A) op(B), the
-/// batch counts, the orders and the epilogue (none on int32 results)
-fn check(desc: &MatmulDesc, al: &Layout, bl: &Layout, cl: &Layout, dl: &Layout) -> R {
-    let name = gemm_name(al.ty, bl.ty, cl.ty, dl.ty).ok_or(CUBLAS_STATUS_NOT_SUPPORTED)?;
+/// (m, n, k, batch) of D = op(A) op(B) + C, if D's and C's shapes and the batch counts agree with op(A) op(B)
+fn shape(desc: &MatmulDesc, al: &Layout, bl: &Layout, cl: &Layout, dl: &Layout) -> Result<(i64, i64, i64, i32), cublasStatus_t> {
     if cl.order != dl.order || cl.rows != dl.rows || cl.cols != dl.cols {
         return Err(CUBLAS_STATUS_INVALID_VALUE);
     }
@@ -296,6 +294,14 @@ fn check(desc: &MatmulDesc, al: &Layout, bl: &Layout, cl: &Layout, dl: &Layout) 
     if [al, bl, cl].iter().any(|l| l.batch > 1 && l.batch != batch) {
         return Err(CUBLAS_STATUS_INVALID_VALUE);
     }
+    Ok((m, n, k, batch))
+}
+
+/// What cublasLtMatmul would refuse before running: the data types, D's and C's shapes against op(A) op(B), the
+/// batch counts, the orders and the epilogue (none on int32 results)
+fn check(desc: &MatmulDesc, al: &Layout, bl: &Layout, cl: &Layout, dl: &Layout) -> R {
+    let name = gemm_name(al.ty, bl.ty, cl.ty, dl.ty).ok_or(CUBLAS_STATUS_NOT_SUPPORTED)?;
+    shape(desc, al, bl, cl, dl)?;
     if [al, bl, cl, dl].iter().any(|l| l.order != ORDER_COL && l.order != ORDER_ROW) {
         return Err(CUBLAS_STATUS_NOT_SUPPORTED);
     }
@@ -321,22 +327,7 @@ unsafe fn matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layout, b
     })?;
     let int_gemm = name == "gemm_i8_i32";
     let dt = type_name(dl.ty).ok_or(CUBLAS_STATUS_NOT_SUPPORTED)?;
-    if cl.order != dl.order || cl.rows != dl.rows || cl.cols != dl.cols {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
-    }
-    let (m, n) = (dl.rows as i64, dl.cols as i64);
-    let k = if desc.ta == OP_N { al.cols as i64 } else { al.rows as i64 };
-    let a_ok = if desc.ta == OP_N { al.rows as i64 == m } else { al.cols as i64 == m };
-    let b_ok = if desc.tb == OP_N { bl.rows as i64 == k && bl.cols as i64 == n } else { bl.cols as i64 == k && bl.rows as i64 == n };
-    if !a_ok || !b_ok {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
-    }
-    let batch = dl.batch.max(1);
-    for l in [al, bl, cl] {
-        if l.batch > 1 && l.batch != batch {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-    }
+    let (m, n, k, batch) = shape(desc, al, bl, cl, dl)?;
     let (mode, has_bias) = match desc.epilogue {
         EPI_DEFAULT => (0, false),
         EPI_RELU => (1, false),

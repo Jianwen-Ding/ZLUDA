@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
+#[allow(non_camel_case_types)]
 pub type cublasStatus_t = c_int;
 pub const CUBLAS_STATUS_SUCCESS: cublasStatus_t = 0;
 pub const CUBLAS_STATUS_NOT_INITIALIZED: cublasStatus_t = 1;
@@ -62,6 +63,7 @@ pub struct Handle {
     /// mantissa bit offset, mantissa bit count pointer
     emu: [i64; 6],
 }
+#[allow(non_camel_case_types)]
 pub type cublasHandle_t = *mut Handle;
 
 pub(crate) type R = Result<(), cublasStatus_t>;
@@ -324,6 +326,11 @@ unsafe fn asum<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r
 
 /// the 1-based index of the first element of largest (min false) / smallest |x|, in one launch
 pub(crate) unsafe fn amax<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut c_int, min: bool) -> R {
+    amax_launch::<T>(h, n, x as u64, incx, r, min as i32)
+}
+
+/// the `amax1` kernel: `mode` bit 0 is min, bit 1 complex elements (|re| + |im| of pairs, `incx` in reals)
+unsafe fn amax_launch<T: Elem>(h: cublasHandle_t, n: c_int, x: u64, incx: c_int, r: *mut c_int, mode: i32) -> R {
     check(h)?;
     if n <= 0 || incx <= 0 {
         return result(h, r, 0);
@@ -334,7 +341,7 @@ pub(crate) unsafe fn amax<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, inc
     let (cnt, ri) = (Tmp::new(16)?, Tmp::new(16)?);
     dev_write::<u32>(cnt.0, 0)?;
     launch(&format!("{}amax1", T::P), [g, 1, 1], [256, 1, 1], &[
-        i32v(n), i32v(min as i32), Arg::Addr(x as u64), i32v(0), i32v(incx), Arg::Addr(pv.0), Arg::Addr(pi.0),
+        i32v(n), i32v(mode), Arg::Addr(x), i32v(0), i32v(incx), Arg::Addr(pv.0), Arg::Addr(pi.0),
         Arg::Addr(cnt.0), Arg::Addr(ri.0),
     ])?;
     result(h, r, dev_read::<c_int>(ri.0)?)
@@ -2734,20 +2741,7 @@ unsafe fn cdgmm<T: Elem>(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: 
 
 /// Icamax / Icamin: the real kernel on |re| + |im|
 unsafe fn camax<T: Elem>(h: cublasHandle_t, n: c_int, x: u64, incx: c_int, r: *mut c_int, min: bool) -> R {
-    check(h)?;
-    if n <= 0 || incx <= 0 {
-        return result(h, r, 0);
-    }
-    let sz = std::mem::size_of::<T>() as u64;
-    let g = ((n as u32).div_ceil(256)).clamp(1, reduce_blocks());
-    let (pv, pi) = (Tmp::new(g as u64 * sz)?, Tmp::new(g as u64 * 4)?);
-    let (cnt, ri) = (Tmp::new(16)?, Tmp::new(16)?);
-    dev_write::<u32>(cnt.0, 0)?;
-    launch(&format!("{}amax1", T::P), [g, 1, 1], [256, 1, 1], &[
-        i32v(n), i32v(min as i32 | 2), Arg::Addr(x), i32v(0), i32v(2 * incx), Arg::Addr(pv.0), Arg::Addr(pi.0),
-        Arg::Addr(cnt.0), Arg::Addr(ri.0),
-    ])?;
-    result(h, r, dev_read::<c_int>(ri.0)?)
+    amax_launch::<T>(h, n, x, 2 * incx, r, min as i32 | 2)
 }
 
 /// a real scalar (her / herk alpha and beta) as a complex one

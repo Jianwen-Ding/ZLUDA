@@ -208,6 +208,37 @@ static void markConvergent(Module &m)
                     cb->addFnAttr(Attribute::Convergent);
 }
 
+// The new pass manager's analysis managers, registered and cross-registered (members in this order: they are
+// destroyed in reverse)
+struct Analyses
+{
+    LoopAnalysisManager lam;
+    FunctionAnalysisManager fam;
+    CGSCCAnalysisManager cgam;
+    ModuleAnalysisManager mam;
+    PassBuilder pb;
+    Analyses()
+    {
+        pb.registerModuleAnalyses(mam);
+        pb.registerCGSCCAnalyses(cgam);
+        pb.registerFunctionAnalyses(fam);
+        pb.registerLoopAnalyses(lam);
+        pb.crossRegisterProxies(lam, fam, cgam, mam);
+    }
+};
+
+// the function simplification both cleanups run: SROA, EarlyCSE, InstCombine, SimplifyCFG
+static FunctionPassManager simplifyPasses()
+{
+    FunctionPassManager fpm;
+    fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
+    fpm.addPass(EarlyCSEPass());
+    fpm.addPass(InstCombinePass());
+    fpm.addPass(SimplifyCFGPass());
+    return fpm;
+}
+
+
 // ---------------------------------------------------------------------------
 // Pass pipeline helpers
 // ---------------------------------------------------------------------------
@@ -223,21 +254,8 @@ static void topDownInline(Module &m)
     const char *e = getenv("ZLUDA_AIR_TOPDOWN_INLINE");
     if (e && *e == '0')
         return;
-    LoopAnalysisManager lam;
-    FunctionAnalysisManager fam;
-    CGSCCAnalysisManager cgam;
-    ModuleAnalysisManager mam;
-    PassBuilder pb;
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
-    FunctionPassManager fpm;
-    fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
-    fpm.addPass(EarlyCSEPass());
-    fpm.addPass(InstCombinePass());
-    fpm.addPass(SimplifyCFGPass());
+    Analyses a;
+    FunctionPassManager fpm = simplifyPasses();
     std::vector<Function *> kernels;
     for (Function &f : m)
         if (!f.isDeclaration() && f.getCallingConv() == CallingConv::AMDGPU_KERNEL)
@@ -261,34 +279,21 @@ static void topDownInline(Module &m)
             }
             if (!any)
                 break;
-            fam.invalidate(*k, PreservedAnalyses::none());
-            fpm.run(*k, fam);
+            a.fam.invalidate(*k, PreservedAnalyses::none());
+            fpm.run(*k, a.fam);
         }
-    GlobalDCEPass().run(m, mam);
+    GlobalDCEPass().run(m, a.mam);
 }
 
 void runCleanup(Module &m, bool inlineAll, bool inferAddressSpaces)
 {
     if (inlineAll)
         topDownInline(m);
-    LoopAnalysisManager lam;
-    FunctionAnalysisManager fam;
-    CGSCCAnalysisManager cgam;
-    ModuleAnalysisManager mam;
-    PassBuilder pb;
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    Analyses a;
     ModulePassManager mpm;
     if (inlineAll)
         mpm.addPass(AlwaysInlinerPass());
-    FunctionPassManager fpm;
-    fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
-    fpm.addPass(EarlyCSEPass());
-    fpm.addPass(InstCombinePass());
-    fpm.addPass(SimplifyCFGPass());
+    FunctionPassManager fpm = simplifyPasses();
     if (inferAddressSpaces)
     {
         fpm.addPass(InferAddressSpacesPass(amd::Flat));
@@ -297,7 +302,7 @@ void runCleanup(Module &m, bool inlineAll, bool inferAddressSpaces)
     fpm.addPass(DCEPass());
     mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
     mpm.addPass(GlobalDCEPass());
-    mpm.run(m, mam);
+    mpm.run(m, a.mam);
 }
 
 // ---------------------------------------------------------------------------
@@ -879,7 +884,6 @@ static void resolveGenericWindows(Module &m)
         {
             Value *src = asc->getPointerOperand();
             bool sh = asc->getSrcAddressSpace() == amd::Shared;
-            Value *base = sh ? shBase : loBase;
             IRBuilder<> b(asc);
             // a shared address is its 32-bit offset; a local one its distance from the function's first escaping
             // private object (biased to the window's middle): private addresses need not fit 32 bits (the Linux

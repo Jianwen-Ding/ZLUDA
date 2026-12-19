@@ -42,16 +42,7 @@ fn main() {
         .output()
         .expect("llvm-config --cxxflags failed");
     let cxxflags = String::from_utf8(cxxflags.stdout).unwrap();
-    let mut cc = cc::Build::new();
-    cc.cpp(true).compiler(&clang);
-    for flag in cxxflags.split_whitespace() {
-        if !flag.starts_with("-std=") && flag != "-fno-exceptions" {
-            cc.flag(flag);
-        }
-    }
-    cc.flag("-std=c++17")
-        .flag("-fexceptions")
-        .flag("-Wno-unused-parameter");
+    let mut cc = llvm_cpp_build(&clang, &cxxflags);
     for f in ["cpp/air_lower.cpp", "cpp/metallib.cpp"] {
         cc.file(f);
         println!("cargo:rerun-if-changed={f}");
@@ -70,27 +61,21 @@ fn main() {
         .cpp(true)
         .compiler(&clang)
         .flag("-std=c++17")
-        .flag("-fblocks");
-    backend
+        .flag("-fblocks")
         .flag("-Wno-unused-parameter")
         .flag("-Wno-ignored-attributes");
     if !apple {
-        backend.include("linux_shim/include");
+        // (before metal-cpp: the shim's objc / Foundation headers stand in for the system's)
+        backend.include("linux_shim/include").files([
+            "linux_shim/objc_runtime.cpp",
+            "linux_shim/foundation.cpp",
+            "linux_shim/swmetal.cpp",
+        ]);
+        println!("cargo:rerun-if-changed=linux_shim");
     }
     backend.include(&metal_cpp).file("cpp/metal_backend.cpp");
     println!("cargo:rerun-if-changed=cpp/metal_backend.cpp");
     println!("cargo:rerun-if-changed=cpp/metal_backend.h");
-    if !apple {
-        for f in [
-            "linux_shim/objc_runtime.cpp",
-            "linux_shim/foundation.cpp",
-            "linux_shim/swmetal.cpp",
-        ] {
-            backend.file(f);
-            println!("cargo:rerun-if-changed={f}");
-        }
-        println!("cargo:rerun-if-changed=linux_shim");
-    }
     backend.compile("zluda_metal_backend");
     if apple {
         println!("cargo:rustc-link-lib=framework=Metal");
@@ -98,46 +83,49 @@ fn main() {
         println!("cargo:rustc-link-lib=objc");
     } else {
         // software device executor (uses LLVM's ORC JIT)
-        let mut exec = cc::Build::new();
-        exec.cpp(true).compiler(&clang);
-        for flag in cxxflags.split_whitespace() {
-            if !flag.starts_with("-std=") && flag != "-fno-exceptions" {
-                exec.flag(flag);
-            }
-        }
-        exec.flag("-std=c++17")
-            .flag("-fexceptions")
-            .flag("-Wno-unused-parameter");
+        let mut exec = llvm_cpp_build(&clang, &cxxflags);
         exec.include("linux_shim/include")
             .file("linux_shim/sw_exec.cpp");
         exec.compile("zluda_metal_swexec");
     }
 
-    // 3. cuBLAS's device code (src/blas.rs): blas/gen_kernels.py's MLIR, compiled by the LLVM fork's MLIR (GPU ->
-    //    AIR -> AGX object). Without mlir-opt (ZLUDA_MLIR_OPT, or a sibling llvm-project build) the checked-in
-    //    object blas/zluda_blas.agx.o (blas/build.sh writes it) is used.
-    build_blas(&out);
-    // 4. cuFFT's device code (src/fft.rs): fft/gen_kernels.py's MLIR, the same way (fft/zluda_fft.agx.o without MLIR)
-    build_mlir_kernels(&out, "fft", "zluda_fft.agx.o");
-    // 5. cuSPARSE's (src/sparse.rs)
-    build_mlir_kernels(&out, "sparse", "zluda_sparse.agx.o");
-    // 6. cuRAND's (src/rand.rs)
-    build_mlir_kernels(&out, "rand", "zluda_rand.agx.o");
-    // 7. cuSOLVER's (src/solver.rs; it also runs the cuBLAS kernels)
-    build_mlir_kernels(&out, "solver", "zluda_solver.agx.o");
-    // 8. cuDNN's (src/dnn.rs)
-    build_mlir_kernels(&out, "dnn", "zluda_dnn.agx.o");
+    // 4. the libraries' device code (src/blas.rs, fft.rs, sparse.rs, rand.rs, solver.rs, dnn.rs): each directory's
+    //    gen_kernels.py (and gen_extra.py) MLIR, compiled by the LLVM fork's MLIR (GPU -> AIR -> AGX object). Without
+    //    mlir-opt (ZLUDA_MLIR_OPT, or a sibling llvm-project build) the checked-in object its build.sh wrote is used.
+    println!("cargo:rerun-if-env-changed=ZLUDA_MLIR_OPT");
+    for lib in ["blas", "fft", "sparse", "rand", "solver", "dnn"] {
+        build_mlir_kernels(&out, lib);
+    }
 }
 
-fn build_mlir_kernels(out: &std::path::Path, dir: &str, obj: &str) {
-    println!("cargo:rerun-if-changed={dir}/gen_kernels.py");
-    println!("cargo:rerun-if-changed={dir}/gen_extra.py");
-    println!("cargo:rerun-if-changed={dir}/build.sh");
-    println!("cargo:rerun-if-changed={dir}/{obj}");
-    let dst = out.join(obj);
-    let mlir_opt = env::var("ZLUDA_MLIR_OPT").ok().map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from("../../llvm-project/build/bin/mlir-opt")
-    });
+/// a C++ build with LLVM's flags (our own -std, and exceptions)
+fn llvm_cpp_build(clang: &str, cxxflags: &str) -> cc::Build {
+    let mut cc = cc::Build::new();
+    cc.cpp(true).compiler(clang);
+    for flag in cxxflags.split_whitespace() {
+        if !flag.starts_with("-std=") && flag != "-fno-exceptions" {
+            cc.flag(flag);
+        }
+    }
+    cc.flag("-std=c++17")
+        .flag("-fexceptions")
+        .flag("-Wno-unused-parameter");
+    cc
+}
+
+fn build_mlir_kernels(out: &std::path::Path, dir: &str) {
+    let obj = format!("zluda_{dir}.agx.o");
+    for f in ["gen_kernels.py", "gen_extra.py", "build.sh", &obj] {
+        let f = format!("{dir}/{f}");
+        // (a missing file would rerun the build script every time)
+        if std::path::Path::new(&f).exists() {
+            println!("cargo:rerun-if-changed={f}");
+        }
+    }
+    let dst = out.join(&obj);
+    let mlir_opt = env::var("ZLUDA_MLIR_OPT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("../../llvm-project/build/bin/mlir-opt"));
     if mlir_opt.exists() {
         let status = Command::new("sh")
             .arg(format!("{dir}/build.sh"))
@@ -151,30 +139,6 @@ fn build_mlir_kernels(out: &std::path::Path, dir: &str, obj: &str) {
         println!("cargo:warning={dir}/build.sh failed: using the checked-in {dir}/{obj}");
     }
     std::fs::copy(format!("{dir}/{obj}"), &dst).unwrap_or_else(|_| panic!("{dir}/{obj}"));
-}
-
-fn build_blas(out: &std::path::Path) {
-    println!("cargo:rerun-if-env-changed=ZLUDA_MLIR_OPT");
-    println!("cargo:rerun-if-changed=blas/gen_kernels.py");
-    println!("cargo:rerun-if-changed=blas/build.sh");
-    println!("cargo:rerun-if-changed=blas/zluda_blas.agx.o");
-    let dst = out.join("zluda_blas.agx.o");
-    let mlir_opt = env::var("ZLUDA_MLIR_OPT").ok().map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from("../../llvm-project/build/bin/mlir-opt")
-    });
-    if mlir_opt.exists() {
-        let status = Command::new("sh")
-            .arg("blas/build.sh")
-            .arg(&dst)
-            .env("MLIR_OPT", &mlir_opt)
-            .status()
-            .expect("failed to run blas/build.sh");
-        if status.success() {
-            return;
-        }
-        println!("cargo:warning=blas/build.sh failed: using the checked-in blas/zluda_blas.agx.o");
-    }
-    std::fs::copy("blas/zluda_blas.agx.o", &dst).expect("blas/zluda_blas.agx.o");
 }
 
 fn find_metal_cpp() -> PathBuf {

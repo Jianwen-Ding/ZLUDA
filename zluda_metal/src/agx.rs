@@ -481,11 +481,7 @@ fn cache_load(entry: &std::path::Path, metallib: &[u8], key: &str) -> Option<Vec
 
 fn cache_store(entry: &std::path::Path, metallib: &[u8], key: &str, objs: &[Vec<u8>]) {
     // (written aside and renamed into place: concurrent compiles of the same metallib keep one whole entry)
-    let tmp = entry.with_extension(format!(
-        "tmp{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let tmp = entry.with_extension(format!("tmp{}", unique_suffix()));
     let ok = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(&tmp)?;
         for (i, o) in objs.iter().enumerate() {
@@ -514,20 +510,13 @@ pub fn compile_metallib(metallib: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     }
     let res = compile_metallib_uncached(metallib);
     if let (Some((e, k)), Ok(objs)) = (&cached, &res) {
-        if let Some(parent) = e.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         cache_store(e, metallib, k, objs);
     }
     res
 }
 
 fn compile_metallib_uncached(metallib: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    let dir = std::env::temp_dir().join(format!(
-        "zluda-agx-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let dir = std::env::temp_dir().join(format!("zluda-agx-{}", unique_suffix()));
     let out_dir = dir.join("out");
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let lib = dir.join("m.metallib");
@@ -569,7 +558,11 @@ fn compile_metallib_uncached(metallib: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     res
 }
 
-static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// `pid-n`, unique among this process's and other processes' temporary files
+fn unique_suffix() -> String {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    format!("{}-{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
 
 impl Library {
     pub fn new(metallib: &[u8]) -> Result<Self, String> {
@@ -596,11 +589,7 @@ impl Library {
             let mut data = g.to_vec();
             let va = alloc(data.len().max(16) as u64)?;
             let gidx = elf.index(".agx.globals").unwrap();
-            for (i, s) in elf.sections.iter().enumerate() {
-                if s.1 != 4 || s.0 != ".rela.agx.globals" {
-                    continue;
-                }
-                let _ = i;
+            for s in elf.sections.iter().filter(|s| s.1 == 4 && s.0 == ".rela.agx.globals") {
                 for r in 0..(s.3 / 24) as usize {
                     let e = s.2 as usize + r * 24;
                     let off = u64le(obj, e)? as usize;
@@ -742,6 +731,14 @@ impl Kernel {
         };
         let mut u = Uniforms(BTreeMap::new());
         let mut temps = vec![];
+        // a device copy of `bytes`, freed after the launch
+        let mut device_copy = |bytes: &[u8]| -> Result<u64, String> {
+            let va = alloc(bytes.len().max(16) as u64)?;
+            let (p, _) = host_pointer(va).unwrap();
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+            temps.push(va);
+            Ok(va)
+        };
         // Metal buffer table: location 0 is ZLUDA's parameter buffer (`[[buffer(0)]]`), the
         // others unused. A buffer argument's 8 bytes in the uniforms are its address (kind 0);
         // kind 1 would be a pointer to them. A by-reference argument (kind 0 with the size of
@@ -758,15 +755,8 @@ impl Kernel {
                 continue;
             }
             if let Some(Arg::Addr(va)) = args.get(i) {
-                if kind == 0 && bytes == 8 {
-                    u.put(half, *va, 2);
-                } else {
-                    let pa = alloc(16)?;
-                    let (pp, _) = host_pointer(pa).unwrap();
-                    unsafe { std::ptr::copy_nonoverlapping(va.to_le_bytes().as_ptr(), pp, 8) };
-                    temps.push(pa);
-                    u.put(half, pa, 2);
-                }
+                let va = if kind == 0 && bytes == 8 { *va } else { device_copy(&va.to_le_bytes())? };
+                u.put(half, va, 2);
                 continue;
             }
             let data: Vec<u8> = match args.get(i) {
@@ -777,29 +767,18 @@ impl Kernel {
                 return Err(format!("{}: {} arguments given, the kernel has {}", r.name, args.len(), r.args.len()));
             }
             if kind == 0 && bytes != 8 {
-                let mut b = data.clone();
+                let mut b = data;
                 b.resize(bytes as usize, 0);
                 u.put_bytes(half, &b);
                 continue;
             }
-            let va = alloc(data.len().max(16) as u64)?;
-            let (p, _) = host_pointer(va).unwrap();
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) };
-            temps.push(va);
-            if kind == 0 {
-                u.put(half, va, 2);
-            } else {
-                // a pointer to the 8 bytes of the address
-                let pa = alloc(16)?;
-                let (pp, _) = host_pointer(pa).unwrap();
-                unsafe { std::ptr::copy_nonoverlapping(va.to_le_bytes().as_ptr(), pp, 8) };
-                temps.push(pa);
-                u.put(half, pa, 2);
-            }
+            let va = device_copy(&data)?;
+            // kind 1: a pointer to the 8 bytes of the address
+            let va = if kind == 0 { va } else { device_copy(&va.to_le_bytes())? };
+            u.put(half, va, 2);
         }
-        let groups = [0, 1, 2].map(|d| grid[d]);
         for d in 0..3 {
-            u.put(r.tg_half + 2 * d as u32, groups[d] as u64, 1);
+            u.put(r.tg_half + 2 * d as u32, grid[d] as u64, 1);
         }
         if let Some(g) = self.globals {
             u.put(r.glob_half, g, 2);
@@ -816,7 +795,7 @@ impl Kernel {
             u.put(h, launch_value(d, kind) as u64, 1);
         }
         if let Some((h, size)) = r.percta {
-            let n = groups.iter().map(|&x| x as u64).product::<u64>();
+            let n = grid.iter().map(|&x| x as u64).product::<u64>();
             let va = alloc(n * size as u64 + 1024)?;
             temps.push(va);
             u.put(h, (va + 1023) & !1023, 2);

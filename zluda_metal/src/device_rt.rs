@@ -216,24 +216,21 @@ fn parse_spec(p: &[u8]) -> Spec {
     while matches!(at(i), b'-' | b'+' | b' ' | b'#' | b'0' | b'\'') {
         i += 1;
     }
-    if at(i) == b'*' {
-        stars += 1;
-        i += 1;
-    } else {
-        while at(i).is_ascii_digit() {
-            i += 1;
-        }
-    }
-    if at(i) == b'.' {
-        i += 1;
-        if at(i) == b'*' {
+    // a width or precision: `*` (an argument) or digits
+    let mut star_or_digits = |i: &mut usize| {
+        if at(*i) == b'*' {
             stars += 1;
-            i += 1;
+            *i += 1;
         } else {
-            while at(i).is_ascii_digit() {
-                i += 1;
+            while at(*i).is_ascii_digit() {
+                *i += 1;
             }
         }
+    };
+    star_or_digits(&mut i);
+    if at(i) == b'.' {
+        i += 1;
+        star_or_digits(&mut i);
     }
     let fwp = String::from_utf8_lossy(&p[..i.min(p.len())]).into_owned();
     let mut wide = false;

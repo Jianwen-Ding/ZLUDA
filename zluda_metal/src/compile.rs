@@ -180,7 +180,7 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     // ZLUDA_COMPILE_TIMES=1: the time of each phase on stderr (air_lower.cpp adds its own)
     let times = std::env::var_os("ZLUDA_COMPILE_TIMES").is_some();
     let t0 = std::time::Instant::now();
-    let mut lap = |what: &str| {
+    let lap = |what: &str| {
         if times {
             eprintln!("zluda-compile-time {what} {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -209,28 +209,20 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     let attributes_bc = module.attributes_ir.write_bitcode_to_memory();
     lap("translate");
     let writer = if opts.portable_air { None } else { air_writer()? };
-    let mut lowered = lower_to_air(&main_bc, &attributes_bc, opts.keep_text, opts.portable_air, opts.fp_fast, opts.fp_ftz,
-                                   // the writer emulates doubles and directed roundings; the Linux test shim runs both
-                                   // natively (directed roundings between switches of the host's rounding mode)
-                                   if !opts.emulate_f64
-                                       && (writer.is_some() || (cfg!(not(target_os = "macos")) && !crate::backend::use_remote()))
-                                   {
-                                       2
-                                   } else {
-                                       0
-                                   },
-                                   opts.spill_shared)?;
+    // the writer emulates doubles and directed roundings; the Linux test shim runs both natively (directed roundings
+    // between switches of the host's rounding mode)
+    let keep_f64 = !opts.emulate_f64
+        && (writer.is_some() || (cfg!(not(target_os = "macos")) && !crate::backend::use_remote()));
+    let mut lowered = lower_to_air(&main_bc, &attributes_bc, &opts, if keep_f64 { 2 } else { 0 })?;
     for k in &mut lowered.kernels {
         if let Some(l) = launch.get(&k.name) {
             k.launch = l.clone();
         }
     }
     lap("air-lower");
-    {
-        if let Some(writer) = writer {
-            rewrite_for_metal(&writer, &mut lowered.kernels)?;
-            lap("air-write");
-        }
+    if let Some(writer) = writer {
+        rewrite_for_metal(&writer, &mut lowered.kernels)?;
+        lap("air-write");
     }
     let metallib = write_metallib(&lowered.kernels)?;
     lap("metallib");
@@ -266,16 +258,12 @@ struct Lowered {
     text: Option<String>,
 }
 
-fn lower_to_air(
-    main_bc: &[u8],
-    attributes_bc: &[u8],
-    want_text: bool,
-    portable_air: bool,
-    fp_fast: bool,
-    fp_ftz: bool,
-    keep_f64: i32,
-    spill_shared: Option<u32>,
-) -> Result<Lowered, String> {
+/// A C string from the C++ side, as a String
+unsafe fn owned(p: *const std::os::raw::c_char) -> String {
+    CStr::from_ptr(p).to_string_lossy().into_owned()
+}
+
+fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], opts: &Options, keep_f64: i32) -> Result<Lowered, String> {
     let impl_bc = impl_library();
     let input = ffi::ZludaAirInput {
         main_bc: main_bc.as_ptr(),
@@ -284,12 +272,12 @@ fn lower_to_air(
         attributes_len: attributes_bc.len(),
         impl_bc: impl_bc.as_ptr(),
         impl_len: impl_bc.len(),
-        want_text: want_text as i32,
-        portable_air: portable_air as i32,
-        fp_fast: fp_fast as i32,
-        fp_ftz: fp_ftz as i32,
+        want_text: opts.keep_text as i32,
+        portable_air: opts.portable_air as i32,
+        fp_fast: opts.fp_fast as i32,
+        fp_ftz: opts.fp_ftz as i32,
         keep_f64,
-        spill_shared: spill_shared.map_or(u64::MAX, |n| n as u64),
+        spill_shared: opts.spill_shared.map_or(u64::MAX, |n| n as u64),
     };
     let mut output = ffi::ZludaAirOutput {
         kernels: ptr::null_mut(),
@@ -311,9 +299,7 @@ fn lower_to_air(
         unsafe { ffi::zluda_air_lower(&input, &mut output, &mut error) }
     };
     if result != 0 {
-        let msg = unsafe { CStr::from_ptr(error) }
-            .to_string_lossy()
-            .into_owned();
+        let msg = unsafe { owned(error) };
         unsafe { ffi::zluda_air_free_string(error) };
         return Err(msg);
     }
@@ -329,9 +315,7 @@ fn lower_to_air(
             })
             .collect();
         kernels.push(Kernel {
-            name: unsafe { CStr::from_ptr(k.name) }
-                .to_string_lossy()
-                .into_owned(),
+            name: unsafe { owned(k.name) },
             params,
             params_size: k.params_size,
             dynamic_shared: k.dynamic_shared != 0,
@@ -350,7 +334,7 @@ fn lower_to_air(
         .map(|i| unsafe {
             let g = &*output.globals.add(i);
             DeviceGlobal {
-                name: CStr::from_ptr(g.name).to_string_lossy().into_owned(),
+                name: owned(g.name),
                 offset: g.offset,
                 size: g.size,
             }
@@ -360,11 +344,7 @@ fn lower_to_air(
         unsafe { std::slice::from_raw_parts(output.globals_init, output.globals_size as usize) }
             .to_vec();
     let relocs = unsafe { std::slice::from_raw_parts(output.relocs, output.reloc_count) }.to_vec();
-    let text = (!output.module_text.is_null()).then(|| {
-        unsafe { CStr::from_ptr(output.module_text) }
-            .to_string_lossy()
-            .into_owned()
-    });
+    let text = (!output.module_text.is_null()).then(|| unsafe { owned(output.module_text) });
     unsafe { ffi::zluda_air_free(&mut output) };
     Ok(Lowered {
         kernels,
@@ -487,9 +467,7 @@ pub fn read_metallib(data: &[u8]) -> Result<Vec<MetallibFunction>, String> {
         )
     } != 0
     {
-        let msg = unsafe { CStr::from_ptr(error) }
-            .to_string_lossy()
-            .into_owned();
+        let msg = unsafe { owned(error) };
         unsafe { ffi::zluda_air_free_string(error) };
         return Err(msg);
     }
@@ -497,7 +475,7 @@ pub fn read_metallib(data: &[u8]) -> Result<Vec<MetallibFunction>, String> {
         .map(|i| unsafe {
             let e = &*entries.add(i);
             MetallibFunction {
-                name: CStr::from_ptr(e.name).to_string_lossy().into_owned(),
+                name: owned(e.name),
                 function_type: e.type_,
                 air: std::slice::from_raw_parts(e.air, e.air_len).to_vec(),
             }

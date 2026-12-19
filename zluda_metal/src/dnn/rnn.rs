@@ -109,6 +109,15 @@ impl Rnn {
         Ok(t)
     }
     /// each pseudo-layer's offsets and the total, in elements
+    /// the weight layout, if a weight space of `wsize` bytes holds it (elements of `es` bytes)
+    fn weights_in(&self, wsize: usize, es: u64) -> Result<Vec<WOff>, cudnnStatus_t> {
+        let (wl, wtotal) = self.wlayout();
+        if (wsize as u64) < wtotal * es {
+            return Err(fail("RNN: weight space too small", CUDNN_STATUS_BAD_PARAM));
+        }
+        Ok(wl)
+    }
+
     fn wlayout(&self) -> (Vec<WOff>, u64) {
         let (gh, h) = ((self.gates() * self.hidden) as u64, self.hidden as u64);
         let mut v = Vec::new();
@@ -281,10 +290,7 @@ unsafe fn forward(r: &Rnn, train: bool, xd: &RnnData, x: u64, yd: &RnnData, y: u
         return Err(fail("RNN: dropout between layers in training is not supported", CUDNN_STATUS_NOT_SUPPORTED));
     }
     let es = t.size();
-    let (wl, wtotal) = r.wlayout();
-    if (wsize as u64) < wtotal * es {
-        return Err(fail("RNN: weight space too small", CUDNN_STATUS_BAD_PARAM));
-    }
+    let wl = r.weights_in(wsize, es)?;
     let (tt, b, h, g) = (xr.t, xr.b, r.hidden, r.gates());
     let gh = g * h;
     let lstm = r.mode == MODE_LSTM;
@@ -347,10 +353,7 @@ unsafe fn backward_data(r: &Rnn, yd: &RnnData, dy: u64, xd: &RnnData, dx: u64, h
                         dcy: u64, dcx: u64, w: u64, wsize: usize, reserve: u64, rsize: usize) -> R {
     let (t, xr) = check_io(r, xd, yd)?;
     let es = t.size();
-    let (wl, wtotal) = r.wlayout();
-    if (wsize as u64) < wtotal * es {
-        return Err(fail("RNN: weight space too small", CUDNN_STATUS_BAD_PARAM));
-    }
+    let wl = r.weights_in(wsize, es)?;
     let (tt, b, h, g) = (xr.t, xr.b, r.hidden, r.gates());
     let gh = g * h;
     let lstm = r.mode == MODE_LSTM;
@@ -435,10 +438,7 @@ unsafe fn backward_weights(r: &Rnn, add: bool, xd: &RnnData, x: u64, hx: u64, yd
                            reserve: u64, rsize: usize) -> R {
     let (t, xr) = check_io(r, xd, yd)?;
     let es = t.size();
-    let (wl, wtotal) = r.wlayout();
-    if (wsize as u64) < wtotal * es {
-        return Err(fail("RNN: weight space too small", CUDNN_STATUS_BAD_PARAM));
-    }
+    let wl = r.weights_in(wsize, es)?;
     let (tt, b, h, g) = (xr.t, xr.b, r.hidden, r.gates());
     let gh = g * h;
     let res = res_layout(r, tt, b, xr.n);

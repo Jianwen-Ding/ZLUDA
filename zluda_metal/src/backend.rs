@@ -77,92 +77,109 @@ fn check(r: c_int, e: *mut c_char) -> Result<(), String> {
 }
 
 
-/// `ZLUDA_METAL_BACKEND=agx`: run kernels on the AGX simulator (src/agx.rs)
-/// instead of the metal-cpp device.
-pub fn use_agx() -> bool {
-    static AGX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AGX.get_or_init(|| std::env::var("ZLUDA_METAL_BACKEND").map(|v| v == "agx").unwrap_or(false))
+/// Where kernels run, from `ZLUDA_METAL_BACKEND`: `agx` the AGX simulator (src/agx.rs), `air` a real Apple GPU
+/// through the AIR service (src/remote.rs), otherwise the metal-cpp device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Metal,
+    Agx,
+    Remote,
 }
 
-/// `ZLUDA_METAL_BACKEND=air`: run kernels on a real Apple GPU through the AIR service (src/remote.rs)
+pub fn backend() -> Backend {
+    static B: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
+    *B.get_or_init(|| match std::env::var("ZLUDA_METAL_BACKEND").as_deref() {
+        Ok("agx") => Backend::Agx,
+        Ok("air") => Backend::Remote,
+        _ => Backend::Metal,
+    })
+}
+
+pub fn use_agx() -> bool {
+    backend() == Backend::Agx
+}
+
 pub fn use_remote() -> bool {
-    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *R.get_or_init(|| std::env::var("ZLUDA_METAL_BACKEND").map(|v| v == "air").unwrap_or(false))
+    backend() == Backend::Remote
 }
 
 pub fn init() -> Result<DeviceInfo, String> {
-    if use_remote() {
-        return Ok(DeviceInfo {
-            name: crate::remote::device_name()?,
-            total_memory: 16 << 30,
-            max_threads_per_threadgroup: 1024,
-            max_threadgroup_memory: 32768,
-            simd_width: 32,
-            unified_memory: true,
-        });
-    }
-    if use_agx() {
-        return Ok(DeviceInfo {
-            name: format!("Apple AGX {} (AGX Performance Simulator)", crate::agx::mcpu()),
-            total_memory: 32 << 30,
-            max_threads_per_threadgroup: 1024,
-            max_threadgroup_memory: 65536,
-            simd_width: 32,
-            unified_memory: true,
-        });
-    }
-    metal_init()
+    let (name, total_memory, max_threadgroup_memory) = match backend() {
+        Backend::Metal => return metal_init(),
+        Backend::Remote => (crate::remote::device_name()?, 16 << 30, 32768),
+        Backend::Agx => (format!("Apple AGX {} (AGX Performance Simulator)", crate::agx::mcpu()), 32 << 30, 65536),
+    };
+    Ok(DeviceInfo {
+        name,
+        total_memory,
+        max_threads_per_threadgroup: 1024,
+        max_threadgroup_memory,
+        simd_width: 32,
+        unified_memory: true,
+    })
 }
+
 pub fn alloc(size: u64) -> Result<u64, String> {
-    if use_remote() {
-        return crate::remote::alloc(size);
+    match backend() {
+        Backend::Metal => metal_alloc(size),
+        Backend::Agx => crate::agx::alloc(size),
+        Backend::Remote => crate::remote::alloc(size),
     }
-    if use_agx() { crate::agx::alloc(size) } else { metal_alloc(size) }
 }
+
 pub fn free(addr: u64) -> bool {
-    if use_remote() {
-        return crate::remote::free(addr);
+    match backend() {
+        Backend::Metal => metal_free(addr),
+        Backend::Agx => crate::agx::free(addr),
+        Backend::Remote => crate::remote::free(addr),
     }
-    if use_agx() { crate::agx::free(addr) } else { metal_free(addr) }
 }
+
 pub fn host_pointer(addr: u64) -> Option<(*mut u8, u64)> {
-    if use_remote() {
-        return crate::remote::host_pointer(addr);
+    match backend() {
+        Backend::Metal => metal_host_pointer(addr),
+        Backend::Agx => crate::agx::host_pointer(addr),
+        Backend::Remote => crate::remote::host_pointer(addr),
     }
-    if use_agx() { crate::agx::host_pointer(addr) } else { metal_host_pointer(addr) }
 }
+
 pub fn range(addr: u64) -> Option<(u64, u64)> {
-    if use_remote() {
-        return crate::remote::range(addr);
+    match backend() {
+        Backend::Metal => metal_range(addr),
+        Backend::Agx => crate::agx::range(addr),
+        Backend::Remote => crate::remote::range(addr),
     }
-    if use_agx() { crate::agx::range(addr) } else { metal_range(addr) }
 }
+
 /// Host memory the device reaches: its device address. The AGX simulator and the AIR service see it at the host
 /// address; Metal through a no-copy buffer over its pages, at that buffer's GPU address.
 pub fn register_host(p: *mut u8, len: u64) -> Result<u64, String> {
-    if use_remote() {
-        return crate::remote::register_host(p, len);
+    match backend() {
+        Backend::Metal => {
+            let mut addr = 0;
+            let mut e = ptr::null_mut();
+            check(unsafe { zmtl_register_host(p as *mut c_void, len, &mut addr, &mut e) }, e)?;
+            Ok(addr)
+        }
+        Backend::Agx => crate::agx::register_host(p, len),
+        Backend::Remote => crate::remote::register_host(p, len),
     }
-    if use_agx() {
-        return crate::agx::register_host(p, len);
-    }
-    let mut addr = 0;
-    let mut e = ptr::null_mut();
-    check(unsafe { zmtl_register_host(p as *mut c_void, len, &mut addr, &mut e) }, e)?;
-    Ok(addr)
 }
+
 /// `host` / `dev`: the registered range's host and device address
 pub fn unregister_host(host: u64, dev: u64) -> bool {
-    if use_remote() {
-        return crate::remote::unregister_host(host);
+    match backend() {
+        Backend::Metal => unsafe { zmtl_unregister_host(dev) == 0 },
+        Backend::Agx => crate::agx::unregister_host(host),
+        Backend::Remote => crate::remote::unregister_host(host),
     }
-    if use_agx() {
-        return crate::agx::unregister_host(host);
-    }
-    unsafe { zmtl_unregister_host(dev) == 0 }
 }
+
 pub fn synchronize() -> Result<(), String> {
-    if use_agx() || use_remote() { Ok(()) } else { metal_synchronize() }
+    match backend() {
+        Backend::Metal => metal_synchronize(),
+        Backend::Agx | Backend::Remote => Ok(()),
+    }
 }
 
 pub enum Library {
@@ -172,13 +189,10 @@ pub enum Library {
 }
 impl Library {
     pub fn new(metallib: &[u8], kernels: &[crate::compile::Kernel]) -> Result<Self, String> {
-        if use_remote() {
-            return crate::remote::Library::new(kernels).map(Library::Remote);
-        }
-        if use_agx() {
-            crate::agx::Library::new(metallib).map(Library::Agx)
-        } else {
-            MetalLibrary::new(metallib).map(Library::Metal)
+        match backend() {
+            Backend::Metal => MetalLibrary::new(metallib).map(Library::Metal),
+            Backend::Agx => crate::agx::Library::new(metallib).map(Library::Agx),
+            Backend::Remote => crate::remote::Library::new(kernels).map(Library::Remote),
         }
     }
     pub fn kernel(&self, name: &str) -> Result<Kernel, String> {

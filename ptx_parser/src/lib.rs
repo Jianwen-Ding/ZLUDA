@@ -118,7 +118,7 @@ struct PtxParserState<'a, 'input> {
         FxHashMap<&'input str, (Vec<(ast::Type, StateSpace)>, Vec<(ast::Type, StateSpace)>)>,
     /// names of the `.reg .pred` variables declared so far (instructions whose operand may be a predicate or an
     /// integer, such as cp.async's ignore-src / src-size)
-    pred_regs: rustc_hash::FxHashSet<&'input str>,
+    pred_regs: rustc_hash::FxHashSet<std::borrow::Cow<'input, str>>,
     /// instructions that follow the last fallback instruction (helper_table::extra), under its predicate
     helper_extra: Vec<ast::Instruction<ParsedOperandStr<'input>>>,
 }
@@ -139,14 +139,12 @@ impl<'a, 'input> PtxParserState<'a, 'input> {
             MultiVariable::List(items) => items.iter().for_each(|v| self.record_preds(v)),
             MultiVariable::Names { info, names } => {
                 if info.v_type == ast::Type::Scalar(ScalarType::Pred) {
-                    self.pred_regs.extend(names.iter().copied());
+                    self.pred_regs.extend(names.iter().map(|n| std::borrow::Cow::Borrowed(*n)));
                 }
             }
             MultiVariable::Parameterized { info, name, count } => {
                 if info.v_type == ast::Type::Scalar(ScalarType::Pred) {
-                    for i in 0..*count {
-                        self.pred_regs.insert(&*Box::leak(format!("{name}{i}").into_boxed_str()));
-                    }
+                    self.pred_regs.extend((0..*count).map(|i| std::borrow::Cow::Owned(format!("{name}{i}"))));
                 }
             }
         }

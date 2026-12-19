@@ -13,6 +13,7 @@ pub struct XtHandle {
     pinning: c_int,
     devices: Vec<c_int>,
 }
+#[allow(non_camel_case_types)]
 pub type cublasXtHandle_t = *mut XtHandle;
 
 unsafe fn xt(h: cublasXtHandle_t) -> Result<cublasHandle_t, cublasStatus_t> {

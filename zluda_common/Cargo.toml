@@ -5,13 +5,13 @@ authors = ["Violet <c01368481@gmail.com>"]
 edition = "2021"
 
 [dependencies]
-cuda_types = { path = "../cuda_types" }
-hip_runtime-sys = { path = "../ext/hip_runtime-sys" }
-rocblas-sys = { path = "../ext/rocblas-sys" }
-hipblaslt-sys = { path = "../ext/hipblaslt-sys" }
-miopen-sys = { path = "../ext/miopen-sys" }
-rocsparse-sys = { path = "../ext/rocsparse-sys" }
-hipfft-sys = { path = "../ext/hipfft-sys" }
+cuda_types = { path = "../cuda_types", default-features = false }
+hip_runtime-sys = { path = "../ext/hip_runtime-sys", optional = true }
+rocblas-sys = { path = "../ext/rocblas-sys", optional = true }
+hipblaslt-sys = { path = "../ext/hipblaslt-sys", optional = true }
+miopen-sys = { path = "../ext/miopen-sys", optional = true }
+rocsparse-sys = { path = "../ext/rocsparse-sys", optional = true }
+hipfft-sys = { path = "../ext/hipfft-sys", optional = true }
 dark_api = { path = "../dark_api" }
 libloading = "0.8"
 
@@ -22,3 +22,16 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Direct3D11",
 ] }
+
+[features]
+# the conversions between the CUDA types and HIP's (src/hip.rs; links the ROCm libraries): off for a non-HIP backend
+default = ["hip"]
+hip = [
+    "cuda_types/hip",
+    "dep:hip_runtime-sys",
+    "dep:rocblas-sys",
+    "dep:hipblaslt-sys",
+    "dep:miopen-sys",
+    "dep:rocsparse-sys",
+    "dep:hipfft-sys",
+]

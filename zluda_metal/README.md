@@ -98,7 +98,8 @@ arithmetic and pointers stored in memory work unchanged.
 
 ## Building and testing (Linux, clang only)
 
-Requirements: Rust, clang/LLVM 18 with development files (`llvm-18-dev`), and a
+Requirements: Rust, clang/LLVM 18 with development files (`llvm-18-dev`),
+the `ptx` crate's git-lfs files (`git lfs pull`, as upstream ZLUDA requires), and a
 metal-cpp checkout (`METAL_CPP_DIR`, defaults to `../ext/metal-cpp` or a
 sibling `../../metal-cpp`). `.cargo/config.toml` points
 `ZLUDA_SYSTEM_LLVM_CONFIG` at `llvm-config-18`, which makes `llvm_zluda` link
@@ -133,14 +134,16 @@ ZLUDA_SYSTEM_LLVM_CONFIG=llvm-config-18 LIBRARY_PATH=/tmp/hipstub LD_LIBRARY_PAT
 The parser and pass tests then pass. The `_cuda` and `_amdgpu` tests need a
 GPU. The `_llvm` tests compare with LLVM IR printed by the ROCm LLVM on Windows
 (attribute syntax, and an `llvm.amdgcn.s.dcache.inv` call ZLUDA emits on Windows
-only), so they cannot match a Linux build. Of their 193 files, 148 match once
-numbering, attribute lines and that call are left out. The other 45 differ
-where this branch lowers an instruction differently: the exact helpers of
-`ptx_parser/src/helper_table` (half and directed-rounding arithmetic, `cvt`,
-the approximate functions, `bar.red`, video instructions, `bmsk`), `rem` by zero
-and of `INT_MIN` by -1, the `sub.cc` borrow, and `ld.global.nc` as an
-invariant load. Upstream's whole-module tests used three NVIDIA-compiled
-vectorAdd modules; `CLAUDE.md` rules such PTX out, so `vector_add_hand.ptx` and
+only), so they cannot match a Linux build. Compared with upstream's own output on
+the same LLVM (identifiers renumbered), every test generates the same IR except
+two deliberate fixes: integer `div` / `rem` by a register divisor guard against
+zero and `INT_MIN / -1` (LLVM leaves both undefined), and `ld.global.nc` is an invariant
+load. The helper lowering of `ptx_parser/src/helper_table` (half and
+directed-rounding arithmetic, `cvt`, the approximate functions, textures,
+`bar.red`, video instructions, ...) runs only through
+`ptx_parser::parse_module_checked_with_helpers`, which zluda_metal calls;
+`parse_module_checked` parses as upstream does, for the AMD route.
+Upstream's whole-module tests used three NVIDIA-compiled vectorAdd modules; `CLAUDE.md` rules such PTX out, so `vector_add_hand.ptx` and
 `debug_module_hand.ptx` (a `.target sm_80, debug` module with a local stack
 frame, a `.param` call block, `.file` / `.loc` with `inlined_at` and the DWARF
 `.section` forms of ISA 11.6.2) take their place, written by hand.

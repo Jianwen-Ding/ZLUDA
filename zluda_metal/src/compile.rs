@@ -186,7 +186,7 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
         }
     };
     let ptx = ptx_parser::preprocess(ptx);
-    let ast = ptx_parser::parse_module_checked(&ptx).map_err(|errs| {
+    let ast = ptx_parser::parse_module_checked_with_helpers(&ptx).map_err(|errs| {
         errs.iter()
             .map(|e| format!("{e:?}"))
             .collect::<Vec<_>>()

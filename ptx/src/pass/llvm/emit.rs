@@ -1311,10 +1311,8 @@ impl<'a> MethodEmitContext<'a> {
         data: ast::CarryDetails,
         arguments: ast::SubExtendedArgs<SpirvWord>,
     ) -> Result<(), TranslateError> {
-        // CC.CF is the borrow after sub.cc / subc.cc, which subc subtracts and addc adds (PTX
-        // ISA 9.7.1.x; ZLUDA's hardware-validated subc_cc_s32): no inversion
         self.emit_extended_arithmetic(
-            false,
+            true,
             LLVMOpcode::LLVMSub,
             "usub",
             data,
@@ -1864,6 +1862,12 @@ impl<'a> MethodEmitContext<'a> {
         let src1 = self.resolver.value(arguments.src1)?;
         let src2 = self.resolver.value(arguments.src2)?;
         let signed = matches!(data, ptx_parser::DivDetails::Signed(_));
+        if unsafe { defined_divisor(src2, signed) } {
+            self.resolver.with_result(arguments.dst, |dst| unsafe {
+                integer_div(self.builder, src1, src2, dst)
+            });
+            return Ok(());
+        }
         let (src2, zero) = unsafe { self.safe_divisor(src1, src2, signed) };
         let q = unsafe { integer_div(self.builder, src1, src2, LLVM_UNNAMED.as_ptr()) };
         // PTX: a quotient by zero is all ones
@@ -3119,6 +3123,12 @@ impl<'a> MethodEmitContext<'a> {
         let src1 = self.resolver.value(arguments.src1)?;
         let src2 = self.resolver.value(arguments.src2)?;
         let signed = matches!(data.kind(), ptx_parser::ScalarKind::Signed);
+        if unsafe { defined_divisor(src2, signed) } {
+            self.resolver.with_result(arguments.dst, |dst| unsafe {
+                llvm_fn(self.builder, src1, src2, dst)
+            });
+            return Ok(());
+        }
         let (src2, zero) = unsafe { self.safe_divisor(src1, src2, signed) };
         let r = unsafe { llvm_fn(self.builder, src1, src2, LLVM_UNNAMED.as_ptr()) };
         // PTX: a remainder by zero is the dividend
@@ -4830,4 +4840,12 @@ fn emit_intrinsic(
             dst,
         )
     }))
+}
+
+/// A constant divisor other than 0 (and, signed, -1): LLVM's division is defined for every dividend, so
+/// `safe_divisor`'s guards are not needed
+unsafe fn defined_divisor(src2: LLVMValueRef, signed: bool) -> bool {
+    !LLVMIsAConstantInt(src2).is_null()
+        && LLVMConstIntGetZExtValue(src2) != 0
+        && !(signed && LLVMConstIntGetSExtValue(src2) == -1)
 }

@@ -201,19 +201,13 @@ fn fold_denormal() {
             Statement::Variable(..),
             Statement::Variable(..),
             Statement::Variable(..),
-            // add{.ftz}.f16 is lowered to an exact helper (ptx_parser helper_table float::preempts) that applies
-            // .ftz itself and needs no mode: its two immediate operands, the call
-            Statement::Constant(..),
-            Statement::Constant(..),
-            Statement::Instruction(ast::Instruction::Helper { .. }),
             Statement::Instruction(ast::Instruction::Add { .. }),
-            Statement::Constant(..),
-            Statement::Constant(..),
-            Statement::Instruction(ast::Instruction::Helper { .. }),
+            Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::SetMode(ModeRegister::Denormal {
                 f32: false,
-                f16f64: true
+                f16f64: false
             }),
+            Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::Instruction(ast::Instruction::Ret { .. }),
         ]
@@ -244,9 +238,6 @@ static CALL_WITH_MODE_PTX: &'static str = include_str!("call_with_mode.ptx");
 
 #[test]
 fn call_with_mode() {
-    // f32 arithmetic with a directed rounding is lowered to exact helpers (ptx_parser helper_table float::preempts)
-    // that carry their rounding themselves, so call_with_mode.ptx takes the denormal modes from f32 adds and the
-    // rounding modes from f64 adds (the f16 / f64 register)
     let methods = compile_methods(CALL_WITH_MODE_PTX);
 
     assert!(matches!(methods[0].body, None));
@@ -257,8 +248,6 @@ fn call_with_mode() {
         [
             Statement::Label(..),
             Statement::Variable(..),
-            Statement::Variable(..),
-            Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::Instruction(ast::Instruction::Call { .. }),
             Statement::Instruction(ast::Instruction::Bra { .. }),
@@ -269,8 +258,8 @@ fn call_with_mode() {
                 f16f64: true
             }),
             Statement::SetMode(ModeRegister::Rounding {
-                f32: ast::RoundingMode::NearestEven,
-                f16f64: ast::RoundingMode::PositiveInf
+                f32: ast::RoundingMode::PositiveInf,
+                f16f64: ast::RoundingMode::NearestEven
             }),
             Statement::Instruction(ast::Instruction::Bra { .. }),
             // Denormal prelude
@@ -283,12 +272,11 @@ fn call_with_mode() {
             // Rounding prelude
             Statement::Label(..),
             Statement::SetMode(ModeRegister::Rounding {
-                f32: ast::RoundingMode::NearestEven,
-                f16f64: ast::RoundingMode::PositiveInf
+                f32: ast::RoundingMode::PositiveInf,
+                f16f64: ast::RoundingMode::NearestEven
             }),
             Statement::Instruction(ast::Instruction::Bra { .. }),
             Statement::Label(..),
-            Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::Instruction(ast::Instruction::Ret { .. }),
         ]
@@ -310,7 +298,6 @@ fn call_with_mode() {
             Statement::Label(..),
             Statement::Variable(..),
             Statement::Variable(..),
-            Statement::Variable(..),
             Statement::Conditional(..),
             Statement::Label(..),
             Statement::Conditional(..),
@@ -323,8 +310,8 @@ fn call_with_mode() {
                 f16f64: true
             }),
             Statement::SetMode(ModeRegister::Rounding {
-                f32: ast::RoundingMode::NearestEven,
-                f16f64: ast::RoundingMode::NegativeInf
+                f32: ast::RoundingMode::NegativeInf,
+                f16f64: ast::RoundingMode::NearestEven
             }),
             Statement::Instruction(ast::Instruction::Bra { .. }),
             // Denormal prelude
@@ -337,12 +324,11 @@ fn call_with_mode() {
             // Rounding prelude
             Statement::Label(..),
             Statement::SetMode(ModeRegister::Rounding {
-                f32: ast::RoundingMode::NearestEven,
-                f16f64: ast::RoundingMode::NegativeInf
+                f32: ast::RoundingMode::NegativeInf,
+                f16f64: ast::RoundingMode::NearestEven
             }),
             Statement::Instruction(ast::Instruction::Bra { .. }),
             Statement::Label(..),
-            Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::Instruction(ast::Instruction::Bra { .. }),
             Statement::Label(..),
@@ -352,7 +338,6 @@ fn call_with_mode() {
             }),
             Statement::Instruction(ast::Instruction::Bra { .. }),
             Statement::Label(..),
-            Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::Instruction(ast::Instruction::Add { .. }),
             Statement::Instruction(ast::Instruction::Bra { .. }),
             Statement::Label(..),

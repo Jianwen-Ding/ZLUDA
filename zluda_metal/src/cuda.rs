@@ -19,29 +19,32 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-mod context;
-mod device;
+// the entry points, by upstream ZLUDA's names (src/lib.rs: cuda_macros::cuda_normalize_fn)
+pub(crate) mod array;
+pub(crate) mod context;
+pub(crate) mod device;
+pub(crate) mod driver;
+pub(crate) mod event;
+pub(crate) mod function;
+pub(crate) mod graph;
+pub(crate) mod kernel;
+pub(crate) mod library;
+pub(crate) mod link;
+pub(crate) mod memory;
+pub(crate) mod module;
+pub(crate) mod pointer;
+pub(crate) mod stream;
+pub(crate) mod surf;
+pub(crate) mod tex;
 mod errors;
-mod graph;
-mod library;
-mod memory;
 mod occupancy;
-mod proc_address;
-mod stream;
 mod texture;
 
 pub use context::Context;
 pub use stream::{Event, Stream};
-pub use context::{cuCtxSetCurrent, cuDevicePrimaryCtxRelease_v2, cuDevicePrimaryCtxRetain};
 pub(crate) use stream::library_sync;
 
-pub use cuda_types::cuda::{CUerror, CUresult};
-pub type CUdevice = c_int;
-pub type CUdeviceptr = u64;
-
-// (for the integration tests: tests/pipeline.rs drives the driver API in-process)
-pub use context::{cuCtxCreate_v2, cuCtxDestroy_v2};
-pub use memory::{cuMemAlloc_v2, cuMemFree_v2, cuMemcpyDtoH_v2, cuMemcpyHtoD_v2};
+pub use cuda_types::cuda::*;
 pub(crate) use device::{CLOCK_KHZ, MEMORY_CLOCK_KHZ, UUID};
 
 /// Compute capability reported to applications
@@ -56,6 +59,43 @@ pub(crate) struct Handles<T> {
     map: OnceLock<Mutex<HashMap<usize, Arc<T>>>>,
 }
 
+/// A handle as the API passes it (CUstream, CUgraph, ...): the object's address
+pub(crate) trait Handle: Copy {
+    fn addr(self) -> usize;
+    fn from_addr(a: usize) -> Self;
+}
+impl<T> Handle for *mut T {
+    fn addr(self) -> usize {
+        self as usize
+    }
+    fn from_addr(a: usize) -> Self {
+        a as *mut T
+    }
+}
+impl<T> Handle for *const T {
+    fn addr(self) -> usize {
+        self as usize
+    }
+    fn from_addr(a: usize) -> Self {
+        a as *const T
+    }
+}
+
+/// cuda_types' newtype handles
+macro_rules! newtype_handles {
+    ($($t:ty),*) => {$(
+        impl Handle for $t {
+            fn addr(self) -> usize {
+                self.0 as usize
+            }
+            fn from_addr(a: usize) -> Self {
+                Self(a as _)
+            }
+        }
+    )*};
+}
+newtype_handles!(CUcontext, CUmodule, CUfunction, CUstream, CUlibrary);
+
 impl<T> Handles<T> {
     pub(crate) const fn new() -> Self {
         Handles { map: OnceLock::new() }
@@ -63,16 +103,16 @@ impl<T> Handles<T> {
     fn m(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Arc<T>>> {
         self.map.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
     }
-    pub(crate) fn insert(&self, v: Arc<T>) -> *mut T {
-        let p = Arc::as_ptr(&v) as *mut T;
-        self.m().insert(p as usize, v);
-        p
+    pub(crate) fn insert<H: Handle>(&self, v: Arc<T>) -> H {
+        let p = Arc::as_ptr(&v) as usize;
+        self.m().insert(p, v);
+        H::from_addr(p)
     }
-    pub(crate) fn get(&self, p: *const T) -> Option<Arc<T>> {
-        self.m().get(&(p as usize)).cloned()
+    pub(crate) fn get(&self, h: impl Handle) -> Option<Arc<T>> {
+        self.m().get(&h.addr()).cloned()
     }
-    pub(crate) fn remove(&self, p: *const T) -> Option<Arc<T>> {
-        self.m().remove(&(p as usize))
+    pub(crate) fn remove(&self, h: impl Handle) -> Option<Arc<T>> {
+        self.m().remove(&h.addr())
     }
     pub(crate) fn all(&self) -> Vec<Arc<T>> {
         self.m().values().cloned().collect()
@@ -84,10 +124,10 @@ impl<T> Handles<T> {
 // ---------------------------------------------------------------------------
 pub struct Module {
     /// `.address_size 32`: each module variable's allocation (name, address, size)
-    globals32: Vec<(String, CUdeviceptr, usize)>,
+    globals32: Vec<(String, u64, usize)>,
     compiled: compile::CompiledModule,
     /// device-globals buffer (0 if the module has no writable device variables)
-    globals: CUdeviceptr,
+    globals: u64,
     library: backend::Library,
     functions: Mutex<HashMap<String, Box<Function>>>,
     /// the context that loaded it (0: a context-independent library's module, `cuda/library.rs`)
@@ -106,9 +146,9 @@ pub struct Function {
     hidden32: Vec<u64>,
     info: compile::Kernel,
     kernel: backend::Kernel,
-    globals: CUdeviceptr,
+    globals: u64,
     /// the module's trap / assert record (__zluda_fault), if a kernel can trap
-    fault: Option<CUdeviceptr>,
+    fault: Option<u64>,
     module: *mut Module,
     name: CString,
     /// the library it came from (CUkernel), 0 for a module's function
@@ -190,6 +230,10 @@ fn report(err: String, code: CUerror) -> CUerror {
     code
 }
 
+/// A device address as the API passes it
+pub(crate) fn devptr(a: u64) -> CUdeviceptr {
+    CUdeviceptr_v2(a as _)
+}
 
 /// A stored error code (a context's sticky error: 0 for none) as a CUresult
 pub(crate) fn code_result(code: u32) -> CUresult {
@@ -212,7 +256,7 @@ pub(crate) fn check_current() -> Result<(), CUerror> {
 /// What NVML (src/nvml.rs) reports of the device: name, total memory, memory in use, compute capability,
 /// multiprocessors, clock (kHz) and memory clock (kHz); initializes the driver (cuInit) if needed
 pub(crate) fn device_summary() -> Result<(String, u64, u64, (c_int, c_int), u32), CUerror> {
-    unsafe { cuInit(0) }?;
+    unsafe { driver::init(0) }?;
     let g = global()?;
     Ok((g.device.name.clone(), g.device.total_memory, memory::device_used(), (CC_MAJOR, CC_MINOR),
         device::multiprocessors()))
@@ -291,7 +335,7 @@ fn device_string(addr: u64) -> String {
 }
 
 /// After a launch: the kernel's trap / assert record (__zluda_fault, air_lower.cpp faultReporting), read and cleared
-fn check_fault_record(addr: Option<CUdeviceptr>, kernel: &str) {
+fn check_fault_record(addr: Option<u64>, kernel: &str) {
     let Some(a) = addr else { return };
     let Some((p, n)) = backend::host_pointer(a) else { return };
     if n < 32 {
@@ -325,53 +369,6 @@ extern "C" fn mark_deinitialized() {
     DEINITIALIZED.store(true, Ordering::Relaxed);
 }
 
-/// cuInit: "Currently, the Flags parameter must be 0" (CUDA_ERROR_INVALID_VALUE otherwise)
-#[no_mangle]
-pub unsafe extern "system" fn cuInit(flags: c_uint) -> CUresult {
-    if flags != 0 {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    if DEINITIALIZED.load(Ordering::Relaxed) {
-        return Err(CUerror::DEINITIALIZED);
-    }
-    let mut first = false;
-    let g = GLOBAL.get_or_init(|| {
-        first = true;
-        backend::init().map(|device| Global {
-            device,
-            primary: Box::new(Context::new(true, 0)),
-            last_error: Mutex::new(String::new()),
-        })
-    });
-    match g {
-        Ok(g) => {
-            if first {
-                context::register(&*g.primary);
-                // the driver is torn down at exit: later calls (from other atexit handlers or destructors)
-                // return CUDA_ERROR_DEINITIALIZED
-                atexit(mark_deinitialized);
-            }
-            Ok(())
-        }
-        Err(e) => {
-            if std::env::var_os("ZLUDA_METAL_LOG").is_some() {
-                eprintln!("[zluda metal] cuInit failed: {e}");
-            }
-            Err(CUerror::NO_DEVICE)
-        }
-    }
-}
-
-/// cuDriverGetVersion works before cuInit
-#[no_mangle]
-pub unsafe extern "system" fn cuDriverGetVersion(version: *mut c_int) -> CUresult {
-    if version.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    *version = DRIVER_VERSION;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Modules and functions
 // ---------------------------------------------------------------------------
@@ -392,13 +389,13 @@ fn ptx_target(ptx: &str) -> c_int {
         .unwrap_or(CC_MAJOR * 10 + CC_MINOR)
 }
 
-unsafe fn load_module_from_ptx(module: *mut *mut Module, ptx: &str) -> CUresult {
+pub(crate) unsafe fn load_module_from_ptx(ptx: &str) -> Result<*mut Module, CUerror> {
     let ctx = context::current()? as *const Context as usize;
-    load_module(module, ptx, ctx)
+    load_module(ptx, ctx)
 }
 
 /// Load a module owned by context `ctx` (0: a library's, context independent)
-unsafe fn load_module(module: *mut *mut Module, ptx: &str, ctx: usize) -> CUresult {
+pub(crate) unsafe fn load_module(ptx: &str, ctx: usize) -> Result<*mut Module, CUerror> {
     static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     dump(&format!("module{id}.ptx"), ptx.as_bytes());
@@ -477,8 +474,7 @@ unsafe fn load_module(module: *mut *mut Module, ptx: &str, ctx: usize) -> CUresu
         source: ptx.to_string(),
     }));
     MODULES.lock().unwrap().get_or_insert_with(HashMap::new).insert(m as usize, ctx);
-    *module = m;
-    Ok(())
+    Ok(m)
 }
 
 unsafe fn image_to_ptx<'a>(image: *const c_void) -> Result<&'a str, CUerror> {
@@ -497,60 +493,6 @@ unsafe fn image_to_ptx<'a>(image: *const c_void) -> Result<&'a str, CUerror> {
     CStr::from_ptr(image as *const c_char)
         .to_str()
         .map_err(|_| CUerror::INVALID_IMAGE)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuModuleLoadData(
-    module: *mut *mut Module,
-    image: *const c_void,
-) -> CUresult {
-    ensure_current()?;
-    if module.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let ptx = image_to_ptx(image)?;
-    crate::device_rt::flush();
-    load_module_from_ptx(module, ptx)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuModuleLoadDataEx(
-    module: *mut *mut Module,
-    image: *const c_void,
-    num_options: c_uint,
-    options: *mut c_int,
-    values: *mut *mut c_void,
-) -> CUresult {
-    if num_options > 0 && (options.is_null() || values.is_null()) {
-        global()?;
-        return Err(CUerror::INVALID_VALUE);
-    }
-    cuModuleLoadData(module, image)
-}
-
-/// cuModuleLoadFatBinary: a fat binary holds machine code for NVIDIA GPUs (CUDA_ERROR_NO_BINARY_FOR_GPU); PTX
-/// text is accepted as by cuModuleLoadData
-#[no_mangle]
-pub unsafe extern "system" fn cuModuleLoadFatBinary(module: *mut *mut Module, image: *const c_void) -> CUresult {
-    cuModuleLoadData(module, image)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuModuleLoad(
-    module: *mut *mut Module,
-    fname: *const c_char,
-) -> CUresult {
-    ensure_current()?;
-    if module.is_null() || fname.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let path = CStr::from_ptr(fname).to_string_lossy().into_owned();
-    let mut data = match std::fs::read(&path) {
-        Ok(d) => d,
-        Err(_) => return Err(CUerror::FILE_NOT_FOUND),
-    };
-    data.push(0);
-    cuModuleLoadData(module, data.as_ptr().cast())
 }
 
 /// Free a module and its functions (cuModuleUnload, a context's or library's teardown)
@@ -582,15 +524,6 @@ pub(crate) fn modules_of(ctx: usize) -> Vec<*mut Module> {
     MODULES.lock().unwrap().as_ref().map_or(vec![], |s| {
         s.iter().filter(|(_, &c)| c == ctx).map(|(&m, _)| m as *mut Module).collect()
     })
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuModuleUnload(module: *mut Module) -> CUresult {
-    global()?;
-    if module.is_null() || !unload_module(module) {
-        return Err(CUerror::INVALID_HANDLE);
-    }
-    Ok(())
 }
 
 /// The function named `name` of module `m`, created on first use
@@ -707,84 +640,15 @@ unsafe fn spill_variant(func: *mut Function, dynamic: u32) -> Result<*mut Functi
     Ok(p)
 }
 
-/// cuModuleGetFunction: CUDA_ERROR_INVALID_VALUE for a NULL output or name, CUDA_ERROR_INVALID_HANDLE for an
-/// invalid module, CUDA_ERROR_NOT_FOUND for an unknown name
-#[no_mangle]
-pub unsafe extern "system" fn cuModuleGetFunction(
-    func: *mut *mut Function,
-    module: *mut Module,
-    name: *const c_char,
-) -> CUresult {
-    global()?;
-    if func.is_null() || name.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    if !module_valid(module) {
-        return Err(CUerror::INVALID_HANDLE);
-    }
-    let name = CStr::from_ptr(name).to_string_lossy().into_owned();
-    *func = module_function(module, &name)?;
-    Ok(())
-}
-
 /// The kernels of a module, in PTX order
 pub(crate) unsafe fn module_kernel_names(m: *mut Module) -> Vec<String> {
     (*m).compiled.kernels.iter().map(|k| k.name.clone()).collect()
 }
 
-/// cuModuleGetFunctionCount (CUDA 12.4)
-#[no_mangle]
-pub unsafe extern "system" fn cuModuleGetFunctionCount(count: *mut c_uint, module: *mut Module) -> CUresult {
-    global()?;
-    if count.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    if !module_valid(module) {
-        return Err(CUerror::INVALID_HANDLE);
-    }
-    *count = (*module).compiled.kernels.len() as c_uint;
-    Ok(())
-}
-
-/// cuModuleEnumerateFunctions (CUDA 12.4): the first `n` functions
-#[no_mangle]
-pub unsafe extern "system" fn cuModuleEnumerateFunctions(
-    functions: *mut *mut Function,
-    n: c_uint,
-    module: *mut Module,
-) -> CUresult {
-    global()?;
-    if functions.is_null() && n > 0 {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    if !module_valid(module) {
-        return Err(CUerror::INVALID_HANDLE);
-    }
-    let names = module_kernel_names(module);
-    if (n as usize) > names.len() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    for (i, name) in names.iter().take(n as usize).enumerate() {
-        *functions.add(i) = module_function(module, name)?;
-    }
-    Ok(())
-}
-
-/// cuModuleGetLoadingMode (CUDA 11.7): modules are loaded eagerly
-#[no_mangle]
-pub unsafe extern "system" fn cuModuleGetLoadingMode(mode: *mut c_int) -> CUresult {
-    global()?;
-    if mode.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    *mode = 1; // CU_MODULE_EAGER_LOADING
-    Ok(())
-}
-
 pub(crate) unsafe fn module_global(
     m: &Module,
     name: &str,
-) -> Result<(CUdeviceptr, usize), CUerror> {
+) -> Result<(u64, usize), CUerror> {
     if let Some(g) = m.globals32.iter().find(|g| g.0 == name) {
         return Ok((g.1, g.2));
     }
@@ -795,31 +659,6 @@ pub(crate) unsafe fn module_global(
             CUerror::NOT_FOUND,
         )),
     }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuModuleGetGlobal_v2(
-    dptr: *mut CUdeviceptr,
-    bytes: *mut usize,
-    module: *mut Module,
-    name: *const c_char,
-) -> CUresult {
-    global()?;
-    if name.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    if !module_valid(module) {
-        return Err(CUerror::INVALID_HANDLE);
-    }
-    let name = CStr::from_ptr(name).to_string_lossy();
-    let (a, n) = module_global(&*module, &name)?;
-    if !dptr.is_null() {
-        *dptr = a;
-    }
-    if !bytes.is_null() {
-        *bytes = n;
-    }
-    Ok(())
 }
 
 /// A function handle (CUfunction, or a CUkernel, which cuLaunchKernel accepts too)
@@ -848,165 +687,6 @@ impl Function {
         }
         t
     }
-}
-
-/// cuFuncGetAttribute: every CUfunction_attribute (0 ..= 15); CUDA_ERROR_INVALID_VALUE for others
-#[no_mangle]
-pub unsafe extern "system" fn cuFuncGetAttribute(
-    value: *mut c_int,
-    attrib: c_int,
-    func: *mut Function,
-) -> CUresult {
-    global()?;
-    if value.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let f = function(func)?;
-    let a = *f.attrs.lock().unwrap();
-    let record = f.kernel.agx().map(|k| k.record());
-    *value = match attrib {
-        0 => f.max_threads() as c_int,                      // MAX_THREADS_PER_BLOCK
-        1 => f.static_shared() as c_int,                    // SHARED_SIZE_BYTES
-        2 => 0,                                             // CONST_SIZE_BYTES
-        3 => record.map_or(0, |r| r.stack) as c_int,        // LOCAL_SIZE_BYTES
-        4 => f.registers() as c_int,                        // NUM_REGS
-        5 => (*f.module).target,                            // PTX_VERSION
-        6 => CC_MAJOR * 10 + CC_MINOR,                      // BINARY_VERSION
-        7 => 0,                                             // CACHE_MODE_CA
-        8 => a.max_dynamic_shared as c_int,                 // MAX_DYNAMIC_SHARED_SIZE_BYTES
-        9 => a.carveout,                                    // PREFERRED_SHARED_MEMORY_CARVEOUT
-        10 => record.is_some_and(|r| r.cluster.is_some()) as c_int, // CLUSTER_SIZE_MUST_BE_SET
-        11..=13 => {
-            // REQUIRED_CLUSTER_WIDTH / HEIGHT / DEPTH
-            let i = (attrib - 11) as usize;
-            record.and_then(|r| r.cluster).map_or(a.cluster[i], |c| c[i]) as c_int
-        }
-        14 => a.non_portable_cluster as c_int, // NON_PORTABLE_CLUSTER_SIZE_ALLOWED
-        15 => a.cluster_policy as c_int,       // CLUSTER_SCHEDULING_POLICY_PREFERENCE
-        _ => return Err(CUerror::INVALID_VALUE),
-    };
-    Ok(())
-}
-
-/// cuFuncSetAttribute: MAX_DYNAMIC_SHARED_SIZE_BYTES (up to the opt-in limit minus the static shared memory),
-/// PREFERRED_SHARED_MEMORY_CARVEOUT (-1 ..= 100) and the cluster attributes are settable; the others are read-only
-/// (CUDA_ERROR_INVALID_VALUE)
-#[no_mangle]
-pub unsafe extern "system" fn cuFuncSetAttribute(
-    func: *mut Function,
-    attrib: c_int,
-    value: c_int,
-) -> CUresult {
-    global()?;
-    let f = function(func)?;
-    let mut a = f.attrs.lock().unwrap();
-    match attrib {
-        8 => {
-            if value < 0 || value as u32 > device::SHARED_PER_BLOCK_OPTIN.saturating_sub(f.static_shared()) {
-                return Err(CUerror::INVALID_VALUE);
-            }
-            a.max_dynamic_shared = value as u32;
-        }
-        9 => {
-            if !(-1..=100).contains(&value) {
-                return Err(CUerror::INVALID_VALUE);
-            }
-            a.carveout = value;
-        }
-        11..=13 if value >= 0 => a.cluster[(attrib - 11) as usize] = value as u32,
-        14 if value == 0 || value == 1 => a.non_portable_cluster = value as u32,
-        15 if (0..=2).contains(&value) => a.cluster_policy = value as u32,
-        _ => return Err(CUerror::INVALID_VALUE),
-    }
-    Ok(())
-}
-
-/// cuFuncSetCacheConfig: CU_FUNC_CACHE_PREFER_NONE / SHARED / L1 / EQUAL (a hint)
-#[no_mangle]
-pub unsafe extern "system" fn cuFuncSetCacheConfig(func: *mut Function, config: c_int) -> CUresult {
-    global()?;
-    let f = function(func)?;
-    if !(0..=3).contains(&config) {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    f.attrs.lock().unwrap().cache_config = config as u32;
-    Ok(())
-}
-
-/// cuFuncSetSharedMemConfig (deprecated): a hint
-#[no_mangle]
-pub unsafe extern "system" fn cuFuncSetSharedMemConfig(func: *mut Function, config: c_int) -> CUresult {
-    global()?;
-    function(func)?;
-    if !(0..=2).contains(&config) {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    Ok(())
-}
-
-/// cuFuncGetModule (CUDA 11.0)
-#[no_mangle]
-pub unsafe extern "system" fn cuFuncGetModule(module: *mut *mut Module, func: *mut Function) -> CUresult {
-    global()?;
-    if module.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    *module = function(func)?.module;
-    Ok(())
-}
-
-/// cuFuncGetName (CUDA 12.3): the kernel's (mangled) name, valid as long as the function
-#[no_mangle]
-pub unsafe extern "system" fn cuFuncGetName(name: *mut *const c_char, func: *mut Function) -> CUresult {
-    global()?;
-    if name.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    *name = function(func)?.name.as_ptr();
-    Ok(())
-}
-
-/// cuFuncGetParamInfo (CUDA 12.4): offset and size of parameter `index`; CUDA_ERROR_INVALID_VALUE past the last
-#[no_mangle]
-pub unsafe extern "system" fn cuFuncGetParamInfo(
-    func: *mut Function,
-    index: usize,
-    offset: *mut usize,
-    size: *mut usize,
-) -> CUresult {
-    global()?;
-    let f = function(func)?;
-    let explicit = f.explicit_params.unwrap_or(f.info.params.len());
-    if index >= explicit {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let p = &f.info.params[index];
-    if !offset.is_null() {
-        *offset = p.offset as usize;
-    }
-    if !size.is_null() {
-        *size = p.size as usize;
-    }
-    Ok(())
-}
-
-/// cuFuncIsLoaded / cuFuncLoad (CUDA 12.4): functions are loaded with their module
-#[no_mangle]
-pub unsafe extern "system" fn cuFuncIsLoaded(state: *mut c_int, func: *mut Function) -> CUresult {
-    global()?;
-    if state.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    function(func)?;
-    *state = 1; // CU_FUNCTION_LOADING_STATE_LOADED
-    Ok(())
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuFuncLoad(func: *mut Function) -> CUresult {
-    global()?;
-    function(func)?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,133 +942,9 @@ pub(crate) unsafe fn run_kernel(l: &KernelLaunch) -> CUresult {
     r
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuLaunchKernel(
-    func: *mut Function,
-    grid_x: c_uint,
-    grid_y: c_uint,
-    grid_z: c_uint,
-    block_x: c_uint,
-    block_y: c_uint,
-    block_z: c_uint,
-    shared_mem_bytes: c_uint,
-    stream: *mut Stream,
-    kernel_params: *mut *mut c_void,
-    extra: *mut *mut c_void,
-) -> CUresult {
-    ensure_current()?;
-    let l = prepare_launch(func, [grid_x, grid_y, grid_z], [block_x, block_y, block_z], shared_mem_bytes,
-                                kernel_params, extra, None)?;
-    stream::submit_to(stream, stream::Op::Kernel(l))
-}
-
-/// cuLaunchCooperativeKernel: as cuLaunchKernel, and the grid must be co-resident on the device
-/// (CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE otherwise, the bound cuOccupancyMaxActiveBlocksPerMultiprocessor x
-/// multiprocessors). The functional model runs blocks one after another: grid-wide barriers are not supported.
-#[no_mangle]
-pub unsafe extern "system" fn cuLaunchCooperativeKernel(
-    func: *mut Function,
-    grid_x: c_uint,
-    grid_y: c_uint,
-    grid_z: c_uint,
-    block_x: c_uint,
-    block_y: c_uint,
-    block_z: c_uint,
-    shared_mem_bytes: c_uint,
-    stream: *mut Stream,
-    kernel_params: *mut *mut c_void,
-) -> CUresult {
-    ensure_current()?;
-    let l = prepare_launch(func, [grid_x, grid_y, grid_z], [block_x, block_y, block_z], shared_mem_bytes,
-                                kernel_params, ptr::null_mut(), None)?;
-    occupancy::check_cooperative(&l)?;
-    stream::submit_to(stream, stream::Op::Kernel(l))
-}
-
-/// CUlaunchConfig (cuLaunchKernelEx, CUDA 11.8)
-#[repr(C)]
-pub struct CUlaunchConfig {
-    grid: [c_uint; 3],
-    block: [c_uint; 3],
-    shared_mem_bytes: c_uint,
-    stream: *mut Stream,
-    attrs: *mut CUlaunchAttribute,
-    num_attrs: c_uint,
-}
-
-/// CUlaunchAttribute: an id and a 64-byte value union
-#[repr(C)]
-pub struct CUlaunchAttribute {
-    id: c_uint,
-    pad: [u8; 4],
-    value: [u64; 8],
-}
-
-/// cuLaunchKernelEx: the launch attributes COOPERATIVE (2, checked as cuLaunchCooperativeKernel) and
-/// CLUSTER_DIMENSION (4, only 1 x 1 x 1 or the kernel's own `.reqnctapercluster`) change the launch; the
-/// scheduling hints (access policy window, priority, synchronization policy, ...) are accepted and ignored
-#[no_mangle]
-pub unsafe extern "system" fn cuLaunchKernelEx(
-    config: *const CUlaunchConfig,
-    func: *mut Function,
-    kernel_params: *mut *mut c_void,
-    extra: *mut *mut c_void,
-) -> CUresult {
-    ensure_current()?;
-    if config.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let c = &*config;
-    if c.num_attrs > 0 && c.attrs.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    // CLUSTER_DIMENSION given at launch (an .explicitcluster kernel needs it, or its own .reqnctapercluster)
-    let mut launch_cluster = None;
-    for i in 0..c.num_attrs as usize {
-        let a = &*c.attrs.add(i);
-        if a.id == 4 {
-            launch_cluster = Some([a.value[0] as u32, (a.value[0] >> 32) as u32, a.value[1] as u32]);
-        }
-    }
-    let l = prepare_launch(func, c.grid, c.block, c.shared_mem_bytes, kernel_params, extra, launch_cluster)?;
-    for i in 0..c.num_attrs as usize {
-        let a = &*c.attrs.add(i);
-        match a.id {
-            2 => {
-                if a.value[0] as u32 != 0 {
-                    occupancy::check_cooperative(&l)?;
-                }
-            }
-            4 => {
-                let d = [a.value[0] as u32, (a.value[0] >> 32) as u32, a.value[1] as u32];
-                let own = (*(l.f as *const Function)).info.cluster;
-                if d.iter().product::<u32>() > 1 && own != d {
-                    return Err(report("launch-time thread block clusters are not supported".into(),
-                                  CUerror::NOT_SUPPORTED));
-                }
-            }
-            0..=20 => {}
-            _ => return Err(CUerror::INVALID_VALUE),
-        }
-    }
-    stream::submit_to(c.stream, stream::Op::Kernel(l))
-}
-
 // ---------------------------------------------------------------------------
 // Profiler (no-ops)
 // ---------------------------------------------------------------------------
-#[no_mangle]
-pub unsafe extern "system" fn cuProfilerStart() -> CUresult {
-    ensure_current()?;
-    Ok(())
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuProfilerStop() -> CUresult {
-    ensure_current()?;
-    Ok(())
-}
-
 /// Last detailed error message of the Metal backend (ZLUDA extension)
 #[no_mangle]
 pub unsafe extern "system" fn zludaMetalGetLastError(buf: *mut c_char, len: usize) -> usize {

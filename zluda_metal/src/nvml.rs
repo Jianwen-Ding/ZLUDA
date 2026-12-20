@@ -150,7 +150,7 @@ entry! {
     }
     fn nvmlSystemGetCudaDriverVersion(version: *mut c_int) {
         let mut v = 0;
-        let _ = crate::cuda::cuDriverGetVersion(&mut v);
+        let _ = crate::cuDriverGetVersion(&mut v);
         out(version, v)
     }
     fn nvmlSystemGetCudaDriverVersion_v2(version: *mut c_int) {

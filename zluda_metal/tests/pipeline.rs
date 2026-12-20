@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use zluda_metal::compile;
 use zluda_metal::cuda::*;
+use zluda_metal::*;
 
 fn e2e_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/e2e")
@@ -143,25 +144,20 @@ fn fp64_is_emulated() {
 fn cuda_api_vadd() {
     let mut ptx = clang_ptx().into_bytes();
     ptx.push(0);
+    use std::ptr::null_mut as null;
     unsafe {
         assert_eq!(cuInit(0), Ok(()));
-        let mut ctx = std::ptr::null_mut();
+        let mut ctx = CUcontext(null());
         assert_eq!(cuDevicePrimaryCtxRetain(&mut ctx, 0), Ok(()));
         assert_eq!(cuCtxSetCurrent(ctx), Ok(()));
-        let mut module = std::ptr::null_mut();
-        assert_eq!(
-            cuModuleLoadData(&mut module, ptx.as_ptr().cast()),
-            Ok(())
-        );
-        let mut f = std::ptr::null_mut();
-        assert_eq!(
-            cuModuleGetFunction(&mut f, module, c"vadd".as_ptr()),
-            Ok(())
-        );
+        let mut module = CUmodule(null());
+        assert_eq!(cuModuleLoadData(&mut module, ptx.as_ptr().cast()), Ok(()));
+        let mut f = CUfunction(null());
+        assert_eq!(cuModuleGetFunction(&mut f, module, c"vadd".as_ptr()), Ok(()));
         let n = 777usize;
         let a: Vec<f32> = (0..n).map(|i| i as f32).collect();
         let b: Vec<f32> = (0..n).map(|i| (i * i) as f32).collect();
-        let (mut da, mut db, mut dc) = (0u64, 0u64, 0u64);
+        let (mut da, mut db, mut dc) = (CUdeviceptr_v2(null()), CUdeviceptr_v2(null()), CUdeviceptr_v2(null()));
         for p in [&mut da, &mut db, &mut dc] {
             assert_eq!(cuMemAlloc_v2(p, n * 4), Ok(()));
         }
@@ -169,33 +165,16 @@ fn cuda_api_vadd() {
         assert_eq!(cuMemcpyHtoD_v2(db, b.as_ptr().cast(), n * 4), Ok(()));
         let mut nn = n as i32;
         let mut args = [
-            (&mut da as *mut u64).cast(),
-            (&mut db as *mut u64).cast(),
-            (&mut dc as *mut u64).cast(),
+            (&mut da as *mut CUdeviceptr).cast(),
+            (&mut db as *mut CUdeviceptr).cast(),
+            (&mut dc as *mut CUdeviceptr).cast(),
             (&mut nn as *mut i32).cast::<std::ffi::c_void>(),
         ];
         let blocks = n.div_ceil(128) as u32;
-        assert_eq!(
-            cuLaunchKernel(
-                f,
-                blocks,
-                1,
-                1,
-                128,
-                1,
-                1,
-                0,
-                std::ptr::null_mut(),
-                args.as_mut_ptr(),
-                std::ptr::null_mut()
-            ),
-            Ok(())
-        );
+        let launch = cuLaunchKernel(f, blocks, 1, 1, 128, 1, 1, 0, CUstream(null()), args.as_mut_ptr(), null());
+        assert_eq!(launch, Ok(()));
         let mut c = vec![0f32; n];
-        assert_eq!(
-            cuMemcpyDtoH_v2(c.as_mut_ptr().cast(), dc, n * 4),
-            Ok(())
-        );
+        assert_eq!(cuMemcpyDtoH_v2(c.as_mut_ptr().cast(), dc, n * 4), Ok(()));
         for i in 0..n {
             assert_eq!(c[i], a[i] + b[i], "element {i}");
         }

@@ -17,13 +17,8 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
-pub const CU_LIMIT_STACK_SIZE: c_int = 0;
-pub const CU_LIMIT_PRINTF_FIFO_SIZE: c_int = 1;
-pub const CU_LIMIT_MALLOC_HEAP_SIZE: c_int = 2;
-pub const CU_LIMIT_DEV_RUNTIME_SYNC_DEPTH: c_int = 3;
-pub const CU_LIMIT_DEV_RUNTIME_PENDING_LAUNCH_COUNT: c_int = 4;
-pub const CU_LIMIT_MAX_L2_FETCH_GRANULARITY: c_int = 5;
-pub const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_int = 6;
+use crate::cuda::CUlimit;
+
 const LIMITS: usize = 7;
 /// CUDA's defaults (documented): 1 KiB of stack per thread, a 1 MiB printf FIFO, an 8 MiB heap, sync depth 2,
 /// 2048 pending launches, 64-byte L2 fetches, no persisting L2
@@ -117,7 +112,7 @@ pub fn before_launch(b: &Bindings) -> Result<usize, String> {
         s.grids += 1;
         if let Some(v) = b.printf {
             if s.fifo == 0 {
-                let cap = s.limits[CU_LIMIT_PRINTF_FIFO_SIZE as usize].clamp(64, u32::MAX as u64 - 64) & !7;
+                let cap = s.limits[CUlimit::CU_LIMIT_PRINTF_FIFO_SIZE.0 as usize].clamp(64, u32::MAX as u64 - 64) & !7;
                 let a = backend::alloc(FIFO_HEADER + cap)?;
                 write_u64(a, cap << 32);
                 s.fifo = a;
@@ -126,7 +121,7 @@ pub fn before_launch(b: &Bindings) -> Result<usize, String> {
         }
         if let Some(v) = b.heap {
             if s.heap == 0 {
-                let size = HEAP_ARENA + s.limits[CU_LIMIT_MALLOC_HEAP_SIZE as usize];
+                let size = HEAP_ARENA + s.limits[CUlimit::CU_LIMIT_MALLOC_HEAP_SIZE.0 as usize];
                 let a = backend::alloc(size)?;
                 write_u64(a, HEAP_ARENA);
                 write_u64(a + 8, size);
@@ -415,53 +410,39 @@ unsafe fn print_fifo(fifo: u64) {
 /// FIFO; CU_LIMIT_MALLOC_HEAP_SIZE cannot change once a kernel that allocates has run in the context (the heap's
 /// blocks stay valid across launches); the stack size is recorded (ZLUDA's per-thread stack is the kernel's own:
 /// a kernel that needs more faults with CUDA_ERROR_HARDWARE_STACK_ERROR).
-pub fn set_limit(limit: c_int, value: u64) -> CUresult {
-    if !(0..LIMITS as c_int).contains(&limit) {
-        return Err(CUerror::UNSUPPORTED_LIMIT);
-    }
-    if limit == CU_LIMIT_PRINTF_FIFO_SIZE {
+pub fn set_limit(limit: CUlimit, value: u64) -> CUresult {
+    let i = limit_index(limit)?;
+    if limit == CUlimit::CU_LIMIT_PRINTF_FIFO_SIZE {
         flush();
     }
     with_state(|s| {
         match limit {
-            CU_LIMIT_PRINTF_FIFO_SIZE => {
+            CUlimit::CU_LIMIT_PRINTF_FIFO_SIZE => {
                 if s.fifo != 0 {
                     backend::free(s.fifo);
                     s.fifo = 0;
                 }
             }
-            CU_LIMIT_MALLOC_HEAP_SIZE if s.heap != 0 && value != s.limits[limit as usize] => {
+            CUlimit::CU_LIMIT_MALLOC_HEAP_SIZE if s.heap != 0 && value != s.limits[i] => {
                 return Err(CUerror::INVALID_VALUE);
             }
-            CU_LIMIT_MAX_L2_FETCH_GRANULARITY if value > 128 => return Err(CUerror::INVALID_VALUE),
+            CUlimit::CU_LIMIT_MAX_L2_FETCH_GRANULARITY if value > 128 => return Err(CUerror::INVALID_VALUE),
             _ => {}
         }
-        s.limits[limit as usize] = value;
+        s.limits[i] = value;
         Ok(())
     })
 }
 
-pub fn get_limit(limit: c_int) -> Result<u64, CUerror> {
-    if !(0..LIMITS as c_int).contains(&limit) {
-        return Err(CUerror::UNSUPPORTED_LIMIT);
-    }
-    Ok(with_state(|s| s.limits[limit as usize]))
+pub fn get_limit(limit: CUlimit) -> Result<u64, CUerror> {
+    let i = limit_index(limit)?;
+    Ok(with_state(|s| s.limits[i]))
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuCtxSetLimit(limit: c_int, value: usize) -> CUresult {
-    crate::cuda::check_current()?;
-    set_limit(limit, value as u64)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuCtxGetLimit(value: *mut usize, limit: c_int) -> CUresult {
-    crate::cuda::check_current()?;
-    if value.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    *value = get_limit(limit)? as usize;
-    Ok(())
+/// The limits are CUlimit 0 to 6 (stack size to persisting L2 cache size)
+fn limit_index(limit: CUlimit) -> Result<usize, CUerror> {
+    let i = limit.0 as usize;
+    if i < LIMITS { Ok(i) } else { Err(CUerror::UNSUPPORTED_LIMIT) }
 }
 
 /// The blocks a cooperative launch may have: a grid-wide barrier needs every block resident at once, and the AGX

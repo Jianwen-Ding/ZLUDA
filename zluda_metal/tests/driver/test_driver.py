@@ -1216,8 +1216,8 @@ def g_proc_address(c, t):
     G(b"cuCtxCreate", byref(pfn), 12000, 0, byref(st))
     t.eq(pfn.value, ctypes.cast(c.l.cuCtxCreate_v3, P).value, "cuCtxCreate at 12.0 is _v3 (11.4)")
     G(b"cuGraphInstantiate", byref(pfn), 12000, 0, byref(st))
-    t.eq(pfn.value, ctypes.cast(c.l.cuGraphInstantiateWithFlags, P).value,
-         "cuGraphInstantiate at 12.0 is cuGraphInstantiateWithFlags")
+    t.eq(pfn.value, ctypes.cast(c.l.cuGraphInstantiate_v2, P).value,
+         "cuGraphInstantiate at 12.0 is _v2 (upstream's process table)")
     t.eq(G(b"cuNoSuchFunction", byref(pfn), 12000, 0, byref(st)), NOT_FOUND, "an unknown symbol")
     t.eq((pfn.value, st.value), (None, 1), "NULL and CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND")
     t.eq(G(b"cuGetProcAddress", byref(pfn), 11000, 0, byref(st)), NOT_FOUND, "a symbol newer than the version")

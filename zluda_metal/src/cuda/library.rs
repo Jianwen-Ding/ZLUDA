@@ -12,61 +12,63 @@ unsafe impl Sync for Library {}
 
 static LIBRARIES: Handles<Library> = Handles::new();
 
-fn library(l: *mut Library) -> Result<Arc<Library>, CUerror> {
+fn library(l: CUlibrary) -> Result<Arc<Library>, CUerror> {
     LIBRARIES.get(l).ok_or(CUerror::INVALID_HANDLE)
 }
 
+// ---------------------------------------------------------------------------
+// Linker: one PTX input is the "image" (cuModuleLoadData takes PTX)
+// ---------------------------------------------------------------------------
+pub struct LinkState {
+    pub(crate) inputs: Mutex<Vec<Vec<u8>>>,
+    pub(crate) out: Mutex<Vec<u8>>,
+}
+
+pub(crate) static LINKS: Handles<LinkState> = Handles::new();
+
 /// cuLibraryLoadData: PTX text (as cuModuleLoadData); no context is needed
-#[no_mangle]
-pub unsafe extern "system" fn cuLibraryLoadData(
-    lib: *mut *mut Library,
+pub(crate) unsafe fn load_data(
+    lib: &mut CUlibrary,
     code: *const c_void,
-    jit_options: *mut c_int,
+    jit_options: *mut CUjit_option,
     jit_values: *mut *mut c_void,
     num_jit: c_uint,
-    lib_options: *mut c_int,
+    lib_options: *mut CUlibraryOption,
     lib_values: *mut *mut c_void,
     num_lib: c_uint,
 ) -> CUresult {
     global()?;
-    if lib.is_null() || (num_jit > 0 && (jit_options.is_null() || jit_values.is_null()))
+    if (num_jit > 0 && (jit_options.is_null() || jit_values.is_null()))
         || (num_lib > 0 && (lib_options.is_null() || lib_values.is_null()))
     {
         return Err(CUerror::INVALID_VALUE);
     }
     let ptx = image_to_ptx(code)?;
-    let mut m = ptr::null_mut();
-    let r = load_module(&mut m, ptx, 0);
-    r?;
-    *lib = LIBRARIES.insert(Arc::new(Library { module: m }));
+    let module = load_module(ptx, 0)?;
+    *lib = LIBRARIES.insert(Arc::new(Library { module }));
     Ok(())
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuLibraryLoadFromFile(
-    lib: *mut *mut Library,
-    fname: *const c_char,
-    jit_options: *mut c_int,
+pub(crate) unsafe fn load_from_file(
+    lib: &mut CUlibrary,
+    fname: &CStr,
+    jit_options: *mut CUjit_option,
     jit_values: *mut *mut c_void,
     num_jit: c_uint,
-    lib_options: *mut c_int,
+    lib_options: *mut CUlibraryOption,
     lib_values: *mut *mut c_void,
     num_lib: c_uint,
 ) -> CUresult {
     global()?;
-    if fname.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let mut data = match std::fs::read(CStr::from_ptr(fname).to_string_lossy().as_ref()) {
+    let mut data = match std::fs::read(fname.to_string_lossy().as_ref()) {
         Ok(d) => d,
         Err(_) => return Err(CUerror::FILE_NOT_FOUND),
     };
     data.push(0);
-    cuLibraryLoadData(lib, data.as_ptr().cast(), jit_options, jit_values, num_jit, lib_options, lib_values, num_lib)
+    load_data(lib, data.as_ptr().cast(), jit_options, jit_values, num_jit, lib_options, lib_values, num_lib)
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuLibraryUnload(lib: *mut Library) -> CUresult {
+pub(crate) unsafe fn unload(lib: CUlibrary) -> CUresult {
     global()?;
     match LIBRARIES.remove(lib) {
         Some(l) => {
@@ -78,44 +80,32 @@ pub unsafe extern "system" fn cuLibraryUnload(lib: *mut Library) -> CUresult {
 }
 
 /// cuLibraryGetKernel: CUDA_ERROR_NOT_FOUND for an unknown name
-#[no_mangle]
-pub unsafe extern "system" fn cuLibraryGetKernel(kernel: *mut *mut Function, lib: *mut Library, name: *const c_char) -> CUresult {
+pub(crate) unsafe fn get_kernel(kernel: &mut CUkernel, lib: CUlibrary, name: &CStr) -> CUresult {
     global()?;
-    if kernel.is_null() || name.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
     let l = library(lib)?;
-    let f = (module_function(l.module, &CStr::from_ptr(name).to_string_lossy()))?;
-    (*f).library.store(lib as u64, Ordering::Relaxed);
-    *kernel = f;
+    let f = module_function(l.module, &name.to_string_lossy())?;
+    (*f).library.store(lib.0 as u64, Ordering::Relaxed);
+    *kernel = f.cast();
     Ok(())
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuLibraryGetModule(module: *mut *mut Module, lib: *mut Library) -> CUresult {
+pub(crate) unsafe fn get_module(module: &mut CUmodule, lib: CUlibrary) -> CUresult {
     context::current()?;
-    if module.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    *module = library(lib)?.module;
+    *module = CUmodule((library(lib)?.module).cast());
     Ok(())
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuLibraryGetGlobal(
-    dptr: *mut CUdeviceptr,
+pub(crate) unsafe fn get_global(
+    dptr: Option<&mut CUdeviceptr>,
     bytes: *mut usize,
-    lib: *mut Library,
-    name: *const c_char,
+    lib: CUlibrary,
+    name: &CStr,
 ) -> CUresult {
     context::current()?;
-    if name.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
     let l = library(lib)?;
-    let (a, n) = (module_global(&*l.module, &CStr::from_ptr(name).to_string_lossy()))?;
-    if !dptr.is_null() {
-        *dptr = a;
+    let (a, n) = module_global(&*l.module, &name.to_string_lossy())?;
+    if let Some(d) = dptr {
+        *d = devptr(a);
     }
     if !bytes.is_null() {
         *bytes = n;
@@ -124,33 +114,24 @@ pub unsafe extern "system" fn cuLibraryGetGlobal(
 }
 
 /// cuLibraryGetManaged: no `__managed__` variables (CUDA_ERROR_NOT_FOUND)
-#[no_mangle]
-pub unsafe extern "system" fn cuLibraryGetManaged(
-    _dptr: *mut CUdeviceptr,
+pub(crate) unsafe fn get_managed(
+    _dptr: Option<&mut CUdeviceptr>,
     _bytes: *mut usize,
-    lib: *mut Library,
-    name: *const c_char,
+    lib: CUlibrary,
+    _name: &CStr,
 ) -> CUresult {
     global()?;
     library(lib)?;
-    if name.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
     Err(CUerror::NOT_FOUND)
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuLibraryGetKernelCount(count: *mut c_uint, lib: *mut Library) -> CUresult {
+pub(crate) unsafe fn get_kernel_count(count: &mut c_uint, lib: CUlibrary) -> CUresult {
     global()?;
-    if count.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
     *count = module_kernel_names(library(lib)?.module).len() as c_uint;
     Ok(())
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuLibraryEnumerateKernels(kernels: *mut *mut Function, n: c_uint, lib: *mut Library) -> CUresult {
+pub(crate) unsafe fn enumerate_kernels(kernels: *mut CUkernel, n: c_uint, lib: CUlibrary) -> CUresult {
     global()?;
     let l = library(lib)?;
     let names = module_kernel_names(l.module);
@@ -159,176 +140,8 @@ pub unsafe extern "system" fn cuLibraryEnumerateKernels(kernels: *mut *mut Funct
     }
     for (i, name) in names.iter().take(n as usize).enumerate() {
         let f = module_function(l.module, name)?;
-        (*f).library.store(lib as u64, Ordering::Relaxed);
-        *kernels.add(i) = f;
+        (*f).library.store(lib.0 as u64, Ordering::Relaxed);
+        *kernels.add(i) = f.cast();
     }
     Ok(())
-}
-
-/// cuKernelGetFunction: the kernel's function in the current context (CUDA_ERROR_INVALID_CONTEXT without one)
-#[no_mangle]
-pub unsafe extern "system" fn cuKernelGetFunction(func: *mut *mut Function, kernel: *mut Function) -> CUresult {
-    context::current()?;
-    if func.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    function(kernel)?;
-    *func = kernel;
-    Ok(())
-}
-
-/// cuKernelGetAttribute: as cuFuncGetAttribute (one device)
-#[no_mangle]
-pub unsafe extern "system" fn cuKernelGetAttribute(value: *mut c_int, attrib: c_int, kernel: *mut Function, dev: CUdevice) -> CUresult {
-    check_device(dev)?;
-    cuFuncGetAttribute(value, attrib, kernel)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuKernelSetAttribute(attrib: c_int, value: c_int, kernel: *mut Function, dev: CUdevice) -> CUresult {
-    check_device(dev)?;
-    cuFuncSetAttribute(kernel, attrib, value)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuKernelSetCacheConfig(kernel: *mut Function, config: c_int, dev: CUdevice) -> CUresult {
-    check_device(dev)?;
-    cuFuncSetCacheConfig(kernel, config)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuKernelGetName(name: *mut *const c_char, kernel: *mut Function) -> CUresult {
-    cuFuncGetName(name, kernel)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuKernelGetLibrary(lib: *mut *mut Library, kernel: *mut Function) -> CUresult {
-    global()?;
-    if lib.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let f = function(kernel)?;
-    match f.library.load(Ordering::Relaxed) {
-        0 => Err(CUerror::INVALID_HANDLE),
-        l => {
-            *lib = l as *mut Library;
-            Ok(())
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuKernelGetParamInfo(kernel: *mut Function, index: usize, offset: *mut usize, size: *mut usize) -> CUresult {
-    cuFuncGetParamInfo(kernel, index, offset, size)
-}
-
-// ---------------------------------------------------------------------------
-// Linker: one PTX input is the "image" (cuModuleLoadData takes PTX)
-// ---------------------------------------------------------------------------
-pub struct LinkState {
-    inputs: Mutex<Vec<Vec<u8>>>,
-    out: Mutex<Vec<u8>>,
-}
-
-static LINKS: Handles<LinkState> = Handles::new();
-
-/// CUjitInputType: CUBIN 0, PTX 1, FATBINARY 2, OBJECT 3, LIBRARY 4, NVVM 5
-const CU_JIT_INPUT_PTX: c_int = 1;
-
-#[no_mangle]
-pub unsafe extern "system" fn cuLinkCreate_v2(
-    num_options: c_uint,
-    options: *mut c_int,
-    values: *mut *mut c_void,
-    state: *mut *mut LinkState,
-) -> CUresult {
-    context::current()?;
-    if state.is_null() || (num_options > 0 && (options.is_null() || values.is_null())) {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    *state = LINKS.insert(Arc::new(LinkState { inputs: Mutex::new(vec![]), out: Mutex::new(vec![]) }));
-    Ok(())
-}
-
-/// cuLinkAddData: PTX inputs; machine code inputs (cubin, fatbin, objects, libraries) are for NVIDIA GPUs only
-/// (CUDA_ERROR_NO_BINARY_FOR_GPU), NVVM IR is not supported
-#[no_mangle]
-pub unsafe extern "system" fn cuLinkAddData_v2(
-    state: *mut LinkState,
-    ty: c_int,
-    data: *mut c_void,
-    size: usize,
-    _name: *const c_char,
-    num_options: c_uint,
-    options: *mut c_int,
-    values: *mut *mut c_void,
-) -> CUresult {
-    global()?;
-    let Some(l) = LINKS.get(state) else { return Err(CUerror::INVALID_HANDLE) };
-    if data.is_null() || size == 0 || (num_options > 0 && (options.is_null() || values.is_null())) {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    match ty {
-        CU_JIT_INPUT_PTX => {
-            let b = std::slice::from_raw_parts(data as *const u8, size);
-            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-            l.inputs.lock().unwrap().push(b[..end].to_vec());
-            Ok(())
-        }
-        0 | 2..=4 => Err(CUerror::NO_BINARY_FOR_GPU),
-        5 => Err(CUerror::NOT_SUPPORTED),
-        _ => Err(CUerror::INVALID_VALUE),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuLinkAddFile_v2(
-    state: *mut LinkState,
-    ty: c_int,
-    path: *const c_char,
-    num_options: c_uint,
-    options: *mut c_int,
-    values: *mut *mut c_void,
-) -> CUresult {
-    global()?;
-    if path.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let data = match std::fs::read(CStr::from_ptr(path).to_string_lossy().as_ref()) {
-        Ok(d) => d,
-        Err(_) => return Err(CUerror::FILE_NOT_FOUND),
-    };
-    cuLinkAddData_v2(state, ty, data.as_ptr() as *mut c_void, data.len(), path, num_options, options, values)
-}
-
-/// cuLinkComplete: the linked image, valid until cuLinkDestroy. Linking several PTX modules is not supported.
-#[no_mangle]
-pub unsafe extern "system" fn cuLinkComplete(state: *mut LinkState, image: *mut *mut c_void, size: *mut usize) -> CUresult {
-    global()?;
-    let Some(l) = LINKS.get(state) else { return Err(CUerror::INVALID_HANDLE) };
-    if image.is_null() || size.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let inputs = l.inputs.lock().unwrap();
-    match inputs.len() {
-        0 => Err(CUerror::INVALID_VALUE),
-        1 => {
-            let mut out = l.out.lock().unwrap();
-            *out = inputs[0].clone();
-            out.push(0);
-            *image = out.as_mut_ptr() as *mut c_void;
-            *size = out.len();
-            Ok(())
-        }
-        _ => Err(report("linking several PTX modules is not supported".into(), CUerror::NOT_SUPPORTED)),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuLinkDestroy(state: *mut LinkState) -> CUresult {
-    global()?;
-    match LINKS.remove(state) {
-        Some(_) => Ok(()),
-        None => Err(CUerror::INVALID_HANDLE),
-    }
 }

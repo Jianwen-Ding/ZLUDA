@@ -2,39 +2,33 @@
 //! graph construction with kernel, memcpy, memset, host, empty and event nodes, stream capture (with fork / join
 //! through events across streams), instantiation and launch. An executable graph runs its nodes in a topological
 //! order on the launch stream.
-use super::memory::{CUDA_MEMCPY3D, CUDA_MEMSET_NODE_PARAMS};
-use super::stream::{self, Event, HostFn, Op};
+use super::stream::{self, Event, Op};
 use super::*;
 use std::cell::Cell;
 
-/// CUgraphNodeType
-const NODE_KERNEL: c_int = 0;
-const NODE_MEMCPY: c_int = 1;
-const NODE_MEMSET: c_int = 2;
-const NODE_HOST: c_int = 3;
-const NODE_EMPTY: c_int = 5;
-const NODE_WAIT_EVENT: c_int = 6;
-const NODE_EVENT_RECORD: c_int = 7;
 
-/// CUstreamCaptureMode
-const MODE_GLOBAL: c_int = 0;
-const MODE_THREAD_LOCAL: c_int = 1;
-const MODE_RELAXED: c_int = 2;
+pub(crate) const MODE_GLOBAL: CUstreamCaptureMode = CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_GLOBAL;
+const MODE_THREAD_LOCAL: CUstreamCaptureMode = CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
+pub(crate) const MODE_RELAXED: CUstreamCaptureMode = CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED;
+/// a capture mode cuStreamBeginCapture and cuThreadExchangeStreamCaptureMode accept
+pub(crate) fn valid_mode(m: CUstreamCaptureMode) -> bool {
+    m.0 <= MODE_RELAXED.0
+}
 
 pub struct GraphNode {
     graph: *const Graph,
     idx: usize,
 }
 
-struct NodeData {
+pub(crate) struct NodeData {
     op: Op,
-    kind: c_int,
-    deps: Vec<usize>,
+    kind: CUgraphNodeType,
+    pub(crate) deps: Vec<usize>,
     handle: Box<GraphNode>,
 }
 
 pub struct Graph {
-    nodes: Mutex<Vec<NodeData>>,
+    pub(crate) nodes: Mutex<Vec<NodeData>>,
 }
 unsafe impl Send for Graph {}
 unsafe impl Sync for Graph {}
@@ -45,7 +39,7 @@ pub struct GraphExec {
 unsafe impl Send for GraphExec {}
 unsafe impl Sync for GraphExec {}
 
-static GRAPHS: Handles<Graph> = Handles::new();
+pub(crate) static GRAPHS: Handles<Graph> = Handles::new();
 /// live node handles (a node is checked before it is dereferenced)
 static NODES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 
@@ -69,17 +63,17 @@ impl Graph {
         Arc::new(Graph { nodes: Mutex::new(vec![]) })
     }
     /// add a node depending on nodes `deps` (indices), its handle
-    fn add(&self, op: Op, kind: c_int, deps: Vec<usize>) -> *mut GraphNode {
+    fn add(&self, op: Op, kind: CUgraphNodeType, deps: Vec<usize>) -> CUgraphNode {
         let mut n = self.nodes.lock().unwrap();
         let idx = n.len();
         let mut handle = Box::new(GraphNode { graph: self, idx });
         let h = &mut *handle as *mut GraphNode;
         NODES.lock().unwrap().get_or_insert_with(HashSet::new).insert(h as usize);
         n.push(NodeData { op, kind, deps, handle });
-        h
+        h.cast()
     }
-    fn node_handle(&self, i: usize) -> *mut GraphNode {
-        &*self.nodes.lock().unwrap()[i].handle as *const GraphNode as *mut GraphNode
+    fn node_handle(&self, i: usize) -> CUgraphNode {
+        (&*self.nodes.lock().unwrap()[i].handle as *const GraphNode).cast_mut().cast()
     }
     /// nodes in a topological order (Kahn's algorithm, ties in creation order)
     fn order(&self) -> Vec<usize> {
@@ -105,15 +99,15 @@ impl Graph {
     }
 }
 
-fn kind_of(op: &Op) -> c_int {
+fn kind_of(op: &Op) -> CUgraphNodeType {
     match op {
-        Op::Kernel(_) => NODE_KERNEL,
-        Op::Copy(_) => NODE_MEMCPY,
-        Op::Set(_) => NODE_MEMSET,
-        Op::Host(..) | Op::Callback(..) => NODE_HOST,
-        Op::RecordNode(_) | Op::Record(..) => NODE_EVENT_RECORD,
-        Op::WaitNode(_) | Op::Wait(..) => NODE_WAIT_EVENT,
-        _ => NODE_EMPTY,
+        Op::Kernel(_) => CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL,
+        Op::Copy(_) => CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMCPY,
+        Op::Set(_) => CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMSET,
+        Op::Host(..) | Op::Callback(..) => CUgraphNodeType::CU_GRAPH_NODE_TYPE_HOST,
+        Op::RecordNode(_) | Op::Record(..) => CUgraphNodeType::CU_GRAPH_NODE_TYPE_EVENT_RECORD,
+        Op::WaitNode(_) | Op::Wait(..) => CUgraphNodeType::CU_GRAPH_NODE_TYPE_WAIT_EVENT,
+        _ => CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY,
     }
 }
 
@@ -122,32 +116,32 @@ fn kind_of(op: &Op) -> c_int {
 // ---------------------------------------------------------------------------
 /// One capture sequence: the graph being built, the streams taking part
 pub(crate) struct Session {
-    graph: Arc<Graph>,
+    pub(crate) graph: Arc<Graph>,
     id: u64,
-    mode: c_int,
-    thread: std::thread::ThreadId,
+    pub(crate) mode: CUstreamCaptureMode,
+    pub(crate) thread: std::thread::ThreadId,
     ctx: usize,
-    invalid: AtomicBool,
-    origin: usize,
-    streams: Mutex<Vec<Arc<Stream>>>,
+    pub(crate) invalid: AtomicBool,
+    pub(crate) origin: usize,
+    pub(crate) streams: Mutex<Vec<Arc<Stream>>>,
 }
 
 /// A capturing stream's state: its session and the nodes its next work depends on
 pub(crate) struct StreamCapture {
-    session: Arc<Session>,
-    frontier: Vec<usize>,
+    pub(crate) session: Arc<Session>,
+    pub(crate) frontier: Vec<usize>,
     /// cuStreamGetCaptureInfo's dependency array, kept until the next call
-    deps_out: Vec<*mut GraphNode>,
+    deps_out: Vec<CUgraphNode>,
 }
 unsafe impl Send for StreamCapture {}
 
-static SESSIONS: Mutex<Vec<Arc<Session>>> = Mutex::new(Vec::new());
+pub(crate) static SESSIONS: Mutex<Vec<Arc<Session>>> = Mutex::new(Vec::new());
 
 thread_local! {
-    static THREAD_MODE: Cell<c_int> = const { Cell::new(MODE_GLOBAL) };
+    pub(crate) static THREAD_MODE: Cell<CUstreamCaptureMode> = const { Cell::new(MODE_GLOBAL) };
 }
 
-fn invalidate(s: &Session) {
+pub(crate) fn invalidate(s: &Session) {
     s.invalid.store(true, Ordering::Release);
 }
 
@@ -159,7 +153,7 @@ pub(crate) fn capture_op(s: &Arc<Stream>, op: &Op) -> Option<CUresult> {
         return Some(Err(CUerror::STREAM_CAPTURE_INVALIDATED));
     }
     let h = c.session.graph.add(op.clone(), kind_of(op), std::mem::take(&mut c.frontier));
-    c.frontier = vec![unsafe { (*h).idx }];
+    c.frontier = vec![unsafe { (*h.cast::<GraphNode>()).idx }];
     Some(Ok(()))
 }
 
@@ -292,9 +286,9 @@ pub(crate) fn library_during_capture(ctx: usize) -> bool {
     r
 }
 
-unsafe fn begin_capture(stream: *mut Stream, mode: c_int) -> CUresult {
+pub(crate) unsafe fn start_capture(stream: *mut Stream, mode: CUstreamCaptureMode) -> CUresult {
     let c = context::current()?;
-    if !(MODE_GLOBAL..=MODE_RELAXED).contains(&mode) {
+    if !valid_mode(mode) {
         return Err(CUerror::INVALID_VALUE);
     }
     let s = stream::resolve(stream)?;
@@ -322,83 +316,18 @@ unsafe fn begin_capture(stream: *mut Stream, mode: c_int) -> CUresult {
     Ok(())
 }
 
-/// cuStreamBeginCapture_v2: begins capturing a (non-legacy) stream in a CUstreamCaptureMode; a stream already
-/// capturing: CUDA_ERROR_ILLEGAL_STATE
-#[no_mangle]
-pub unsafe extern "system" fn cuStreamBeginCapture_v2(stream: *mut Stream, mode: c_int) -> CUresult {
-    begin_capture(stream, mode)
-}
-
-/// cuStreamBeginCapture (CUDA 10.0): global mode
-#[no_mangle]
-pub unsafe extern "system" fn cuStreamBeginCapture(stream: *mut Stream) -> CUresult {
-    begin_capture(stream, MODE_GLOBAL)
-}
-
-/// cuStreamEndCapture: ends the capture begun on this stream and returns its graph. CUDA_ERROR_ILLEGAL_STATE if
-/// the stream is not capturing, CUDA_ERROR_STREAM_CAPTURE_UNMATCHED if the capture began on another stream,
-/// CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD for a non-relaxed capture of another thread,
-/// CUDA_ERROR_STREAM_CAPTURE_UNJOINED if a forked stream did not join back, CUDA_ERROR_STREAM_CAPTURE_INVALIDATED
-/// (and a NULL graph) if the capture was invalidated.
-#[no_mangle]
-pub unsafe extern "system" fn cuStreamEndCapture(stream: *mut Stream, graph: *mut *mut Graph) -> CUresult {
-    context::current_unchecked()?;
-    if graph.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let s = stream::resolve(stream)?;
-    let (sess, frontier) = match s.capture.lock().unwrap().as_ref() {
-        None => return Err(CUerror::ILLEGAL_STATE),
-        Some(c) => (c.session.clone(), c.frontier.clone()),
-    };
-    if sess.origin != Arc::as_ptr(&s) as usize {
-        invalidate(&sess);
-        return Err(CUerror::STREAM_CAPTURE_UNMATCHED);
-    }
-    if sess.mode != MODE_RELAXED && sess.thread != std::thread::current().id() {
-        return Err(CUerror::STREAM_CAPTURE_WRONG_THREAD);
-    }
-    // every other stream's last nodes must be ancestors of the origin's
-    let mut ancestors: HashSet<usize> = HashSet::new();
-    {
-        let nodes = sess.graph.nodes.lock().unwrap();
-        let mut todo = frontier.clone();
-        while let Some(i) = todo.pop() {
-            if ancestors.insert(i) {
-                todo.extend(nodes[i].deps.iter().copied());
-            }
-        }
-    }
-    let mut unjoined = false;
-    for o in sess.streams.lock().unwrap().iter() {
-        if let Some(c) = o.capture.lock().unwrap().take() {
-            if !Arc::ptr_eq(o, &s) && c.frontier.iter().any(|n| !ancestors.contains(n)) {
-                unjoined = true;
-            }
-        }
-    }
-    SESSIONS.lock().unwrap().retain(|x| !Arc::ptr_eq(x, &sess));
-    *graph = ptr::null_mut();
-    if unjoined {
-        return Err(CUerror::STREAM_CAPTURE_UNJOINED);
-    }
-    if sess.invalid.load(Ordering::Acquire) {
-        return Err(CUerror::STREAM_CAPTURE_INVALIDATED);
-    }
-    *graph = GRAPHS.insert(sess.graph.clone());
-    Ok(())
-}
-
-/// CUstreamCaptureStatus: NONE 0, ACTIVE 1, INVALIDATED 2
-fn capture_status(s: &Arc<Stream>) -> Result<(c_int, Option<Arc<Session>>), CUerror> {
+pub(crate) fn capture_status(s: &Arc<Stream>) -> Result<(CUstreamCaptureStatus, Option<Arc<Session>>), CUerror> {
+    use CUstreamCaptureStatus as S;
     if s.legacy {
         legacy_use_query(s.ctx)?;
-        return Ok((0, None));
+        return Ok((S::CU_STREAM_CAPTURE_STATUS_NONE, None));
     }
     Ok(match s.capture.lock().unwrap().as_ref() {
-        None => (0, None),
-        Some(c) if c.session.invalid.load(Ordering::Acquire) => (2, Some(c.session.clone())),
-        Some(c) => (1, Some(c.session.clone())),
+        None => (S::CU_STREAM_CAPTURE_STATUS_NONE, None),
+        Some(c) if c.session.invalid.load(Ordering::Acquire) => {
+            (S::CU_STREAM_CAPTURE_STATUS_INVALIDATED, Some(c.session.clone()))
+        }
+        Some(c) => (S::CU_STREAM_CAPTURE_STATUS_ACTIVE, Some(c.session.clone())),
     })
 }
 
@@ -412,39 +341,26 @@ fn legacy_use_query(ctx: usize) -> Result<(), CUerror> {
     Ok(())
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuStreamIsCapturing(stream: *mut Stream, status: *mut c_int) -> CUresult {
-    context::current_unchecked()?;
-    if status.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let s = stream::resolve(stream)?;
-    *status = capture_status(&s)?.0;
-    Ok(())
-}
-
-unsafe fn capture_info(
-    stream: *mut Stream,
-    status: *mut c_int,
+/// cuStreamGetCaptureInfo (_v2, _v3): the outputs other than the status may be NULL; there is no edge data
+pub(crate) unsafe fn capture_info(
+    stream: CUstream,
+    status: &mut CUstreamCaptureStatus,
     id: *mut u64,
-    graph: *mut *mut Graph,
-    deps: *mut *const *mut GraphNode,
-    edges: *mut *const c_void,
+    graph: Option<&mut CUgraph>,
+    deps: *mut *const CUgraphNode,
+    edges: *mut *const CUgraphEdgeData,
     ndeps: *mut usize,
 ) -> CUresult {
     context::current_unchecked()?;
-    if status.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let s = stream::resolve(stream)?;
+    let s = stream::resolve(stream.0.cast())?;
     let (st, sess) = capture_status(&s)?;
     *status = st;
-    if let Some(sess) = sess.filter(|_| st == 1) {
+    if let Some(sess) = sess.filter(|_| st == CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE) {
         if !id.is_null() {
             *id = sess.id;
         }
-        if !graph.is_null() {
-            *graph = Arc::as_ptr(&sess.graph) as *mut Graph;
+        if let Some(g) = graph {
+            *g = Arc::as_ptr(&sess.graph).cast_mut().cast();
         }
         let mut cap = s.capture.lock().unwrap();
         let c = cap.as_mut().unwrap();
@@ -464,85 +380,22 @@ unsafe fn capture_info(
     Ok(())
 }
 
-/// cuStreamGetCaptureInfo (CUDA 10.1): status and id
-#[no_mangle]
-pub unsafe extern "system" fn cuStreamGetCaptureInfo(stream: *mut Stream, status: *mut c_int, id: *mut u64) -> CUresult {
-    capture_info(stream, status, id, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
-}
-
-/// cuStreamGetCaptureInfo_v2: status, id, graph, the stream's current dependency nodes
-#[no_mangle]
-pub unsafe extern "system" fn cuStreamGetCaptureInfo_v2(
-    stream: *mut Stream,
-    status: *mut c_int,
-    id: *mut u64,
-    graph: *mut *mut Graph,
-    deps: *mut *const *mut GraphNode,
-    ndeps: *mut usize,
-) -> CUresult {
-    capture_info(stream, status, id, graph, deps, ptr::null_mut(), ndeps)
-}
-
-/// cuStreamGetCaptureInfo_v3 (CUDA 12.3): with edge data (none: NULL)
-#[no_mangle]
-pub unsafe extern "system" fn cuStreamGetCaptureInfo_v3(
-    stream: *mut Stream,
-    status: *mut c_int,
-    id: *mut u64,
-    graph: *mut *mut Graph,
-    deps: *mut *const *mut GraphNode,
-    edges: *mut *const c_void,
-    ndeps: *mut usize,
-) -> CUresult {
-    capture_info(stream, status, id, graph, deps, edges, ndeps)
-}
-
-/// cuThreadExchangeStreamCaptureMode: swaps this thread's capture interaction mode
-#[no_mangle]
-pub unsafe extern "system" fn cuThreadExchangeStreamCaptureMode(mode: *mut c_int) -> CUresult {
-    global()?;
-    if mode.is_null() || !(MODE_GLOBAL..=MODE_RELAXED).contains(&*mode) {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    *mode = THREAD_MODE.with(|m| m.replace(*mode));
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Graph construction
 // ---------------------------------------------------------------------------
-fn graph(g: *mut Graph) -> Result<Arc<Graph>, CUerror> {
+fn graph(g: CUgraph) -> Result<Arc<Graph>, CUerror> {
     GRAPHS.get(g).ok_or(CUerror::INVALID_VALUE)
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphCreate(g: *mut *mut Graph, flags: c_uint) -> CUresult {
-    global()?;
-    if g.is_null() || flags != 0 {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    *g = GRAPHS.insert(Graph::new());
-    Ok(())
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphDestroy(g: *mut Graph) -> CUresult {
-    global()?;
-    match GRAPHS.remove(g) {
-        Some(_) => Ok(()),
-        None => Err(CUerror::INVALID_VALUE),
-    }
-}
-
 /// The dependency array of a node to add: nodes of the same graph (CUDA_ERROR_INVALID_VALUE otherwise)
-unsafe fn deps_of(g: &Arc<Graph>, deps: *const *mut GraphNode, n: usize) -> Result<Vec<usize>, CUerror> {
+unsafe fn deps_of(g: &Arc<Graph>, deps: *const CUgraphNode, n: usize) -> Result<Vec<usize>, CUerror> {
     if n > 0 && deps.is_null() {
         return Err(CUerror::INVALID_VALUE);
     }
     let count = g.nodes.lock().unwrap().len();
     let mut v = vec![];
     for i in 0..n {
-        let d = *deps.add(i);
+        let d = (*deps.add(i)).cast::<GraphNode>();
         if !node_valid(d) || (*d).graph != Arc::as_ptr(g) || (*d).idx >= count || v.contains(&(*d).idx) {
             return Err(CUerror::INVALID_VALUE);
         }
@@ -552,16 +405,13 @@ unsafe fn deps_of(g: &Arc<Graph>, deps: *const *mut GraphNode, n: usize) -> Resu
 }
 
 unsafe fn add_node(
-    node: *mut *mut GraphNode,
-    g: *mut Graph,
-    deps: *const *mut GraphNode,
+    node: &mut CUgraphNode,
+    g: CUgraph,
+    deps: *const CUgraphNode,
     n: usize,
     op: Result<Op, CUerror>,
 ) -> CUresult {
     global()?;
-    if node.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
     let g = graph(g)?;
     let d = deps_of(&g, deps, n)?;
     let op = op?;
@@ -569,143 +419,167 @@ unsafe fn add_node(
     Ok(())
 }
 
-/// CUDA_KERNEL_NODE_PARAMS (v1) / CUDA_KERNEL_NODE_PARAMS_v2 (adds kern, ctx)
-#[repr(C)]
-pub struct CUDA_KERNEL_NODE_PARAMS {
-    func: *mut Function,
-    grid: [c_uint; 3],
-    block: [c_uint; 3],
-    shared_mem_bytes: c_uint,
-    kernel_params: *mut *mut c_void,
-    extra: *mut *mut c_void,
-    kern: *mut Function,
-    ctx: *mut Context,
+/// A kernel node's launch: the function, or the CUkernel of CUDA_KERNEL_NODE_PARAMS_v2 (whose prefix is v1)
+unsafe fn kernel_op(p: &CUDA_KERNEL_NODE_PARAMS_v1, kern: CUkernel) -> Result<Op, CUerror> {
+    let f = if p.func.0.is_null() { kern.cast() } else { p.func.0.cast() };
+    let (grid, block) = ([p.gridDimX, p.gridDimY, p.gridDimZ], [p.blockDimX, p.blockDimY, p.blockDimZ]);
+    prepare_launch(f, grid, block, p.sharedMemBytes, p.kernelParams, p.extra, None).map(Op::Kernel)
 }
 
-unsafe fn kernel_op(p: *const CUDA_KERNEL_NODE_PARAMS, v2: bool) -> Result<Op, CUerror> {
-    if p.is_null() {
+/// Return a node list: "nodes may be NULL, in which case this function will return the number of nodes in
+/// numNodes. Otherwise, numNodes entries will be filled in. If numNodes is higher than the actual number of nodes,
+/// the remaining entries in nodes will be set to NULL, and the number of nodes actually obtained will be returned
+/// in numNodes."
+unsafe fn node_list(list: Vec<CUgraphNode>, out: *mut CUgraphNode, n: &mut usize) -> CUresult {
+    if out.is_null() {
+        *n = list.len();
+        return Ok(());
+    }
+    for i in 0..*n {
+        *out.add(i) = list.get(i).copied().unwrap_or(ptr::null_mut());
+    }
+    *n = list.len().min(*n);
+    Ok(())
+}
+
+unsafe fn node(n: CUgraphNode) -> Result<(Arc<Graph>, usize), CUerror> {
+    let n = n.cast::<GraphNode>();
+    if !node_valid(n) {
         return Err(CUerror::INVALID_VALUE);
     }
-    let p = &*p;
-    let f = if p.func.is_null() && v2 { p.kern } else { p.func };
-    prepare_launch(f, p.grid, p.block, p.shared_mem_bytes, p.kernel_params, p.extra, None).map(Op::Kernel)
+    let g = GRAPHS.get((*n).graph).ok_or(CUerror::INVALID_VALUE)?;
+    Ok((g, (*n).idx))
+}
+
+// ---------------------------------------------------------------------------
+// Executable graphs
+// ---------------------------------------------------------------------------
+/// CUgraphInstantiate_flags: AUTO_FREE_ON_LAUNCH 1, UPLOAD 2, DEVICE_LAUNCH 4, USE_NODE_PRIORITY 8
+unsafe fn instantiate_graph(exec: &mut CUgraphExec, g: CUgraph, flags: u64) -> CUresult {
+    context::current()?;
+    if flags & !0xF != 0 {
+        return Err(CUerror::INVALID_VALUE);
+    }
+    let g = graph(g)?;
+    let order = g.order();
+    let nodes = g.nodes.lock().unwrap();
+    let ops = order.into_iter().map(|i| nodes[i].op.clone()).collect();
+    *exec = EXECS.insert(Arc::new(GraphExec { ops }));
+    Ok(())
+}
+
+pub(crate) unsafe fn create(g: &mut CUgraph, flags: c_uint) -> CUresult {
+    global()?;
+    if flags != 0 {
+        return Err(CUerror::INVALID_VALUE);
+    }
+    *g = GRAPHS.insert(Graph::new());
+    Ok(())
+}
+
+pub(crate) unsafe fn destroy(g: CUgraph) -> CUresult {
+    global()?;
+    match GRAPHS.remove(g) {
+        Some(_) => Ok(()),
+        None => Err(CUerror::INVALID_VALUE),
+    }
 }
 
 /// cuGraphAddKernelNode: the kernel's arguments are copied when the node is added
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphAddKernelNode(
-    node: *mut *mut GraphNode,
-    g: *mut Graph,
-    deps: *const *mut GraphNode,
+pub(crate) unsafe fn add_kernel_node(
+    node: &mut CUgraphNode,
+    g: CUgraph,
+    deps: *const CUgraphNode,
     n: usize,
-    params: *const CUDA_KERNEL_NODE_PARAMS,
+    params: &CUDA_KERNEL_NODE_PARAMS_v1,
 ) -> CUresult {
-    add_node(node, g, deps, n, kernel_op(params, false))
+    add_node(node, g, deps, n, kernel_op(params, ptr::null_mut()))
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphAddKernelNode_v2(
-    node: *mut *mut GraphNode,
-    g: *mut Graph,
-    deps: *const *mut GraphNode,
+pub(crate) unsafe fn add_kernel_node_v2(
+    node: &mut CUgraphNode,
+    g: CUgraph,
+    deps: *const CUgraphNode,
     n: usize,
-    params: *const CUDA_KERNEL_NODE_PARAMS,
+    params: &CUDA_KERNEL_NODE_PARAMS,
 ) -> CUresult {
-    add_node(node, g, deps, n, kernel_op(params, true))
+    add_node(node, g, deps, n, kernel_op(&*(params as *const CUDA_KERNEL_NODE_PARAMS).cast(), params.kern))
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphAddMemcpyNode(
-    node: *mut *mut GraphNode,
-    g: *mut Graph,
-    deps: *const *mut GraphNode,
+pub(crate) unsafe fn add_memory_copy_node(
+    node: &mut CUgraphNode,
+    g: CUgraph,
+    deps: *const CUgraphNode,
     n: usize,
-    params: *const CUDA_MEMCPY3D,
-    _ctx: *mut Context,
+    params: &CUDA_MEMCPY3D,
+    _ctx: CUcontext,
 ) -> CUresult {
-    let op = if params.is_null() {
-        Err(CUerror::INVALID_VALUE)
-    } else {
-        memory::copy3d_from(&*params).and_then(|c| memory::validate_copy(&c).map(|_| Op::Copy(c)))
+    let op = memory::copy3d_from(params).and_then(|c| memory::validate_copy(&c).map(|_| Op::Copy(c)));
+    add_node(node, g, deps, n, op)
+}
+
+pub(crate) unsafe fn add_memory_set_node(
+    node: &mut CUgraphNode,
+    g: CUgraph,
+    deps: *const CUgraphNode,
+    n: usize,
+    params: &CUDA_MEMSET_NODE_PARAMS,
+    _ctx: CUcontext,
+) -> CUresult {
+    let op = memory::set_from(params).map(Op::Set);
+    add_node(node, g, deps, n, op)
+}
+
+pub(crate) unsafe fn add_host_node(
+    node: &mut CUgraphNode,
+    g: CUgraph,
+    deps: *const CUgraphNode,
+    n: usize,
+    params: &CUDA_HOST_NODE_PARAMS,
+) -> CUresult {
+    let op = match params.fn_ {
+        Some(f) => Ok(Op::Host(f, params.userData as usize)),
+        None => Err(CUerror::INVALID_VALUE),
     };
     add_node(node, g, deps, n, op)
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphAddMemsetNode(
-    node: *mut *mut GraphNode,
-    g: *mut Graph,
-    deps: *const *mut GraphNode,
-    n: usize,
-    params: *const CUDA_MEMSET_NODE_PARAMS,
-    _ctx: *mut Context,
-) -> CUresult {
-    let op = if params.is_null() { Err(CUerror::INVALID_VALUE) } else { memory::set_from(&*params).map(Op::Set) };
-    add_node(node, g, deps, n, op)
-}
-
-/// CUDA_HOST_NODE_PARAMS
-#[repr(C)]
-pub struct CUDA_HOST_NODE_PARAMS {
-    f: Option<HostFn>,
-    data: *mut c_void,
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphAddHostNode(
-    node: *mut *mut GraphNode,
-    g: *mut Graph,
-    deps: *const *mut GraphNode,
-    n: usize,
-    params: *const CUDA_HOST_NODE_PARAMS,
-) -> CUresult {
-    let op = match params.as_ref() {
-        Some(CUDA_HOST_NODE_PARAMS { f: Some(f), data }) => Ok(Op::Host(*f, *data as usize)),
-        _ => Err(CUerror::INVALID_VALUE),
-    };
-    add_node(node, g, deps, n, op)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphAddEmptyNode(
-    node: *mut *mut GraphNode,
-    g: *mut Graph,
-    deps: *const *mut GraphNode,
+pub(crate) unsafe fn add_empty_node(
+    node: &mut CUgraphNode,
+    g: CUgraph,
+    deps: *const CUgraphNode,
     n: usize,
 ) -> CUresult {
     add_node(node, g, deps, n, Ok(Op::Empty))
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphAddEventRecordNode(
-    node: *mut *mut GraphNode,
-    g: *mut Graph,
-    deps: *const *mut GraphNode,
+pub(crate) unsafe fn add_event_record_node(
+    node: &mut CUgraphNode,
+    g: CUgraph,
+    deps: *const CUgraphNode,
     n: usize,
-    event: *mut Event,
+    event: CUevent,
 ) -> CUresult {
-    let op = stream::event(event).map(Op::RecordNode).ok_or(CUerror::INVALID_HANDLE);
+    let op = stream::event(event.cast()).map(Op::RecordNode).ok_or(CUerror::INVALID_HANDLE);
     add_node(node, g, deps, n, op)
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphAddEventWaitNode(
-    node: *mut *mut GraphNode,
-    g: *mut Graph,
-    deps: *const *mut GraphNode,
+pub(crate) unsafe fn add_event_wait_node(
+    node: &mut CUgraphNode,
+    g: CUgraph,
+    deps: *const CUgraphNode,
     n: usize,
-    event: *mut Event,
+    event: CUevent,
 ) -> CUresult {
-    let op = stream::event(event).map(Op::WaitNode).ok_or(CUerror::INVALID_HANDLE);
+    let op = stream::event(event.cast()).map(Op::WaitNode).ok_or(CUerror::INVALID_HANDLE);
     add_node(node, g, deps, n, op)
 }
 
 /// cuGraphAddDependencies: edges from[i] -> to[i]
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphAddDependencies(
-    g: *mut Graph,
-    from: *const *mut GraphNode,
-    to: *const *mut GraphNode,
+pub(crate) unsafe fn add_dependencies(
+    g: CUgraph,
+    from: *const CUgraphNode,
+    to: *const CUgraphNode,
     n: usize,
 ) -> CUresult {
     global()?;
@@ -724,35 +598,14 @@ pub unsafe extern "system" fn cuGraphAddDependencies(
     Ok(())
 }
 
-/// Return a node list: "nodes may be NULL, in which case this function will return the number of nodes in
-/// numNodes. Otherwise, numNodes entries will be filled in. If numNodes is higher than the actual number of nodes,
-/// the remaining entries in nodes will be set to NULL, and the number of nodes actually obtained will be returned
-/// in numNodes."
-unsafe fn node_list(list: Vec<*mut GraphNode>, out: *mut *mut GraphNode, n: *mut usize) -> CUresult {
-    if n.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    if out.is_null() {
-        *n = list.len();
-        return Ok(());
-    }
-    for i in 0..*n {
-        *out.add(i) = list.get(i).copied().unwrap_or(ptr::null_mut());
-    }
-    *n = list.len().min(*n);
-    Ok(())
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphGetNodes(g: *mut Graph, nodes: *mut *mut GraphNode, n: *mut usize) -> CUresult {
+pub(crate) unsafe fn get_nodes(g: CUgraph, nodes: *mut CUgraphNode, n: &mut usize) -> CUresult {
     global()?;
     let g = graph(g)?;
     let count = g.nodes.lock().unwrap().len();
     node_list((0..count).map(|i| g.node_handle(i)).collect(), nodes, n)
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphGetRootNodes(g: *mut Graph, nodes: *mut *mut GraphNode, n: *mut usize) -> CUresult {
+pub(crate) unsafe fn get_root_nodes(g: CUgraph, nodes: *mut CUgraphNode, n: &mut usize) -> CUresult {
     global()?;
     let g = graph(g)?;
     let roots: Vec<usize> = g.nodes.lock().unwrap().iter().enumerate().filter(|(_, d)| d.deps.is_empty()).map(|(i, _)| i).collect();
@@ -760,16 +613,15 @@ pub unsafe extern "system" fn cuGraphGetRootNodes(g: *mut Graph, nodes: *mut *mu
 }
 
 /// cuGraphGetEdges: from[i] -> to[i] (NULL arrays: the count)
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphGetEdges(
-    g: *mut Graph,
-    from: *mut *mut GraphNode,
-    to: *mut *mut GraphNode,
-    n: *mut usize,
+pub(crate) unsafe fn get_edges(
+    g: CUgraph,
+    from: *mut CUgraphNode,
+    to: *mut CUgraphNode,
+    n: &mut usize,
 ) -> CUresult {
     global()?;
     let g = graph(g)?;
-    if n.is_null() || from.is_null() != to.is_null() {
+    if from.is_null() != to.is_null() {
         return Err(CUerror::INVALID_VALUE);
     }
     let edges: Vec<(usize, usize)> = g.nodes.lock().unwrap().iter().enumerate()
@@ -787,35 +639,29 @@ pub unsafe extern "system" fn cuGraphGetEdges(
     Ok(())
 }
 
-unsafe fn node(n: *mut GraphNode) -> Result<(Arc<Graph>, usize), CUerror> {
-    if !node_valid(n) {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let g = GRAPHS.get((*n).graph).ok_or(CUerror::INVALID_VALUE)?;
-    Ok((g, (*n).idx))
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphNodeGetType(n: *mut GraphNode, ty: *mut c_int) -> CUresult {
+pub(crate) unsafe fn node_get_type(n: CUgraphNode, ty: &mut CUgraphNodeType) -> CUresult {
     global()?;
     let (g, i) = node(n)?;
-    if ty.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
     *ty = g.nodes.lock().unwrap()[i].kind;
     Ok(())
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphNodeGetDependencies(n: *mut GraphNode, deps: *mut *mut GraphNode, count: *mut usize) -> CUresult {
+pub(crate) unsafe fn node_get_dependencies(
+    n: CUgraphNode,
+    deps: *mut CUgraphNode,
+    count: &mut usize,
+) -> CUresult {
     global()?;
     let (g, i) = node(n)?;
     let d = g.nodes.lock().unwrap()[i].deps.clone();
     node_list(d.into_iter().map(|x| g.node_handle(x)).collect(), deps, count)
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphNodeGetDependentNodes(n: *mut GraphNode, deps: *mut *mut GraphNode, count: *mut usize) -> CUresult {
+pub(crate) unsafe fn node_get_dependent_nodes(
+    n: CUgraphNode,
+    deps: *mut CUgraphNode,
+    count: &mut usize,
+) -> CUresult {
     global()?;
     let (g, i) = node(n)?;
     let d: Vec<usize> = g.nodes.lock().unwrap().iter().enumerate().filter(|(_, x)| x.deps.contains(&i)).map(|(j, _)| j).collect();
@@ -823,12 +669,8 @@ pub unsafe extern "system" fn cuGraphNodeGetDependentNodes(n: *mut GraphNode, de
 }
 
 /// cuGraphClone: a copy of the graph (its nodes' parameters copied)
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphClone(out: *mut *mut Graph, g: *mut Graph) -> CUresult {
+pub(crate) unsafe fn clone(out: &mut CUgraph, g: CUgraph) -> CUresult {
     global()?;
-    if out.is_null() {
-        return Err(CUerror::INVALID_VALUE);
-    }
     let g = graph(g)?;
     let c = Graph::new();
     for d in g.nodes.lock().unwrap().iter() {
@@ -838,90 +680,57 @@ pub unsafe extern "system" fn cuGraphClone(out: *mut *mut Graph, g: *mut Graph) 
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Executable graphs
-// ---------------------------------------------------------------------------
-/// CUgraphInstantiate_flags: AUTO_FREE_ON_LAUNCH 1, UPLOAD 2, DEVICE_LAUNCH 4, USE_NODE_PRIORITY 8
-unsafe fn instantiate(exec: *mut *mut GraphExec, g: *mut Graph, flags: u64) -> CUresult {
-    context::current()?;
-    if exec.is_null() || flags & !0xF != 0 {
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let g = graph(g)?;
-    let order = g.order();
-    let nodes = g.nodes.lock().unwrap();
-    let ops = order.into_iter().map(|i| nodes[i].op.clone()).collect();
-    *exec = EXECS.insert(Arc::new(GraphExec { ops }));
-    Ok(())
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphInstantiateWithFlags(exec: *mut *mut GraphExec, g: *mut Graph, flags: u64) -> CUresult {
-    instantiate(exec, g, flags)
+pub(crate) unsafe fn instantiate_with_flags(exec: &mut CUgraphExec, g: CUgraph, flags: u64) -> CUresult {
+    instantiate_graph(exec, g, flags)
 }
 
 /// cuGraphInstantiate / cuGraphInstantiate_v2 (the CUDA 10 / 11 form: error node and log buffer)
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphInstantiate_v2(
-    exec: *mut *mut GraphExec,
-    g: *mut Graph,
-    err_node: *mut *mut GraphNode,
+pub(crate) unsafe fn instantiate_v2(
+    exec: &mut CUgraphExec,
+    g: CUgraph,
+    err_node: Option<&mut CUgraphNode>,
     log: *mut c_char,
     log_size: usize,
 ) -> CUresult {
-    if !err_node.is_null() {
-        *err_node = ptr::null_mut();
+    if let Some(e) = err_node {
+        *e = ptr::null_mut();
     }
     if !log.is_null() && log_size > 0 {
         *log = 0;
     }
-    instantiate(exec, g, 0)
+    instantiate_graph(exec, g, 0)
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphInstantiate(
-    exec: *mut *mut GraphExec,
-    g: *mut Graph,
-    err_node: *mut *mut GraphNode,
+pub(crate) unsafe fn instantiate(
+    exec: &mut CUgraphExec,
+    g: CUgraph,
+    err_node: Option<&mut CUgraphNode>,
     log: *mut c_char,
     log_size: usize,
 ) -> CUresult {
-    cuGraphInstantiate_v2(exec, g, err_node, log, log_size)
+    instantiate_v2(exec, g, err_node, log, log_size)
 }
 
-/// CUDA_GRAPH_INSTANTIATE_PARAMS
-#[repr(C)]
-pub struct CUDA_GRAPH_INSTANTIATE_PARAMS {
-    flags: u64,
-    upload_stream: *mut Stream,
-    err_node: *mut GraphNode,
-    result: c_int,
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphInstantiateWithParams(
-    exec: *mut *mut GraphExec,
-    g: *mut Graph,
-    params: *mut CUDA_GRAPH_INSTANTIATE_PARAMS,
+pub(crate) unsafe fn instantiate_with_params(
+    exec: &mut CUgraphExec,
+    g: CUgraph,
+    params: &mut CUDA_GRAPH_INSTANTIATE_PARAMS,
 ) -> CUresult {
-    if params.is_null() {
-        global()?;
-        return Err(CUerror::INVALID_VALUE);
-    }
-    let p = &mut *params;
-    let r = instantiate(exec, g, p.flags);
-    p.err_node = ptr::null_mut();
-    // CUgraphInstantiateResult: SUCCESS 0, ERROR 1
-    p.result = (r.is_err()) as c_int;
+    let r = instantiate_graph(exec, g, params.flags);
+    params.hErrNode_out = ptr::null_mut();
+    params.result_out = if r.is_ok() {
+        CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_SUCCESS
+    } else {
+        CUgraphInstantiateResult::CUDA_GRAPH_INSTANTIATE_ERROR
+    };
     r
 }
 
 /// cuGraphLaunch: the graph's nodes, in a topological order, as the stream's next work
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphLaunch(exec: *mut GraphExec, s: *mut Stream) -> CUresult {
+pub(crate) unsafe fn launch(exec: CUgraphExec, s: CUstream) -> CUresult {
     let c = context::current()?;
     let Some(e) = EXECS.get(exec) else { return Err(CUerror::INVALID_VALUE) };
-    let st = stream::resolve(s)?;
+    let st = stream::resolve(s.0.cast())?;
     if st.ctx != c.key() {
         return Err(CUerror::INVALID_HANDLE);
     }
@@ -932,18 +741,16 @@ pub unsafe extern "system" fn cuGraphLaunch(exec: *mut GraphExec, s: *mut Stream
     Ok(())
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphUpload(exec: *mut GraphExec, s: *mut Stream) -> CUresult {
+pub(crate) unsafe fn upload(exec: CUgraphExec, s: CUstream) -> CUresult {
     context::current()?;
     if EXECS.get(exec).is_none() {
         return Err(CUerror::INVALID_VALUE);
     }
-    stream::resolve(s)?;
+    stream::resolve(s.0.cast())?;
     Ok(())
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGraphExecDestroy(exec: *mut GraphExec) -> CUresult {
+pub(crate) unsafe fn exec_destroy(exec: CUgraphExec) -> CUresult {
     global()?;
     match EXECS.remove(exec) {
         Some(_) => Ok(()),

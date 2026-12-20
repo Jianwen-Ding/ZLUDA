@@ -114,7 +114,7 @@ errors! {
 
 /// cuGetErrorName / cuGetErrorString: CUDA_ERROR_INVALID_VALUE (and *pStr = NULL) for an unknown code; work before
 /// cuInit
-unsafe fn error_text(e: CUresult, out: *mut *const c_char, description: bool) -> CUresult {
+pub(crate) unsafe fn error_text(e: CUresult, out: *mut *const c_char, description: bool) -> CUresult {
     if out.is_null() {
         return Err(CUerror::INVALID_VALUE);
     }
@@ -123,12 +123,3 @@ unsafe fn error_text(e: CUresult, out: *mut *const c_char, description: bool) ->
     info.map(|_| ()).ok_or(CUerror::INVALID_VALUE)
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuGetErrorName(e: CUresult, out: *mut *const c_char) -> CUresult {
-    error_text(e, out, false)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuGetErrorString(e: CUresult, out: *mut *const c_char) -> CUresult {
-    error_text(e, out, true)
-}

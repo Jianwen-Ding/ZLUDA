@@ -10,248 +10,122 @@
 //! graph's data type, by-value tensors a one-element temporary.
 #![allow(dead_code)]
 use super::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-// cudnnBackendDescriptorType_t
-const D_POINTWISE: c_int = 0;
-const D_CONVOLUTION: c_int = 1;
-const D_ENGINE: c_int = 2;
-const D_ENGINECFG: c_int = 3;
-const D_ENGINEHEUR: c_int = 4;
-const D_EXECUTION_PLAN: c_int = 5;
-const D_OP_CONV_FWD: c_int = 10;
-const D_OP_CONV_BWD_FILTER: c_int = 11;
-const D_OP_CONV_BWD_DATA: c_int = 12;
-const D_OP_POINTWISE: c_int = 13;
-const D_OPERATIONGRAPH: c_int = 15;
-const D_VARIANT_PACK: c_int = 16;
-const D_TENSOR: c_int = 17;
-const D_MATMUL: c_int = 18;
-const D_OP_MATMUL: c_int = 19;
-const D_REDUCTION: c_int = 21;
-const D_OP_REDUCTION: c_int = 22;
-const D_OP_NORM_FWD: c_int = 29;
-const D_OP_NORM_BWD: c_int = 30;
-const D_LAST: c_int = 50;
+use cudnnBackendAttributeName_t as Name;
+use cudnnBackendAttributeType_t as Type;
+use cudnnBackendDescriptorType_t as Kind;
+use cudnnBackendNormMode_t as NormMode;
 
-// cudnnBackendAttributeType_t
-const T_HANDLE: c_int = 0;
-const T_BOOLEAN: c_int = 2;
-const T_INT64: c_int = 3;
-const T_FLOAT: c_int = 4;
-const T_DOUBLE: c_int = 5;
-const T_VOID_PTR: c_int = 6;
-const T_BACKEND_DESCRIPTOR: c_int = 15;
-const T_CHAR: c_int = 24;
-const T_FRACTION: c_int = 26;
-const T_LAST: c_int = 33;
-
-// cudnnBackendAttributeName_t
-const A_POINTWISE_MODE: c_int = 0;
-const A_POINTWISE_RELU_LOWER_CLIP: c_int = 3;
-const A_POINTWISE_RELU_UPPER_CLIP: c_int = 4;
-const A_POINTWISE_RELU_LOWER_CLIP_SLOPE: c_int = 5;
-const A_POINTWISE_ELU_ALPHA: c_int = 6;
-const A_POINTWISE_SOFTPLUS_BETA: c_int = 7;
-const A_POINTWISE_SWISH_BETA: c_int = 8;
-const A_POINTWISE_AXIS: c_int = 9;
-const A_CONVOLUTION_COMP_TYPE: c_int = 100;
-const A_CONVOLUTION_CONV_MODE: c_int = 101;
-const A_CONVOLUTION_DILATIONS: c_int = 102;
-const A_CONVOLUTION_FILTER_STRIDES: c_int = 103;
-const A_CONVOLUTION_POST_PADDINGS: c_int = 104;
-const A_CONVOLUTION_PRE_PADDINGS: c_int = 105;
-const A_CONVOLUTION_SPATIAL_DIMS: c_int = 106;
-const A_ENGINEHEUR_MODE: c_int = 200;
-const A_ENGINEHEUR_OPERATION_GRAPH: c_int = 201;
-const A_ENGINEHEUR_RESULTS: c_int = 202;
-const A_ENGINECFG_ENGINE: c_int = 300;
-const A_ENGINECFG_INTERMEDIATE_INFO: c_int = 301;
-const A_ENGINECFG_KNOB_CHOICES: c_int = 302;
-const A_ENGINECFG_WORKSPACE_SIZE: c_int = 303;
-const A_ENGINECFG_SHARED_MEMORY_USED: c_int = 304;
-const A_EXECUTION_PLAN_HANDLE: c_int = 400;
-const A_EXECUTION_PLAN_ENGINE_CONFIG: c_int = 401;
-const A_EXECUTION_PLAN_WORKSPACE_SIZE: c_int = 402;
-const A_EXECUTION_PLAN_COMPUTED_INTERMEDIATE_UIDS: c_int = 403;
-const A_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS: c_int = 404;
-const A_EXECUTION_PLAN_JSON_REPRESENTATION: c_int = 405;
-const A_CONV_FWD_ALPHA: c_int = 700; // .. 705: alpha, beta, conv, w, x, y
-const A_CONV_BWD_DATA_ALPHA: c_int = 706; // .. 711: alpha, beta, conv, w, dx, dy
-const A_CONV_BWD_FILTER_ALPHA: c_int = 712; // .. 717: alpha, beta, conv, dw, x, dy
-const A_OP_POINTWISE_PW_DESCRIPTOR: c_int = 750;
-const A_OP_POINTWISE_XDESC: c_int = 751;
-const A_OP_POINTWISE_BDESC: c_int = 752;
-const A_OP_POINTWISE_YDESC: c_int = 753;
-const A_OP_POINTWISE_ALPHA1: c_int = 754;
-const A_OP_POINTWISE_ALPHA2: c_int = 755;
-const A_OP_POINTWISE_DXDESC: c_int = 756;
-const A_OP_POINTWISE_DYDESC: c_int = 757;
-const A_OP_POINTWISE_TDESC: c_int = 758;
-const A_OPERATIONGRAPH_HANDLE: c_int = 800;
-const A_OPERATIONGRAPH_OPS: c_int = 801;
-const A_OPERATIONGRAPH_ENGINE_GLOBAL_COUNT: c_int = 802;
-const A_TENSOR_DATA_TYPE: c_int = 901;
-const A_TENSOR_DIMENSIONS: c_int = 902;
-const A_TENSOR_STRIDES: c_int = 903;
-const A_TENSOR_VECTOR_COUNT: c_int = 904;
-const A_TENSOR_UNIQUE_ID: c_int = 906;
-const A_TENSOR_IS_VIRTUAL: c_int = 907;
-const A_TENSOR_IS_BY_VALUE: c_int = 908;
-const A_VARIANT_PACK_UNIQUE_IDS: c_int = 1000;
-const A_VARIANT_PACK_DATA_POINTERS: c_int = 1001;
-const A_VARIANT_PACK_WORKSPACE: c_int = 1003;
-const A_ENGINE_OPERATION_GRAPH: c_int = 1300;
-const A_ENGINE_GLOBAL_INDEX: c_int = 1301;
-const A_ENGINE_KNOB_INFO: c_int = 1302;
-const A_ENGINE_NUMERICAL_NOTE: c_int = 1303;
-const A_ENGINE_LAYOUT_INFO: c_int = 1304;
-const A_ENGINE_BEHAVIOR_NOTE: c_int = 1305;
-const A_OP_MATMUL_ADESC: c_int = 1520;
-const A_OP_MATMUL_BDESC: c_int = 1521;
-const A_OP_MATMUL_CDESC: c_int = 1522;
-const A_OP_MATMUL_DESC: c_int = 1523;
-const A_REDUCTION_OPERATOR: c_int = 1600;
-// OPERATION_NORM_FWD_* (2000 ..) and OPERATION_NORM_BWD_* (2100 ..)
-const A_NORM_FWD_MODE: c_int = 2000;
-const A_NORM_FWD_PHASE: c_int = 2001;
-const A_NORM_FWD_X: c_int = 2002;
-const A_NORM_FWD_MEAN: c_int = 2003;
-const A_NORM_FWD_INV_VARIANCE: c_int = 2004;
-const A_NORM_FWD_SCALE: c_int = 2005;
-const A_NORM_FWD_BIAS: c_int = 2006;
-const A_NORM_FWD_EPSILON: c_int = 2007;
-const A_NORM_FWD_EXP_AVG_FACTOR: c_int = 2008;
-const A_NORM_FWD_IN_RUNNING_MEAN: c_int = 2009;
-const A_NORM_FWD_IN_RUNNING_VAR: c_int = 2010;
-const A_NORM_FWD_OUT_RUNNING_MEAN: c_int = 2011;
-const A_NORM_FWD_OUT_RUNNING_VAR: c_int = 2012;
-const A_NORM_FWD_Y: c_int = 2013;
-const A_NORM_FWD_PEER_STATS: c_int = 2014;
-const A_NORM_BWD_MODE: c_int = 2100;
-const A_NORM_BWD_X: c_int = 2101;
-const A_NORM_BWD_MEAN: c_int = 2102;
-const A_NORM_BWD_INV_VARIANCE: c_int = 2103;
-const A_NORM_BWD_DY: c_int = 2104;
-const A_NORM_BWD_SCALE: c_int = 2105;
-const A_NORM_BWD_EPSILON: c_int = 2106;
-const A_NORM_BWD_DSCALE: c_int = 2107;
-const A_NORM_BWD_DBIAS: c_int = 2108;
-const A_NORM_BWD_DX: c_int = 2109;
-const A_NORM_BWD_PEER_STATS: c_int = 2110;
-// cudnnBackendNormMode_t
-const NORM_LAYER: c_int = 0;
-const NORM_INSTANCE: c_int = 1;
-const NORM_BATCH: c_int = 2;
-const NORM_RMS: c_int = 4;
-const A_OP_REDUCTION_XDESC: c_int = 1610;
-const A_OP_REDUCTION_YDESC: c_int = 1611;
-const A_OP_REDUCTION_DESC: c_int = 1612;
+/// Bounds of the values zluda_metal accepts for descriptor and attribute types: past the last ones cuda_types names
+/// (cudnn9's 41 and 29), as zluda_metal always accepted
+const D_LAST: c_uint = 50;
+const T_LAST: c_uint = 33;
 
 /// The bytes of one element of an attribute type (None: not a type)
-fn elem_size(ty: c_int) -> Option<usize> {
+fn elem_size(ty: Type) -> Option<usize> {
     match ty {
-        T_HANDLE | T_INT64 | T_DOUBLE | T_VOID_PTR | T_BACKEND_DESCRIPTOR => Some(8),
-        T_BOOLEAN | T_CHAR => Some(1),
-        T_FRACTION => Some(16),
+        Type::CUDNN_TYPE_HANDLE | Type::CUDNN_TYPE_INT64 | Type::CUDNN_TYPE_DOUBLE | Type::CUDNN_TYPE_VOID_PTR
+        | Type::CUDNN_TYPE_BACKEND_DESCRIPTOR => Some(8),
+        Type::CUDNN_TYPE_BOOLEAN | Type::CUDNN_TYPE_CHAR => Some(1),
+        Type::CUDNN_TYPE_FRACTION => Some(16),
         // the enums, INT32 and FLOAT
-        0..=T_LAST => Some(4),
+        _ if ty.0 <= T_LAST => Some(4),
         _ => None,
     }
 }
 
 #[derive(Clone)]
 enum Attr {
-    Raw { ty: c_int, n: usize, data: Vec<u8> },
+    Raw { ty: Type, n: usize, data: Vec<u8> },
     Descs(Vec<Arc<Desc>>),
 }
 
 #[derive(Clone)]
 pub struct Desc {
-    kind: c_int,
+    kind: Kind,
     done: bool,
-    attrs: BTreeMap<c_int, Attr>,
+    attrs: HashMap<Name, Attr>,
 }
-pub type cudnnBackendDescriptor_t = *mut Desc;
 
-fn missing(d: &Desc, a: c_int) -> cudnnStatus_t {
-    fail(format!("backend descriptor (type {}): attribute {a} is not set", d.kind), CUDNN_STATUS_BAD_PARAM)
+fn missing(d: &Desc, a: Name) -> cudnnError_t {
+    fail(format!("backend descriptor (type {}): attribute {} is not set", d.kind.0, a.0), cudnnError_t::BAD_PARAM)
 }
 
 impl Desc {
-    fn new(kind: c_int) -> Desc {
-        Desc { kind, done: false, attrs: BTreeMap::new() }
+    fn new(kind: Kind) -> Desc {
+        Desc { kind, done: false, attrs: HashMap::new() }
     }
-    fn raw(&self, a: c_int) -> Option<(c_int, usize, &[u8])> {
+    fn raw(&self, a: Name) -> Option<(Type, usize, &[u8])> {
         match self.attrs.get(&a) {
             Some(Attr::Raw { ty, n, data }) => Some((*ty, *n, data)),
             _ => None,
         }
     }
-    fn has(&self, a: c_int) -> bool {
+    fn has(&self, a: Name) -> bool {
         self.attrs.contains_key(&a)
     }
-    fn i64s(&self, a: c_int) -> Result<Vec<i64>, cudnnStatus_t> {
+    fn i64s(&self, a: Name) -> Result<Vec<i64>, cudnnError_t> {
         match self.raw(a) {
-            Some((T_INT64, n, d)) => Ok((0..n).map(|j| i64::from_le_bytes(d[8 * j..8 * j + 8].try_into().unwrap())).collect()),
-            Some(_) => Err(fail(format!("attribute {a}: INT64 elements expected"), CUDNN_STATUS_BAD_PARAM)),
+            Some((Type::CUDNN_TYPE_INT64, n, d)) => Ok((0..n).map(|j| i64::from_le_bytes(d[8 * j..8 * j + 8].try_into().unwrap())).collect()),
+            Some(_) => Err(fail(format!("attribute {}: INT64 elements expected", a.0), cudnnError_t::BAD_PARAM)),
             None => Err(missing(self, a)),
         }
     }
-    fn i64(&self, a: c_int) -> Result<i64, cudnnStatus_t> {
+    fn i64(&self, a: Name) -> Result<i64, cudnnError_t> {
         self.i64s(a)?.first().copied().ok_or_else(|| missing(self, a))
     }
     /// an enum (4 bytes)
-    fn e(&self, a: c_int) -> Result<c_int, cudnnStatus_t> {
+    fn e(&self, a: Name) -> Result<c_int, cudnnError_t> {
         match self.raw(a) {
-            Some((ty, n, d)) if n >= 1 && elem_size(ty) == Some(4) && ty != T_FLOAT => {
+            Some((ty, n, d)) if n >= 1 && elem_size(ty) == Some(4) && ty != Type::CUDNN_TYPE_FLOAT => {
                 Ok(c_int::from_le_bytes(d[..4].try_into().unwrap()))
             }
-            Some(_) => Err(fail(format!("attribute {a}: an enum expected"), CUDNN_STATUS_BAD_PARAM)),
+            Some(_) => Err(fail(format!("attribute {}: an enum expected", a.0), cudnnError_t::BAD_PARAM)),
             None => Err(missing(self, a)),
         }
     }
     /// a FLOAT or DOUBLE scalar, or `def` when not set
-    fn f(&self, a: c_int, def: f64) -> Result<f64, cudnnStatus_t> {
+    fn f(&self, a: Name, def: f64) -> Result<f64, cudnnError_t> {
         match self.raw(a) {
-            Some((T_FLOAT, 1.., d)) => Ok(f32::from_le_bytes(d[..4].try_into().unwrap()) as f64),
-            Some((T_DOUBLE, 1.., d)) => Ok(f64::from_le_bytes(d[..8].try_into().unwrap())),
-            Some(_) => Err(fail(format!("attribute {a}: FLOAT or DOUBLE expected"), CUDNN_STATUS_BAD_PARAM)),
+            Some((Type::CUDNN_TYPE_FLOAT, 1.., d)) => Ok(f32::from_le_bytes(d[..4].try_into().unwrap()) as f64),
+            Some((Type::CUDNN_TYPE_DOUBLE, 1.., d)) => Ok(f64::from_le_bytes(d[..8].try_into().unwrap())),
+            Some(_) => Err(fail(format!("attribute {}: FLOAT or DOUBLE expected", a.0), cudnnError_t::BAD_PARAM)),
             None => Ok(def),
         }
     }
-    fn boolean(&self, a: c_int) -> bool {
-        matches!(self.raw(a), Some((T_BOOLEAN, 1.., d)) if d[0] != 0)
+    fn boolean(&self, a: Name) -> bool {
+        matches!(self.raw(a), Some((Type::CUDNN_TYPE_BOOLEAN, 1.., d)) if d[0] != 0)
     }
-    fn ptrs(&self, a: c_int) -> Result<Vec<u64>, cudnnStatus_t> {
+    fn ptrs(&self, a: Name) -> Result<Vec<u64>, cudnnError_t> {
         match self.raw(a) {
-            Some((T_VOID_PTR, n, d)) => Ok((0..n).map(|j| u64::from_le_bytes(d[8 * j..8 * j + 8].try_into().unwrap())).collect()),
-            Some(_) => Err(fail(format!("attribute {a}: VOID_PTR elements expected"), CUDNN_STATUS_BAD_PARAM)),
+            Some((Type::CUDNN_TYPE_VOID_PTR, n, d)) => Ok((0..n).map(|j| u64::from_le_bytes(d[8 * j..8 * j + 8].try_into().unwrap())).collect()),
+            Some(_) => Err(fail(format!("attribute {}: VOID_PTR elements expected", a.0), cudnnError_t::BAD_PARAM)),
             None => Err(missing(self, a)),
         }
     }
-    fn descs(&self, a: c_int) -> Result<&[Arc<Desc>], cudnnStatus_t> {
+    fn descs(&self, a: Name) -> Result<&[Arc<Desc>], cudnnError_t> {
         match self.attrs.get(&a) {
             Some(Attr::Descs(v)) => Ok(v),
-            Some(_) => Err(fail(format!("attribute {a}: BACKEND_DESCRIPTOR expected"), CUDNN_STATUS_BAD_PARAM)),
+            Some(_) => Err(fail(format!("attribute {}: BACKEND_DESCRIPTOR expected", a.0), cudnnError_t::BAD_PARAM)),
             None => Err(missing(self, a)),
         }
     }
     /// the one descriptor of attribute a, of type `kind`
-    fn desc(&self, a: c_int, kind: c_int) -> Result<&Desc, cudnnStatus_t> {
+    fn desc(&self, a: Name, kind: Kind) -> Result<&Desc, cudnnError_t> {
         match self.descs(a)? {
             [d] if d.kind == kind => Ok(d),
-            _ => Err(fail(format!("attribute {a}: one descriptor of type {kind} expected"), CUDNN_STATUS_BAD_PARAM)),
+            _ => Err(fail(format!("attribute {}: one descriptor of type {} expected", a.0, kind.0), cudnnError_t::BAD_PARAM)),
         }
     }
-    fn opt_desc(&self, a: c_int, kind: c_int) -> Result<Option<&Desc>, cudnnStatus_t> {
+    fn opt_desc(&self, a: Name, kind: Kind) -> Result<Option<&Desc>, cudnnError_t> {
         if self.has(a) { self.desc(a, kind).map(Some) } else { Ok(None) }
     }
 }
 
-unsafe fn desc<'a>(d: cudnnBackendDescriptor_t) -> Result<&'a mut Desc, cudnnStatus_t> {
-    d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM_NULL_POINTER)
+unsafe fn desc<'a>(d: cudnnBackendDescriptor_t) -> Result<&'a mut Desc, cudnnError_t> {
+    d.cast::<Desc>().as_mut().ok_or(cudnnError_t::BAD_PARAM_NULL_POINTER)
 }
 
 // ============================================================================================= the operation graph
@@ -265,29 +139,31 @@ struct GTensor {
     by_value: bool,
 }
 
-fn g_tensor(d: &Desc) -> Result<GTensor, cudnnStatus_t> {
-    if d.kind != D_TENSOR {
-        return Err(fail("a tensor descriptor expected", CUDNN_STATUS_BAD_PARAM));
+fn g_tensor(d: &Desc) -> Result<GTensor, cudnnError_t> {
+    if d.kind != Kind::CUDNN_BACKEND_TENSOR_DESCRIPTOR {
+        return Err(fail("a tensor descriptor expected", cudnnError_t::BAD_PARAM));
     }
-    let dims = d.i64s(A_TENSOR_DIMENSIONS)?;
-    let strides = d.i64s(A_TENSOR_STRIDES)?;
+    let dims = d.i64s(Name::CUDNN_ATTR_TENSOR_DIMENSIONS)?;
+    let strides = d.i64s(Name::CUDNN_ATTR_TENSOR_STRIDES)?;
     let nd = dims.len();
     if nd == 0 || nd > DIM_MAX || strides.len() != nd {
-        return Err(fail(format!("tensor of {nd} dims and {} strides", strides.len()), CUDNN_STATUS_BAD_PARAM));
+        return Err(fail(format!("tensor of {nd} dims and {} strides", strides.len()), cudnnError_t::BAD_PARAM));
     }
-    if d.has(A_TENSOR_VECTOR_COUNT) && d.i64(A_TENSOR_VECTOR_COUNT)? != 1 {
-        return Err(fail("vectorized tensors are not supported", CUDNN_STATUS_NOT_SUPPORTED));
+    if d.has(Name::CUDNN_ATTR_TENSOR_VECTOR_COUNT) && d.i64(Name::CUDNN_ATTR_TENSOR_VECTOR_COUNT)? != 1 {
+        return Err(fail("vectorized tensors are not supported", cudnnError_t::NOT_SUPPORTED));
     }
-    let i32_ = |v: i64| i32::try_from(v).map_err(|_| fail("tensor dims beyond 32 bits", CUDNN_STATUS_NOT_SUPPORTED));
-    let mut t = Tensor { dt: d.e(A_TENSOR_DATA_TYPE)?, nd, dims: [1; DIM_MAX], strides: [0; DIM_MAX] };
+    let i32_ = |v: i64| i32::try_from(v).map_err(|_| fail("tensor dims beyond 32 bits", cudnnError_t::NOT_SUPPORTED));
+    let mut t = Tensor { dt: cudnnDataType_t(d.e(Name::CUDNN_ATTR_TENSOR_DATA_TYPE)? as c_uint), nd,
+        dims: [1; DIM_MAX], strides: [0; DIM_MAX] };
     for j in 0..nd {
         if dims[j] <= 0 || strides[j] < 0 {
-            return Err(fail(format!("tensor dims {dims:?} strides {strides:?}"), CUDNN_STATUS_BAD_PARAM));
+            return Err(fail(format!("tensor dims {dims:?} strides {strides:?}"), cudnnError_t::BAD_PARAM));
         }
         t.dims[j] = i32_(dims[j])?;
         t.strides[j] = i32_(strides[j])?;
     }
-    Ok(GTensor { t, uid: d.i64(A_TENSOR_UNIQUE_ID)?, virt: d.boolean(A_TENSOR_IS_VIRTUAL), by_value: d.boolean(A_TENSOR_IS_BY_VALUE) })
+    Ok(GTensor { t, uid: d.i64(Name::CUDNN_ATTR_TENSOR_UNIQUE_ID)?,
+        virt: d.boolean(Name::CUDNN_ATTR_TENSOR_IS_VIRTUAL), by_value: d.boolean(Name::CUDNN_ATTR_TENSOR_IS_BY_VALUE) })
 }
 
 /// A pointwise operation on the elementwise kernel: y = post act(op(al1 a, al2 b)), or a gradient
@@ -308,7 +184,7 @@ enum Op {
     /// y = c != 0 ? x : b
     Select { x: GTensor, b: GTensor, c: GTensor, y: GTensor },
     Matmul { a: GTensor, b: GTensor, c: GTensor },
-    Reduce { op: c_int, x: GTensor, y: GTensor },
+    Reduce { op: cudnnReduceTensorOp_t, x: GTensor, y: GTensor },
     NormFwd(NormFwd),
     NormBwd(NormBwd),
 }
@@ -317,7 +193,7 @@ enum Op {
 /// instance, batch or RMS norm: RMS without the mean). Training writes mean and inv when given, and batch
 /// norm's running averages; batch norm's inference reads mean and inv.
 struct NormFwd {
-    mode: c_int,
+    mode: NormMode,
     train: bool,
     x: GTensor,
     y: GTensor,
@@ -336,13 +212,13 @@ struct NormFwd {
 impl NormFwd {
     /// whether mean and inv are inputs (batch norm inference) rather than outputs
     fn stats_in(&self) -> bool {
-        !self.train && self.mode == NORM_BATCH
+        !self.train && self.mode == NormMode::CUDNN_BATCH_NORM
     }
 }
 
 /// A normalization backward from the saved mean (none for RMS norm) and inverse deviation
 struct NormBwd {
-    mode: c_int,
+    mode: NormMode,
     x: GTensor,
     dy: GTensor,
     mean: Option<GTensor>,
@@ -422,163 +298,176 @@ impl Op {
     }
 }
 
-fn g_conv(d: &Desc, x_nd: usize) -> Result<Conv, cudnnStatus_t> {
-    let pre = d.i64s(A_CONVOLUTION_PRE_PADDINGS)?;
-    let post = if d.has(A_CONVOLUTION_POST_PADDINGS) { d.i64s(A_CONVOLUTION_POST_PADDINGS)? } else { pre.clone() };
-    let stride = d.i64s(A_CONVOLUTION_FILTER_STRIDES)?;
-    let dil = d.i64s(A_CONVOLUTION_DILATIONS)?;
-    let nsp = if d.has(A_CONVOLUTION_SPATIAL_DIMS) { d.i64(A_CONVOLUTION_SPATIAL_DIMS)? as usize } else { pre.len() };
+fn g_conv(d: &Desc, x_nd: usize) -> Result<Conv, cudnnError_t> {
+    let pre = d.i64s(Name::CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS)?;
+    let post = if d.has(Name::CUDNN_ATTR_CONVOLUTION_POST_PADDINGS) { d.i64s(Name::CUDNN_ATTR_CONVOLUTION_POST_PADDINGS)? } else { pre.clone() };
+    let stride = d.i64s(Name::CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES)?;
+    let dil = d.i64s(Name::CUDNN_ATTR_CONVOLUTION_DILATIONS)?;
+    let nsp = if d.has(Name::CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS) { d.i64(Name::CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS)? as usize } else { pre.len() };
     if !(1..=3).contains(&nsp) || nsp + 2 != x_nd || [pre.len(), post.len(), stride.len(), dil.len()].iter().any(|&l| l < nsp) {
-        return Err(fail(format!("convolution of {nsp} spatial dims on {x_nd}-dimensional tensors"), CUDNN_STATUS_BAD_PARAM));
+        return Err(fail(format!("convolution of {nsp} spatial dims on {x_nd}-dimensional tensors"), cudnnError_t::BAD_PARAM));
     }
     if pre[..nsp] != post[..nsp] {
-        return Err(fail("convolution: pre and post paddings that differ", CUDNN_STATUS_NOT_SUPPORTED));
+        return Err(fail("convolution: pre and post paddings that differ", cudnnError_t::NOT_SUPPORTED));
     }
-    let mut c = Conv { nsp, pad: [0; 3], stride: [1; 3], dil: [1; 3], mode: d.e(A_CONVOLUTION_CONV_MODE)?,
-                       dt: d.e(A_CONVOLUTION_COMP_TYPE)?, groups: 1, math: 0, reorder: 0 };
+    let mut c = Conv { nsp, pad: [0; 3], stride: [1; 3], dil: [1; 3],
+        mode: cudnnConvolutionMode_t(d.e(Name::CUDNN_ATTR_CONVOLUTION_CONV_MODE)? as c_uint),
+                       dt: cudnnDataType_t(d.e(Name::CUDNN_ATTR_CONVOLUTION_COMP_TYPE)? as c_uint), groups: 1,
+                       math: cudnnMathType_t::CUDNN_DEFAULT_MATH, reorder: cudnnReorderType_t::CUDNN_DEFAULT_REORDER };
     for j in 0..nsp {
         if pre[j] < 0 || stride[j] <= 0 || dil[j] <= 0 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
+            return Err(cudnnError_t::BAD_PARAM);
         }
         c.pad[j] = pre[j] as i32;
         c.stride[j] = stride[j] as i32;
         c.dil[j] = dil[j] as i32;
     }
-    if !(0..=1).contains(&c.mode) {
-        return Err(CUDNN_STATUS_BAD_PARAM);
+    if c.mode.0 > 1 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
     Ok(c)
 }
 
 /// The groups of a convolution of x's channels with w's (w's dim 1: channels per group)
-fn groups(xc: i32, wc: i32) -> Result<i32, cudnnStatus_t> {
+fn groups(xc: i32, wc: i32) -> Result<i32, cudnnError_t> {
     if wc <= 0 || xc % wc != 0 {
-        return Err(fail(format!("convolution: {xc} channels and a filter of {wc}"), CUDNN_STATUS_BAD_PARAM));
+        return Err(fail(format!("convolution: {xc} channels and a filter of {wc}"), cudnnError_t::BAD_PARAM));
     }
     Ok(xc / wc)
 }
 
-fn norm_mode(mode: c_int) -> R {
+fn norm_mode(mode: NormMode) -> R {
     match mode {
-        NORM_LAYER | NORM_INSTANCE | NORM_BATCH | NORM_RMS => Ok(()),
-        m => Err(fail(format!("normalization mode {m} is not supported (layer, instance, batch and RMS are)"), CUDNN_STATUS_NOT_SUPPORTED)),
+        NormMode::CUDNN_LAYER_NORM | NormMode::CUDNN_INSTANCE_NORM | NormMode::CUDNN_BATCH_NORM
+        | NormMode::CUDNN_RMS_NORM => Ok(()),
+        m => Err(fail(format!("normalization mode {} is not supported (layer, instance, batch and RMS are)", m.0), cudnnError_t::NOT_SUPPORTED)),
     }
 }
 
-fn op_of(d: &Desc) -> Result<Op, cudnnStatus_t> {
+fn op_of(d: &Desc) -> Result<Op, cudnnError_t> {
     let t = |a| d.descs(a).and_then(|v| match v {
         [x] => g_tensor(x),
-        _ => Err(fail(format!("attribute {a}: one tensor expected"), CUDNN_STATUS_BAD_PARAM)),
+        _ => Err(fail(format!("attribute {}: one tensor expected", a.0), cudnnError_t::BAD_PARAM)),
     });
     let opt = |a| if d.has(a) && !d.descs(a)?.is_empty() { t(a).map(Some) } else { Ok(None) };
     Ok(match d.kind {
-        D_OP_CONV_FWD => {
-            let a0 = A_CONV_FWD_ALPHA;
-            let (x, w, y) = (t(a0 + 4)?, t(a0 + 3)?, t(a0 + 5)?);
-            let mut c = g_conv(d.desc(a0 + 2, D_CONVOLUTION)?, x.t.nd)?;
+        Kind::CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR => {
+            let (x, w, y) = (t(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_X)?,
+                t(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_W)?, t(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y)?);
+            let mut c = g_conv(d.desc(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC,
+                Kind::CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR)?, x.t.nd)?;
             c.groups = groups(x.t.dims[1], w.t.dims[1])?;
-            Op::ConvFwd { alpha: d.f(a0, 1.0)?, beta: d.f(a0 + 1, 0.0)?, x, w, y, c }
+            Op::ConvFwd { alpha: d.f(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA, 1.0)?,
+                beta: d.f(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA, 0.0)?, x, w, y, c }
         }
-        D_OP_CONV_BWD_DATA => {
-            let a0 = A_CONV_BWD_DATA_ALPHA;
-            let (w, dx, dy) = (t(a0 + 3)?, t(a0 + 4)?, t(a0 + 5)?);
-            let mut c = g_conv(d.desc(a0 + 2, D_CONVOLUTION)?, dx.t.nd)?;
+        Kind::CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_DATA_DESCRIPTOR => {
+            let (w, dx, dy) = (t(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_W)?,
+                t(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DX)?, t(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DY)?);
+            let mut c = g_conv(d.desc(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_CONV_DESC,
+                Kind::CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR)?, dx.t.nd)?;
             c.groups = groups(dx.t.dims[1], w.t.dims[1])?;
-            Op::ConvBwdData { alpha: d.f(a0, 1.0)?, beta: d.f(a0 + 1, 0.0)?, w, dy, dx, c }
+            Op::ConvBwdData { alpha: d.f(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_ALPHA, 1.0)?,
+                beta: d.f(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_BETA, 0.0)?, w, dy, dx, c }
         }
-        D_OP_CONV_BWD_FILTER => {
-            let a0 = A_CONV_BWD_FILTER_ALPHA;
-            let (dw, x, dy) = (t(a0 + 3)?, t(a0 + 4)?, t(a0 + 5)?);
-            let mut c = g_conv(d.desc(a0 + 2, D_CONVOLUTION)?, x.t.nd)?;
+        Kind::CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_FILTER_DESCRIPTOR => {
+            let (dw, x, dy) = (t(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DW)?,
+                t(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_X)?, t(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DY)?);
+            let mut c = g_conv(d.desc(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_CONV_DESC,
+                Kind::CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR)?, x.t.nd)?;
             c.groups = groups(x.t.dims[1], dw.t.dims[1])?;
-            Op::ConvBwdFilter { alpha: d.f(a0, 1.0)?, beta: d.f(a0 + 1, 0.0)?, x, dy, dw, c }
+            Op::ConvBwdFilter { alpha: d.f(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_ALPHA, 1.0)?,
+                beta: d.f(Name::CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_BETA, 0.0)?, x, dy, dw, c }
         }
-        D_OP_POINTWISE => pointwise(d, &t)?,
-        D_OP_MATMUL => {
-            d.desc(A_OP_MATMUL_DESC, D_MATMUL)?;
-            Op::Matmul { a: t(A_OP_MATMUL_ADESC)?, b: t(A_OP_MATMUL_BDESC)?, c: t(A_OP_MATMUL_CDESC)? }
+        Kind::CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR => pointwise(d, &t)?,
+        Kind::CUDNN_BACKEND_OPERATION_MATMUL_DESCRIPTOR => {
+            d.desc(Name::CUDNN_ATTR_OPERATION_MATMUL_DESC, Kind::CUDNN_BACKEND_MATMUL_DESCRIPTOR)?;
+            Op::Matmul { a: t(Name::CUDNN_ATTR_OPERATION_MATMUL_ADESC)?,
+                b: t(Name::CUDNN_ATTR_OPERATION_MATMUL_BDESC)?, c: t(Name::CUDNN_ATTR_OPERATION_MATMUL_CDESC)? }
         }
-        D_OP_REDUCTION => {
-            let r = d.desc(A_OP_REDUCTION_DESC, D_REDUCTION)?;
-            let op = r.e(A_REDUCTION_OPERATOR)?;
-            if !(0..=8).contains(&op) {
-                return Err(CUDNN_STATUS_BAD_PARAM);
+        Kind::CUDNN_BACKEND_OPERATION_REDUCTION_DESCRIPTOR => {
+            let r = d.desc(Name::CUDNN_ATTR_OPERATION_REDUCTION_DESC, Kind::CUDNN_BACKEND_REDUCTION_DESCRIPTOR)?;
+            let op = cudnnReduceTensorOp_t(r.e(Name::CUDNN_ATTR_REDUCTION_OPERATOR)? as c_uint);
+            if op.0 > 8 {
+                return Err(cudnnError_t::BAD_PARAM);
             }
-            Op::Reduce { op, x: t(A_OP_REDUCTION_XDESC)?, y: t(A_OP_REDUCTION_YDESC)? }
+            Op::Reduce { op, x: t(Name::CUDNN_ATTR_OPERATION_REDUCTION_XDESC)?,
+                y: t(Name::CUDNN_ATTR_OPERATION_REDUCTION_YDESC)? }
         }
-        D_OP_NORM_FWD => {
-            let mode = d.e(A_NORM_FWD_MODE)?;
+        Kind::CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR => {
+            let mode = NormMode(d.e(Name::CUDNN_ATTR_OPERATION_NORM_FWD_MODE)? as c_uint);
             norm_mode(mode)?;
-            if d.has(A_NORM_FWD_PEER_STATS) && !d.descs(A_NORM_FWD_PEER_STATS)?.is_empty() {
-                return Err(fail("normalization with peer statistics", CUDNN_STATUS_NOT_SUPPORTED));
+            if d.has(Name::CUDNN_ATTR_OPERATION_NORM_FWD_PEER_STAT_DESCS) && !d.descs(Name::CUDNN_ATTR_OPERATION_NORM_FWD_PEER_STAT_DESCS)?.is_empty() {
+                return Err(fail("normalization with peer statistics", cudnnError_t::NOT_SUPPORTED));
             }
             let n = NormFwd {
-                mode, train: d.e(A_NORM_FWD_PHASE)? == 1, x: t(A_NORM_FWD_X)?, y: t(A_NORM_FWD_Y)?,
-                mean: opt(A_NORM_FWD_MEAN)?, inv: opt(A_NORM_FWD_INV_VARIANCE)?, scale: t(A_NORM_FWD_SCALE)?,
-                bias: opt(A_NORM_FWD_BIAS)?, eps: opt(A_NORM_FWD_EPSILON)?, factor: opt(A_NORM_FWD_EXP_AVG_FACTOR)?,
-                in_rm: opt(A_NORM_FWD_IN_RUNNING_MEAN)?, in_rv: opt(A_NORM_FWD_IN_RUNNING_VAR)?,
-                out_rm: opt(A_NORM_FWD_OUT_RUNNING_MEAN)?, out_rv: opt(A_NORM_FWD_OUT_RUNNING_VAR)?,
+                mode, train: d.e(Name::CUDNN_ATTR_OPERATION_NORM_FWD_PHASE)? == 1, x: t(Name::CUDNN_ATTR_OPERATION_NORM_FWD_XDESC)?, y: t(Name::CUDNN_ATTR_OPERATION_NORM_FWD_YDESC)?,
+                mean: opt(Name::CUDNN_ATTR_OPERATION_NORM_FWD_MEAN_DESC)?, inv: opt(Name::CUDNN_ATTR_OPERATION_NORM_FWD_INV_VARIANCE_DESC)?, scale: t(Name::CUDNN_ATTR_OPERATION_NORM_FWD_SCALE_DESC)?,
+                bias: opt(Name::CUDNN_ATTR_OPERATION_NORM_FWD_BIAS_DESC)?, eps: opt(Name::CUDNN_ATTR_OPERATION_NORM_FWD_EPSILON_DESC)?, factor: opt(Name::CUDNN_ATTR_OPERATION_NORM_FWD_EXP_AVG_FACTOR_DESC)?,
+                in_rm: opt(Name::CUDNN_ATTR_OPERATION_NORM_FWD_INPUT_RUNNING_MEAN_DESC)?, in_rv: opt(Name::CUDNN_ATTR_OPERATION_NORM_FWD_INPUT_RUNNING_VAR_DESC)?,
+                out_rm: opt(Name::CUDNN_ATTR_OPERATION_NORM_FWD_OUTPUT_RUNNING_MEAN_DESC)?, out_rv: opt(Name::CUDNN_ATTR_OPERATION_NORM_FWD_OUTPUT_RUNNING_VAR_DESC)?,
             };
             if n.stats_in() && (n.mean.is_none() || n.inv.is_none()) {
-                return Err(fail("batch norm inference without the mean and inverse variance", CUDNN_STATUS_BAD_PARAM));
+                return Err(fail("batch norm inference without the mean and inverse variance", cudnnError_t::BAD_PARAM));
             }
-            if mode == NORM_RMS && n.stats_in() {
-                return Err(CUDNN_STATUS_BAD_PARAM);
+            if mode == NormMode::CUDNN_RMS_NORM && n.stats_in() {
+                return Err(cudnnError_t::BAD_PARAM);
             }
             Op::NormFwd(n)
         }
-        D_OP_NORM_BWD => {
-            let mode = d.e(A_NORM_BWD_MODE)?;
+        Kind::CUDNN_BACKEND_OPERATION_NORM_BACKWARD_DESCRIPTOR => {
+            let mode = NormMode(d.e(Name::CUDNN_ATTR_OPERATION_NORM_BWD_MODE)? as c_uint);
             norm_mode(mode)?;
-            if d.has(A_NORM_BWD_PEER_STATS) && !d.descs(A_NORM_BWD_PEER_STATS)?.is_empty() {
-                return Err(fail("normalization with peer statistics", CUDNN_STATUS_NOT_SUPPORTED));
+            if d.has(Name::CUDNN_ATTR_OPERATION_NORM_BWD_PEER_STAT_DESCS) && !d.descs(Name::CUDNN_ATTR_OPERATION_NORM_BWD_PEER_STAT_DESCS)?.is_empty() {
+                return Err(fail("normalization with peer statistics", cudnnError_t::NOT_SUPPORTED));
             }
-            let _ = A_NORM_BWD_EPSILON;
-            let mean = opt(A_NORM_BWD_MEAN)?;
-            if mean.is_none() && mode != NORM_RMS {
-                return Err(fail("normalization backward without the saved mean", CUDNN_STATUS_NOT_SUPPORTED));
+            let _ = Name::CUDNN_ATTR_OPERATION_NORM_BWD_EPSILON_DESC;
+            let mean = opt(Name::CUDNN_ATTR_OPERATION_NORM_BWD_MEAN_DESC)?;
+            if mean.is_none() && mode != NormMode::CUDNN_RMS_NORM {
+                return Err(fail("normalization backward without the saved mean", cudnnError_t::NOT_SUPPORTED));
             }
             Op::NormBwd(NormBwd {
-                mode, x: t(A_NORM_BWD_X)?, dy: t(A_NORM_BWD_DY)?, mean, inv: t(A_NORM_BWD_INV_VARIANCE)?,
-                scale: t(A_NORM_BWD_SCALE)?, dx: t(A_NORM_BWD_DX)?, dscale: opt(A_NORM_BWD_DSCALE)?,
-                dbias: opt(A_NORM_BWD_DBIAS)?,
+                mode, x: t(Name::CUDNN_ATTR_OPERATION_NORM_BWD_XDESC)?, dy: t(Name::CUDNN_ATTR_OPERATION_NORM_BWD_DYDESC)?, mean, inv: t(Name::CUDNN_ATTR_OPERATION_NORM_BWD_INV_VARIANCE_DESC)?,
+                scale: t(Name::CUDNN_ATTR_OPERATION_NORM_BWD_SCALE_DESC)?, dx: t(Name::CUDNN_ATTR_OPERATION_NORM_BWD_DXDESC)?, dscale: opt(Name::CUDNN_ATTR_OPERATION_NORM_BWD_DSCALE_DESC)?,
+                dbias: opt(Name::CUDNN_ATTR_OPERATION_NORM_BWD_DBIAS_DESC)?,
             })
         }
-        k => return Err(fail(format!("operations of backend descriptor type {k} are not supported"), CUDNN_STATUS_NOT_SUPPORTED)),
+        k => return Err(fail(format!("operations of backend descriptor type {} are not supported", k.0), cudnnError_t::NOT_SUPPORTED)),
     })
 }
 
 /// cudnnPointwiseMode_t on the elementwise kernel's ops (dnn/gen_kernels.py, ew and EW_MORE)
-fn pointwise(d: &Desc, t: &dyn Fn(c_int) -> Result<GTensor, cudnnStatus_t>) -> Result<Op, cudnnStatus_t> {
-    let p = d.desc(A_OP_POINTWISE_PW_DESCRIPTOR, D_POINTWISE)?;
-    let mode = p.e(A_POINTWISE_MODE)?;
-    let (al1, al2) = (d.f(A_OP_POINTWISE_ALPHA1, 1.0)?, d.f(A_OP_POINTWISE_ALPHA2, 1.0)?);
+fn pointwise(d: &Desc, t: &dyn Fn(Name) -> Result<GTensor, cudnnError_t>) -> Result<Op, cudnnError_t> {
+    let p = d.desc(Name::CUDNN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR, Kind::CUDNN_BACKEND_POINTWISE_DESCRIPTOR)?;
+    let mode = p.e(Name::CUDNN_ATTR_POINTWISE_MODE)?;
+    let (al1, al2) = (d.f(Name::CUDNN_ATTR_OPERATION_POINTWISE_ALPHA1, 1.0)?,
+        d.f(Name::CUDNN_ATTR_OPERATION_POINTWISE_ALPHA2, 1.0)?);
     match mode {
         // binary select: y = t ? x : b
         601 => {
-            return Ok(Op::Select { x: t(A_OP_POINTWISE_XDESC)?, b: t(A_OP_POINTWISE_BDESC)?, c: t(A_OP_POINTWISE_TDESC)?,
-                                   y: t(A_OP_POINTWISE_YDESC)? });
+            return Ok(Op::Select { x: t(Name::CUDNN_ATTR_OPERATION_POINTWISE_XDESC)?,
+                b: t(Name::CUDNN_ATTR_OPERATION_POINTWISE_BDESC)?, c: t(Name::CUDNN_ATTR_OPERATION_POINTWISE_TDESC)?,
+                                   y: t(Name::CUDNN_ATTR_OPERATION_POINTWISE_YDESC)? });
         }
         // generated index: y = the coordinate along the axis
         501 => {
-            let y = t(A_OP_POINTWISE_YDESC)?;
-            let axis = p.i64(A_POINTWISE_AXIS)?;
+            let y = t(Name::CUDNN_ATTR_OPERATION_POINTWISE_YDESC)?;
+            let axis = p.i64(Name::CUDNN_ATTR_POINTWISE_AXIS)?;
             if axis < 0 || axis as usize >= y.t.nd {
-                return Err(fail(format!("GEN_INDEX: axis {axis} of a {}-dimensional tensor", y.t.nd), CUDNN_STATUS_BAD_PARAM));
+                return Err(fail(format!("GEN_INDEX: axis {axis} of a {}-dimensional tensor", y.t.nd), cudnnError_t::BAD_PARAM));
             }
             return Ok(Op::GenIndex { axis: axis as usize, y });
         }
         _ => {}
     }
-    if d.has(A_OP_POINTWISE_TDESC) {
-        return Err(fail("pointwise operations with a third input are not supported", CUDNN_STATUS_NOT_SUPPORTED));
+    if d.has(Name::CUDNN_ATTR_OPERATION_POINTWISE_TDESC) {
+        return Err(fail("pointwise operations with a third input are not supported", cudnnError_t::NOT_SUPPORTED));
     }
-    let lo = p.f(A_POINTWISE_RELU_LOWER_CLIP, 0.0)?;
-    let hi = p.f(A_POINTWISE_RELU_UPPER_CLIP, f64::MAX)?;
-    let slope = p.f(A_POINTWISE_RELU_LOWER_CLIP_SLOPE, 0.0)?;
-    let elu = p.f(A_POINTWISE_ELU_ALPHA, 1.0)?;
-    let softplus = p.f(A_POINTWISE_SOFTPLUS_BETA, 1.0)?;
-    let swish = p.f(A_POINTWISE_SWISH_BETA, 1.0)?;
+    let lo = p.f(Name::CUDNN_ATTR_POINTWISE_RELU_LOWER_CLIP, 0.0)?;
+    let hi = p.f(Name::CUDNN_ATTR_POINTWISE_RELU_UPPER_CLIP, f64::MAX)?;
+    let slope = p.f(Name::CUDNN_ATTR_POINTWISE_RELU_LOWER_CLIP_SLOPE, 0.0)?;
+    let elu = p.f(Name::CUDNN_ATTR_POINTWISE_ELU_ALPHA, 1.0)?;
+    let softplus = p.f(Name::CUDNN_ATTR_POINTWISE_SOFTPLUS_BETA, 1.0)?;
+    let swish = p.f(Name::CUDNN_ATTR_POINTWISE_SWISH_BETA, 1.0)?;
     let ew = |op, act, coef, coef2, al2| Ew { op, act, coef, coef2, al1, al2, post: 1.0, beta: 0.0 };
     if (200..=207).contains(&mode) {
         // gradients: dx = f'(x) dy
@@ -590,7 +479,8 @@ fn pointwise(d: &Desc, t: &dyn Fn(c_int) -> Result<GTensor, cudnnStatus_t>) -> R
             m => (m - 200 + 40, 0.0, 0.0, 0.0),
         };
         let e = Ew { op, act: -1, coef, coef2, al1: 1.0, al2: s, post: 1.0, beta: 0.0 };
-        return Ok(Op::Pointwise(Pw { e, a: t(A_OP_POINTWISE_XDESC)?, b: Some(t(A_OP_POINTWISE_DYDESC)?), y: t(A_OP_POINTWISE_DXDESC)? }));
+        return Ok(Op::Pointwise(Pw { e, a: t(Name::CUDNN_ATTR_OPERATION_POINTWISE_XDESC)?,
+            b: Some(t(Name::CUDNN_ATTR_OPERATION_POINTWISE_DYDESC)?), y: t(Name::CUDNN_ATTR_OPERATION_POINTWISE_DXDESC)? }));
     }
     // (ew op, activation, coef, coef2, al2, binary)
     let (op, act, coef, coef2, a2, binary) = match mode {
@@ -629,28 +519,29 @@ fn pointwise(d: &Desc, t: &dyn Fn(c_int) -> Result<GTensor, cudnnStatus_t>) -> R
         300..=305 => (mode - 300 + 28, -1, 0.0, 1.0, al2, true),
         400 | 401 => (mode - 400 + 34, -1, 0.0, 1.0, al2, true),
         402 => (36, -1, 0.0, 1.0, 0.0, false),
-        m => return Err(fail(format!("pointwise mode {m} is not supported"), CUDNN_STATUS_NOT_SUPPORTED)),
+        m => return Err(fail(format!("pointwise mode {m} is not supported"), cudnnError_t::NOT_SUPPORTED)),
     };
-    let b = if binary { Some(t(A_OP_POINTWISE_BDESC)?) } else { None };
-    Ok(Op::Pointwise(Pw { e: ew(op, act, coef, coef2, a2), a: t(A_OP_POINTWISE_XDESC)?, b, y: t(A_OP_POINTWISE_YDESC)? }))
+    let b = if binary { Some(t(Name::CUDNN_ATTR_OPERATION_POINTWISE_BDESC)?) } else { None };
+    Ok(Op::Pointwise(Pw { e: ew(op, act, coef, coef2, a2), a: t(Name::CUDNN_ATTR_OPERATION_POINTWISE_XDESC)?, b,
+        y: t(Name::CUDNN_ATTR_OPERATION_POINTWISE_YDESC)? }))
 }
 
 /// A graph checked for execution: its operations in dependency order and the data type of its tensors
 struct Plan {
     ops: Vec<Op>,
     t: Ty,
-    dt: c_int,
+    dt: cudnnDataType_t,
     /// in-memory tensors only operations that take them in their own type use (Op::native)
     native: HashSet<i64>,
 }
 
-fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
-    if graph.kind != D_OPERATIONGRAPH {
-        return Err(CUDNN_STATUS_BAD_PARAM);
+fn plan(graph: &Desc) -> Result<Plan, cudnnError_t> {
+    if graph.kind != Kind::CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    let ops = graph.descs(A_OPERATIONGRAPH_OPS)?.iter().map(|d| op_of(d)).collect::<Result<Vec<_>, _>>()?;
+    let ops = graph.descs(Name::CUDNN_ATTR_OPERATIONGRAPH_OPS)?.iter().map(|d| op_of(d)).collect::<Result<Vec<_>, _>>()?;
     if ops.is_empty() {
-        return Err(fail("an operation graph without operations", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("an operation graph without operations", cudnnError_t::BAD_PARAM));
     }
     // tensors left in their own type: native to every operation using them
     let mut native: HashSet<i64> = ops.iter().flat_map(|o| o.native()).filter(|g| !g.virt)
@@ -690,7 +581,7 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
     for op in &ops {
         let y = op.output();
         if matches!(op, Op::Pointwise(_) | Op::Select { .. }) && op.inputs().iter().any(|g| g.t.nd != y.t.nd) {
-            return Err(fail("pointwise operands of different ranks", CUDNN_STATUS_NOT_SUPPORTED));
+            return Err(fail("pointwise operands of different ranks", cudnnError_t::NOT_SUPPORTED));
         }
     }
     // dependency order: an operation after those writing its inputs (Kahn)
@@ -698,7 +589,7 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
     for (j, op) in ops.iter().enumerate() {
         for o in op.outputs() {
             if producer.insert(o.uid, j).is_some() {
-                return Err(fail(format!("tensor {} written by two operations", o.uid), CUDNN_STATUS_BAD_PARAM));
+                return Err(fail(format!("tensor {} written by two operations", o.uid), cudnnError_t::BAD_PARAM));
             }
         }
     }
@@ -709,7 +600,7 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
             !placed[j] && ops[j].inputs().iter().all(|g| producer.get(&g.uid).map_or(true, |&p| placed[p] && p != j))
         });
         let Some(j) = next else {
-            return Err(fail("the operation graph has a cycle", CUDNN_STATUS_BAD_PARAM));
+            return Err(fail("the operation graph has a cycle", cudnnError_t::BAD_PARAM));
         };
         placed[j] = true;
         order.push(j);
@@ -717,7 +608,7 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
     for op in &ops {
         for g in op.inputs() {
             if g.virt && !producer.contains_key(&g.uid) {
-                return Err(fail(format!("virtual tensor {} is read but never written", g.uid), CUDNN_STATUS_BAD_PARAM));
+                return Err(fail(format!("virtual tensor {} is read but never written", g.uid), cudnnError_t::BAD_PARAM));
             }
         }
     }
@@ -726,8 +617,9 @@ fn plan(graph: &Desc) -> Result<Plan, cudnnStatus_t> {
     Ok(Plan { ops, t, dt, native })
 }
 
-fn engine_graph(cfg: &Desc) -> Result<&Desc, cudnnStatus_t> {
-    cfg.desc(A_ENGINECFG_ENGINE, D_ENGINE)?.desc(A_ENGINE_OPERATION_GRAPH, D_OPERATIONGRAPH)
+fn engine_graph(cfg: &Desc) -> Result<&Desc, cudnnError_t> {
+    cfg.desc(Name::CUDNN_ATTR_ENGINECFG_ENGINE,
+        Kind::CUDNN_BACKEND_ENGINE_DESCRIPTOR)?.desc(Name::CUDNN_ATTR_ENGINE_OPERATION_GRAPH, Kind::CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR)
 }
 
 // ===================================================================================================== execution
@@ -753,11 +645,11 @@ fn gemm_operand(rows: i32, rs: i32, cols: i32, cs: i32) -> Option<(c_int, c_int)
 unsafe fn matmul(t: Ty, a: &Tensor, ap: u64, b: &Tensor, bp: u64, c: &Tensor, cp: u64) -> R {
     let nd = c.nd;
     if nd < 2 || a.nd != nd || b.nd != nd {
-        return Err(fail("matmul: tensors of different ranks (or under 2)", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("matmul: tensors of different ranks (or under 2)", cudnnError_t::BAD_PARAM));
     }
     let (m, n, k) = (c.dims[nd - 2], c.dims[nd - 1], a.dims[nd - 1]);
     if a.dims[nd - 2] != m || b.dims[nd - 2] != k || b.dims[nd - 1] != n {
-        return Err(fail(format!("matmul: dims {:?} x {:?} -> {:?}", a.dims(), b.dims(), c.dims()), CUDNN_STATUS_BAD_PARAM));
+        return Err(fail(format!("matmul: dims {:?} x {:?} -> {:?}", a.dims(), b.dims(), c.dims()), cudnnError_t::BAD_PARAM));
     }
     // batch dims: strides of a and b on c's (0 where broadcast), merged where all three allow it
     let mut sa = Vec::new();
@@ -765,7 +657,7 @@ unsafe fn matmul(t: Ty, a: &Tensor, ap: u64, b: &Tensor, bp: u64, c: &Tensor, cp
     for j in 0..nd - 2 {
         let s = |x: &Tensor| if x.dims[j] == c.dims[j] { Ok(if x.dims[j] == 1 { 0 } else { x.strides[j] }) }
                              else if x.dims[j] == 1 { Ok(0) }
-                             else { Err(fail("matmul: batch dims that do not broadcast", CUDNN_STATUS_BAD_PARAM)) };
+                             else { Err(fail("matmul: batch dims that do not broadcast", cudnnError_t::BAD_PARAM)) };
         sa.push(s(a)?);
         sb.push(s(b)?);
     }
@@ -773,7 +665,7 @@ unsafe fn matmul(t: Ty, a: &Tensor, ap: u64, b: &Tensor, bp: u64, c: &Tensor, cp
     let (bd, bs) = simplify(&c.dims[..nd - 2], &[sa, sb, sc]);
     // packed copies of operands a GEMM cannot read as they are
     let mut keep = Vec::new();
-    let mut operand = |x: &Tensor, p: u64, rows: usize, cols: usize| -> Result<(Tensor, u64), cudnnStatus_t> {
+    let mut operand = |x: &Tensor, p: u64, rows: usize, cols: usize| -> Result<(Tensor, u64), cudnnError_t> {
         if gemm_operand(x.dims[rows], x.strides[rows], x.dims[cols], x.strides[cols]).is_some() {
             return Ok((x.clone(), p));
         }
@@ -803,7 +695,7 @@ unsafe fn matmul(t: Ty, a: &Tensor, ap: u64, b: &Tensor, bp: u64, c: &Tensor, cp
         None
     };
     let Some((gm, gn, t1, ld1, p1, o1, t2, ld2, p2, o2, ldc)) = res else {
-        return Err(fail("matmul: an output with neither of its last two strides 1", CUDNN_STATUS_NOT_SUPPORTED));
+        return Err(fail("matmul: an output with neither of its last two strides 1", cudnnError_t::NOT_SUPPORTED));
     };
     // one batched GEMM over the innermost batch dim, a loop over the others
     let inner = bd.len() - 1;
@@ -828,7 +720,7 @@ unsafe fn matmul(t: Ty, a: &Tensor, ap: u64, b: &Tensor, bp: u64, c: &Tensor, cp
 }
 
 /// A filter descriptor for w, and w's data packed as it says (a copy when w is neither packed NCHW nor NHWC)
-unsafe fn as_filter(t: Ty, w: &Tensor, wp: u64) -> Result<(Filter, u64, Option<Tmp>), cudnnStatus_t> {
+unsafe fn as_filter(t: Ty, w: &Tensor, wp: u64) -> Result<(Filter, u64, Option<Tmp>), cudnnError_t> {
     let mut f = Filter { dt: w.dt, format: NCHW, nd: w.nd, dims: w.dims };
     if w.packed() {
         return Ok((f, wp, None));
@@ -870,7 +762,7 @@ unsafe fn select(t: Ty, y: &Tensor, yp: u64, x: &Tensor, xp: u64, b: &Tensor, bp
 /// y = its coordinate along `axis`
 unsafe fn gen_index(t: Ty, y: &Tensor, yp: u64, axis: usize) -> R {
     let len = y.dims[axis] as usize;
-    let alloc = |e: String| fail(e, CUDNN_STATUS_ALLOC_FAILED);
+    let alloc = |e: String| fail(e, cudnnError_t::ALLOC_FAILED);
     let iota = match t {
         Ty::F64 => Tmp::with(&(0..len).map(|i| i as f64).collect::<Vec<_>>()).map_err(alloc)?,
         _ => Tmp::with(&(0..len).map(|i| i as f32).collect::<Vec<_>>()).map_err(alloc)?,
@@ -918,8 +810,8 @@ fn f64_to_half(v: f64) -> u16 {
 type Locate<'a> = &'a dyn Fn(&GTensor) -> (u64, Tensor);
 
 /// The value of a one-element tensor (a by-value scalar, in device memory in the compute type)
-unsafe fn scalar(t: Ty, a: u64) -> Result<f64, cudnnStatus_t> {
-    let bad = || fail("a scalar tensor that cannot be read", CUDNN_STATUS_BAD_PARAM);
+unsafe fn scalar(t: Ty, a: u64) -> Result<f64, cudnnError_t> {
+    let bad = || fail("a scalar tensor that cannot be read", cudnnError_t::BAD_PARAM);
     Ok(match t {
         Ty::F32 => crate::mlirlib::read::<f32>(a).ok_or_else(bad)? as f64,
         Ty::F64 => crate::mlirlib::read::<f64>(a).ok_or_else(bad)?,
@@ -929,17 +821,17 @@ unsafe fn scalar(t: Ty, a: u64) -> Result<f64, cudnnStatus_t> {
 
 /// x's dims with those a normalization reduces set to 1: the statistics' shape (from the mean / inv tensor when
 /// there is one, else by mode)
-fn stat_dims(mode: c_int, x: &Tensor, stats: Option<&Tensor>) -> Result<Vec<i32>, cudnnStatus_t> {
+fn stat_dims(mode: NormMode, x: &Tensor, stats: Option<&Tensor>) -> Result<Vec<i32>, cudnnError_t> {
     if let Some(s) = stats {
         if s.nd != x.nd || (0..x.nd).any(|j| s.dims[j] != x.dims[j] && s.dims[j] != 1) {
-            return Err(fail(format!("normalization statistics {:?} for x {:?}", s.dims(), x.dims()), CUDNN_STATUS_BAD_PARAM));
+            return Err(fail(format!("normalization statistics {:?} for x {:?}", s.dims(), x.dims()), cudnnError_t::BAD_PARAM));
         }
         return Ok(s.dims().to_vec());
     }
     Ok((0..x.nd).map(|j| {
         let kept = match mode {
-            NORM_BATCH => j == 1,
-            NORM_INSTANCE => j <= 1,
+            NormMode::CUDNN_BATCH_NORM => j == 1,
+            NormMode::CUDNN_INSTANCE_NORM => j <= 1,
             _ => j == 0,
         };
         if kept { x.dims[j] } else { 1 }
@@ -959,7 +851,7 @@ fn packed(t: Ty, dims: &[i32]) -> Tensor {
 }
 
 /// A tensor (of the compute type t) in the statistics' type pt: itself, or a packed converted copy
-unsafe fn in_param(t: Ty, (a, v): (u64, Tensor), keep: &mut Vec<Tmp>) -> Result<(u64, Tensor), cudnnStatus_t> {
+unsafe fn in_param(t: Ty, (a, v): (u64, Tensor), keep: &mut Vec<Tmp>) -> Result<(u64, Tensor), cudnnError_t> {
     let pt = t.param();
     let vt = v.ty()?;
     if pt == vt {
@@ -983,7 +875,7 @@ unsafe fn out_param(t: Ty, src: u64, (a, v): (u64, Tensor)) -> R {
 }
 
 /// where to compute a packed statistics-type result for the tensor (a, v): itself when it is one, else a temporary
-fn out_at(t: Ty, (a, v): (u64, &Tensor), keep: &mut Vec<Tmp>) -> Result<u64, cudnnStatus_t> {
+fn out_at(t: Ty, (a, v): (u64, &Tensor), keep: &mut Vec<Tmp>) -> Result<u64, cudnnError_t> {
     let pt = t.param();
     if v.ty()? == pt && is_packed(v, v.dims()) {
         return Ok(a);
@@ -1016,8 +908,8 @@ unsafe fn red_to(t: Ty, ot: Ty, dims: &[i32], sa: &[i32], sb: &[i32], od: &[i32]
 }
 
 /// a zero-filled device buffer (no launch)
-fn zeros(bytes: u64) -> Result<Tmp, cudnnStatus_t> {
-    Tmp::with(&vec![0u8; bytes.max(8) as usize]).map_err(|e| fail(format!("cannot allocate: {e}"), CUDNN_STATUS_ALLOC_FAILED))
+fn zeros(bytes: u64) -> Result<Tmp, cudnnError_t> {
+    Tmp::with(&vec![0u8; bytes.max(8) as usize]).map_err(|e| fail(format!("cannot allocate: {e}"), cudnnError_t::ALLOC_FAILED))
 }
 
 /// whether a tensor of the statistics' dims sd is laid out as packed ones (strides of dims over 1 match)
@@ -1047,12 +939,12 @@ unsafe fn norm_fwd(t: Ty, n: &NormFwd, at: Locate) -> R {
     let pt = t.param();
     let (xp, x) = at(&n.x);
     let (yp, y) = at(&n.y);
-    let rms = n.mode == NORM_RMS;
+    let rms = n.mode == NormMode::CUDNN_RMS_NORM;
     let sd = stat_dims(n.mode, &x, n.mean.as_ref().or(n.inv.as_ref()).map(|g| at(g).1).as_ref())?;
     let st = packed(pt, &sd);
     let cnt = st.count();
     let mut keep = Vec::new();
-    let buf = |keep: &mut Vec<Tmp>| -> Result<u64, cudnnStatus_t> {
+    let buf = |keep: &mut Vec<Tmp>| -> Result<u64, cudnnError_t> {
         let b = tmp(cnt.max(1) * pt.size())?;
         let q = b.0;
         keep.push(b);
@@ -1060,7 +952,7 @@ unsafe fn norm_fwd(t: Ty, n: &NormFwd, at: Locate) -> R {
     };
     let (mean, inv) = if n.stats_in() {
         // packed copies in the statistics' type (the kernel reads both with one set of strides)
-        let pk = |g: &GTensor, keep: &mut Vec<Tmp>| -> Result<u64, cudnnStatus_t> {
+        let pk = |g: &GTensor, keep: &mut Vec<Tmp>| -> Result<u64, cudnnError_t> {
             let (a, v) = at(g);
             if v.ty()? == pt && is_packed(&v, &sd) {
                 return Ok(a);
@@ -1143,13 +1035,13 @@ unsafe fn norm_bwd(t: Ty, n: &NormBwd, at: Locate) -> R {
     let sd = stat_dims(n.mode, &x, Some(&iv0))?;
     let st = packed(pt, &sd);
     let cnt = st.count();
-    let buf = |keep: &mut Vec<Tmp>, c: u64| -> Result<u64, cudnnStatus_t> {
+    let buf = |keep: &mut Vec<Tmp>, c: u64| -> Result<u64, cudnnError_t> {
         let b = tmp(c.max(1) * pt.size())?;
         let q = b.0;
         keep.push(b);
         Ok(q)
     };
-    let pk = |g: &GTensor, keep: &mut Vec<Tmp>| -> Result<u64, cudnnStatus_t> {
+    let pk = |g: &GTensor, keep: &mut Vec<Tmp>| -> Result<u64, cudnnError_t> {
         let (a, v) = at(g);
         if v.ty()? == pt && is_packed(&v, &sd) {
             return Ok(a);
@@ -1241,10 +1133,10 @@ unsafe fn norm_bwd(t: Ty, n: &NormBwd, at: Locate) -> R {
 }
 
 unsafe fn execute(p: &Plan, vp: &Desc) -> R {
-    let uids = vp.i64s(A_VARIANT_PACK_UNIQUE_IDS)?;
-    let ptrs = vp.ptrs(A_VARIANT_PACK_DATA_POINTERS)?;
+    let uids = vp.i64s(Name::CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS)?;
+    let ptrs = vp.ptrs(Name::CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS)?;
     if uids.len() != ptrs.len() {
-        return Err(fail("variant pack: unique ids and data pointers of different counts", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("variant pack: unique ids and data pointers of different counts", cudnnError_t::BAD_PARAM));
     }
     let given: HashMap<i64, u64> = uids.into_iter().zip(ptrs).collect();
     let t = p.t;
@@ -1268,7 +1160,7 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
                 (a, g.t.strides)
             } else {
                 let a = *given.get(&g.uid).filter(|&&a| a != 0)
-                    .ok_or_else(|| fail(format!("variant pack: no data pointer for tensor {}", g.uid), CUDNN_STATUS_BAD_PARAM))?;
+                    .ok_or_else(|| fail(format!("variant pack: no data pointer for tensor {}", g.uid), cudnnError_t::BAD_PARAM))?;
                 let gt = Ty::of(g.t.dt)?;
                 if g.by_value {
                     // a host scalar of the tensor's type, as a one-element tensor of the compute type, broadcast
@@ -1283,7 +1175,7 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
                         Ty::F64 => v.to_le_bytes().to_vec(),
                         Ty::F16 => f64_to_half(v).to_le_bytes().to_vec(),
                     };
-                    let b = Tmp::with(&bytes).map_err(|e| fail(format!("cannot allocate: {e}"), CUDNN_STATUS_ALLOC_FAILED))?;
+                    let b = Tmp::with(&bytes).map_err(|e| fail(format!("cannot allocate: {e}"), cudnnError_t::ALLOC_FAILED))?;
                     let q = b.0;
                     temps.push(b);
                     (q, [0; DIM_MAX])
@@ -1356,7 +1248,7 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
             Op::GenIndex { axis, .. } => gen_index(t, &y, yp, *axis)?,
             Op::Select { x, b, c, .. } => select(t, &y, yp, &view(x), ins[0], &view(b), ins[1], &view(c), ins[2])?,
             Op::Matmul { a, b, .. } => matmul(t, &view(a), ins[0], &view(b), ins[1], &y, yp)?,
-            Op::Reduce { op: rop, x, .. } => reduce_tensor(*rop, &view(x), ins[0], &y, yp, None, 1.0, 0.0)?,
+            Op::Reduce { op: rop, x, .. } => reduce_dims(*rop, &view(x), ins[0], &y, yp, None, 1.0, 0.0)?,
             Op::NormFwd(n) => norm_fwd(t, n, &|g| (loc[&g.uid].0, view(g)))?,
             Op::NormBwd(n) => norm_bwd(t, n, &|g| (loc[&g.uid].0, view(g)))?,
         }
@@ -1371,26 +1263,26 @@ unsafe fn execute(p: &Plan, vp: &Desc) -> R {
 // ======================================================================================================= entries
 
 /// The descriptors a BACKEND_DESCRIPTOR attribute's elements point to, copied
-unsafe fn copy_descs(n: usize, p: *const c_void) -> Result<Vec<Arc<Desc>>, cudnnStatus_t> {
+unsafe fn copy_descs(n: usize, p: *const c_void) -> Result<Vec<Arc<Desc>>, cudnnError_t> {
     if n == 0 {
         return Ok(Vec::new());
     }
     let ps = std::slice::from_raw_parts(p as *const cudnnBackendDescriptor_t, n);
     ps.iter().map(|&d| {
-        let d = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM_NULL_POINTER)?;
+        let d = desc(d)?;
         if !d.done {
-            return Err(fail(format!("a backend descriptor (type {}) set before it was finalized", d.kind), CUDNN_STATUS_BAD_PARAM));
+            return Err(fail(format!("a backend descriptor (type {}) set before it was finalized", d.kind.0), cudnnError_t::BAD_PARAM));
         }
         Ok(Arc::new(d.clone()))
     }).collect()
 }
 
 /// Writes an attribute's elements for GetAttribute: count, then up to `req` of them
-unsafe fn give(a: &Attr, ty: c_int, req: i64, count: *mut i64, elems: *mut c_void) -> R {
+unsafe fn give(a: &Attr, ty: Type, req: i64, count: *mut i64, elems: *mut c_void) -> R {
     match a {
         Attr::Raw { ty: t, n, data } => {
             if *t != ty {
-                return Err(fail(format!("attribute of type {t} read as type {ty}"), CUDNN_STATUS_BAD_PARAM));
+                return Err(fail(format!("attribute of type {} read as type {}", t.0, ty.0), cudnnError_t::BAD_PARAM));
             }
             if !count.is_null() {
                 *count = *n as i64;
@@ -1398,15 +1290,15 @@ unsafe fn give(a: &Attr, ty: c_int, req: i64, count: *mut i64, elems: *mut c_voi
             let k = (req.max(0) as usize).min(*n);
             if k > 0 {
                 if elems.is_null() {
-                    return Err(CUDNN_STATUS_BAD_PARAM_NULL_POINTER);
+                    return Err(cudnnError_t::BAD_PARAM_NULL_POINTER);
                 }
                 let es = elem_size(*t).unwrap();
                 std::ptr::copy_nonoverlapping(data.as_ptr(), elems as *mut u8, k * es);
             }
         }
         Attr::Descs(v) => {
-            if ty != T_BACKEND_DESCRIPTOR {
-                return Err(fail(format!("a descriptor attribute read as type {ty}"), CUDNN_STATUS_BAD_PARAM));
+            if ty != Type::CUDNN_TYPE_BACKEND_DESCRIPTOR {
+                return Err(fail(format!("a descriptor attribute read as type {}", ty.0), cudnnError_t::BAD_PARAM));
             }
             if !count.is_null() {
                 *count = v.len() as i64;
@@ -1414,13 +1306,13 @@ unsafe fn give(a: &Attr, ty: c_int, req: i64, count: *mut i64, elems: *mut c_voi
             let k = (req.max(0) as usize).min(v.len());
             if k > 0 {
                 if elems.is_null() {
-                    return Err(CUDNN_STATUS_BAD_PARAM_NULL_POINTER);
+                    return Err(cudnnError_t::BAD_PARAM_NULL_POINTER);
                 }
                 let out = std::slice::from_raw_parts(elems as *const cudnnBackendDescriptor_t, k);
                 for (o, d) in out.iter().zip(v) {
-                    let o = o.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM_NULL_POINTER)?;
+                    let o = desc(*o)?;
                     if o.kind != d.kind {
-                        return Err(fail(format!("a descriptor of type {} given for one of type {}", o.kind, d.kind), CUDNN_STATUS_BAD_PARAM));
+                        return Err(fail(format!("a descriptor of type {} given for one of type {}", o.kind.0, d.kind.0), cudnnError_t::BAD_PARAM));
                     }
                     *o = Desc::clone(d);
                 }
@@ -1431,42 +1323,49 @@ unsafe fn give(a: &Attr, ty: c_int, req: i64, count: *mut i64, elems: *mut c_voi
 }
 
 fn int64(v: &[i64]) -> Attr {
-    Attr::Raw { ty: T_INT64, n: v.len(), data: v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+    Attr::Raw { ty: Type::CUDNN_TYPE_INT64, n: v.len(), data: v.iter().flat_map(|x| x.to_le_bytes()).collect() }
 }
 
-fn none(ty: c_int) -> Attr {
+fn none(ty: Type) -> Attr {
     Attr::Raw { ty, n: 0, data: Vec::new() }
 }
 
 /// Attributes a descriptor reports without their being set: the engine's, its configuration's and the plan's
-fn derived(d: &Desc, name: c_int, ty: c_int) -> Option<Attr> {
+fn derived(d: &Desc, name: Name, ty: Type) -> Option<Attr> {
     Some(match (d.kind, name) {
-        (D_OPERATIONGRAPH, A_OPERATIONGRAPH_ENGINE_GLOBAL_COUNT) => int64(&[1]),
-        (D_ENGINEHEUR, A_ENGINEHEUR_RESULTS) => {
+        (Kind::CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR,
+            Name::CUDNN_ATTR_OPERATIONGRAPH_ENGINE_GLOBAL_COUNT) => int64(&[1]),
+        (Kind::CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR, Name::CUDNN_ATTR_ENGINEHEUR_RESULTS) => {
             // the engine, when it runs the graph
-            let g = d.desc(A_ENGINEHEUR_OPERATION_GRAPH, D_OPERATIONGRAPH).ok()?;
+            let g = d.desc(Name::CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH,
+                Kind::CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR).ok()?;
             if let Err(e) = plan(g) {
-                crate::mlirlib::trace("cuDNN", format!("heuristics: no engine for the graph (status {e})"));
+                crate::mlirlib::trace("cuDNN", format!("heuristics: no engine for the graph (status {})", e.0));
                 return Some(Attr::Descs(Vec::new()));
             }
-            let mut eng = Desc::new(D_ENGINE);
-            eng.attrs.insert(A_ENGINE_OPERATION_GRAPH, Attr::Descs(vec![Arc::new(g.clone())]));
-            eng.attrs.insert(A_ENGINE_GLOBAL_INDEX, int64(&[0]));
+            let mut eng = Desc::new(Kind::CUDNN_BACKEND_ENGINE_DESCRIPTOR);
+            eng.attrs.insert(Name::CUDNN_ATTR_ENGINE_OPERATION_GRAPH, Attr::Descs(vec![Arc::new(g.clone())]));
+            eng.attrs.insert(Name::CUDNN_ATTR_ENGINE_GLOBAL_INDEX, int64(&[0]));
             eng.done = true;
-            let mut cfg = Desc::new(D_ENGINECFG);
-            cfg.attrs.insert(A_ENGINECFG_ENGINE, Attr::Descs(vec![Arc::new(eng)]));
+            let mut cfg = Desc::new(Kind::CUDNN_BACKEND_ENGINECFG_DESCRIPTOR);
+            cfg.attrs.insert(Name::CUDNN_ATTR_ENGINECFG_ENGINE, Attr::Descs(vec![Arc::new(eng)]));
             cfg.done = true;
             Attr::Descs(vec![Arc::new(cfg)])
         }
-        (D_ENGINECFG, A_ENGINECFG_WORKSPACE_SIZE) | (D_EXECUTION_PLAN, A_EXECUTION_PLAN_WORKSPACE_SIZE) => int64(&[0]),
-        (D_ENGINECFG, A_ENGINECFG_SHARED_MEMORY_USED) => int64(&[0]),
-        (D_ENGINECFG, A_ENGINECFG_KNOB_CHOICES | A_ENGINECFG_INTERMEDIATE_INFO) => none(T_BACKEND_DESCRIPTOR),
-        (D_ENGINE, A_ENGINE_KNOB_INFO | A_ENGINE_LAYOUT_INFO) => none(T_BACKEND_DESCRIPTOR),
-        (D_ENGINE, A_ENGINE_NUMERICAL_NOTE | A_ENGINE_BEHAVIOR_NOTE) => none(ty),
-        (D_EXECUTION_PLAN, A_EXECUTION_PLAN_COMPUTED_INTERMEDIATE_UIDS | A_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS) => none(T_INT64),
-        (D_EXECUTION_PLAN, A_EXECUTION_PLAN_JSON_REPRESENTATION) => {
+        (Kind::CUDNN_BACKEND_ENGINECFG_DESCRIPTOR,
+            Name::CUDNN_ATTR_ENGINECFG_WORKSPACE_SIZE) | (Kind::CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR, Name::CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE) => int64(&[0]),
+        (Kind::CUDNN_BACKEND_ENGINECFG_DESCRIPTOR, Name::CUDNN_ATTR_ENGINECFG_SHARED_MEMORY_USED) => int64(&[0]),
+        (Kind::CUDNN_BACKEND_ENGINECFG_DESCRIPTOR,
+            Name::CUDNN_ATTR_ENGINECFG_KNOB_CHOICES | Name::CUDNN_ATTR_ENGINECFG_INTERMEDIATE_INFO) => none(Type::CUDNN_TYPE_BACKEND_DESCRIPTOR),
+        (Kind::CUDNN_BACKEND_ENGINE_DESCRIPTOR,
+            Name::CUDNN_ATTR_ENGINE_KNOB_INFO | Name::CUDNN_ATTR_ENGINE_LAYOUT_INFO) => none(Type::CUDNN_TYPE_BACKEND_DESCRIPTOR),
+        (Kind::CUDNN_BACKEND_ENGINE_DESCRIPTOR,
+            Name::CUDNN_ATTR_ENGINE_NUMERICAL_NOTE | Name::CUDNN_ATTR_ENGINE_BEHAVIOR_NOTE) => none(ty),
+        (Kind::CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR,
+            Name::CUDNN_ATTR_EXECUTION_PLAN_COMPUTED_INTERMEDIATE_UIDS | Name::CUDNN_ATTR_EXECUTION_PLAN_RUN_ONLY_INTERMEDIATE_UIDS) => none(Type::CUDNN_TYPE_INT64),
+        (Kind::CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR, Name::CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION) => {
             let s = b"{\"engine\":\"zluda\",\"global_index\":0}\0";
-            Attr::Raw { ty: T_CHAR, n: s.len(), data: s.to_vec() }
+            Attr::Raw { ty: Type::CUDNN_TYPE_CHAR, n: s.len(), data: s.to_vec() }
         }
         _ => return None,
     })
@@ -1474,62 +1373,64 @@ fn derived(d: &Desc, name: c_int, ty: c_int) -> Option<Attr> {
 
 /// Finalize's checks: the attributes each kind needs, and for a plan that its graph runs
 fn finalize(d: &Desc) -> R {
-    let need = |names: &[c_int]| -> R {
+    let need = |names: &[Name]| -> R {
         match names.iter().find(|&&a| !d.has(a)) {
             Some(&a) => Err(missing(d, a)),
             None => Ok(()),
         }
     };
     match d.kind {
-        D_TENSOR => {
+        Kind::CUDNN_BACKEND_TENSOR_DESCRIPTOR => {
             g_tensor(d)?;
         }
-        D_POINTWISE => need(&[A_POINTWISE_MODE])?,
-        D_CONVOLUTION => {
-            need(&[A_CONVOLUTION_COMP_TYPE, A_CONVOLUTION_CONV_MODE, A_CONVOLUTION_DILATIONS,
-                   A_CONVOLUTION_FILTER_STRIDES, A_CONVOLUTION_PRE_PADDINGS])?;
-            let n = d.i64s(A_CONVOLUTION_PRE_PADDINGS)?.len();
+        Kind::CUDNN_BACKEND_POINTWISE_DESCRIPTOR => need(&[Name::CUDNN_ATTR_POINTWISE_MODE])?,
+        Kind::CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR => {
+            need(&[Name::CUDNN_ATTR_CONVOLUTION_COMP_TYPE, Name::CUDNN_ATTR_CONVOLUTION_CONV_MODE,
+                Name::CUDNN_ATTR_CONVOLUTION_DILATIONS,
+                   Name::CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES, Name::CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS])?;
+            let n = d.i64s(Name::CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS)?.len();
             g_conv(d, n + 2)?;
         }
-        D_REDUCTION => need(&[A_REDUCTION_OPERATOR])?,
-        D_OP_CONV_FWD | D_OP_CONV_BWD_DATA | D_OP_CONV_BWD_FILTER | D_OP_POINTWISE | D_OP_MATMUL | D_OP_REDUCTION
-        | D_OP_NORM_FWD | D_OP_NORM_BWD => {
+        Kind::CUDNN_BACKEND_REDUCTION_DESCRIPTOR => need(&[Name::CUDNN_ATTR_REDUCTION_OPERATOR])?,
+        Kind::CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR | Kind::CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_DATA_DESCRIPTOR | Kind::CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_FILTER_DESCRIPTOR | Kind::CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR | Kind::CUDNN_BACKEND_OPERATION_MATMUL_DESCRIPTOR | Kind::CUDNN_BACKEND_OPERATION_REDUCTION_DESCRIPTOR
+        | Kind::CUDNN_BACKEND_OPERATION_NORM_FORWARD_DESCRIPTOR | Kind::CUDNN_BACKEND_OPERATION_NORM_BACKWARD_DESCRIPTOR => {
             // an operation the engine cannot run is still a valid one: heuristics then return no engine for its graph
             match op_of(d) {
-                Err(CUDNN_STATUS_NOT_SUPPORTED) | Ok(_) => {}
+                Err(cudnnError_t::NOT_SUPPORTED) | Ok(_) => {}
                 Err(e) => return Err(e),
             }
         }
-        D_OPERATIONGRAPH => {
-            need(&[A_OPERATIONGRAPH_HANDLE])?;
-            if d.descs(A_OPERATIONGRAPH_OPS)?.is_empty() {
-                return Err(fail("an operation graph without operations", CUDNN_STATUS_BAD_PARAM));
+        Kind::CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR => {
+            need(&[Name::CUDNN_ATTR_OPERATIONGRAPH_HANDLE])?;
+            if d.descs(Name::CUDNN_ATTR_OPERATIONGRAPH_OPS)?.is_empty() {
+                return Err(fail("an operation graph without operations", cudnnError_t::BAD_PARAM));
             }
         }
-        D_ENGINEHEUR => {
-            need(&[A_ENGINEHEUR_MODE])?;
-            d.desc(A_ENGINEHEUR_OPERATION_GRAPH, D_OPERATIONGRAPH)?;
+        Kind::CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR => {
+            need(&[Name::CUDNN_ATTR_ENGINEHEUR_MODE])?;
+            d.desc(Name::CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH, Kind::CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR)?;
         }
-        D_ENGINE => {
-            d.desc(A_ENGINE_OPERATION_GRAPH, D_OPERATIONGRAPH)?;
-            let ix = d.i64(A_ENGINE_GLOBAL_INDEX)?;
+        Kind::CUDNN_BACKEND_ENGINE_DESCRIPTOR => {
+            d.desc(Name::CUDNN_ATTR_ENGINE_OPERATION_GRAPH, Kind::CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR)?;
+            let ix = d.i64(Name::CUDNN_ATTR_ENGINE_GLOBAL_INDEX)?;
             if ix != 0 {
-                return Err(fail(format!("engine {ix}: there is one engine (0)"), CUDNN_STATUS_NOT_SUPPORTED));
+                return Err(fail(format!("engine {ix}: there is one engine (0)"), cudnnError_t::NOT_SUPPORTED));
             }
         }
-        D_ENGINECFG => {
+        Kind::CUDNN_BACKEND_ENGINECFG_DESCRIPTOR => {
             engine_graph(d)?;
         }
-        D_EXECUTION_PLAN => {
-            need(&[A_EXECUTION_PLAN_HANDLE])?;
-            plan(engine_graph(d.desc(A_EXECUTION_PLAN_ENGINE_CONFIG, D_ENGINECFG)?)?)?;
+        Kind::CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR => {
+            need(&[Name::CUDNN_ATTR_EXECUTION_PLAN_HANDLE])?;
+            plan(engine_graph(d.desc(Name::CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG,
+                Kind::CUDNN_BACKEND_ENGINECFG_DESCRIPTOR)?)?)?;
         }
-        D_VARIANT_PACK => {
-            if d.i64s(A_VARIANT_PACK_UNIQUE_IDS)?.len() != d.ptrs(A_VARIANT_PACK_DATA_POINTERS)?.len() {
-                return Err(fail("variant pack: unique ids and data pointers of different counts", CUDNN_STATUS_BAD_PARAM));
+        Kind::CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR => {
+            if d.i64s(Name::CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS)?.len() != d.ptrs(Name::CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS)?.len() {
+                return Err(fail("variant pack: unique ids and data pointers of different counts", cudnnError_t::BAD_PARAM));
             }
-            if d.has(A_VARIANT_PACK_WORKSPACE) {
-                d.ptrs(A_VARIANT_PACK_WORKSPACE)?;
+            if d.has(Name::CUDNN_ATTR_VARIANT_PACK_WORKSPACE) {
+                d.ptrs(Name::CUDNN_ATTR_VARIANT_PACK_WORKSPACE)?;
             }
         }
         _ => {}
@@ -1537,95 +1438,105 @@ fn finalize(d: &Desc) -> R {
     Ok(())
 }
 
-unsafe fn exec_plan(h: *mut Handle, plan_d: cudnnBackendDescriptor_t, vp: cudnnBackendDescriptor_t) -> Result<(Plan, &'static Desc), cudnnStatus_t> {
+unsafe fn exec_plan(h: cudnnHandle_t, plan_d: cudnnBackendDescriptor_t, vp: cudnnBackendDescriptor_t) -> Result<(Plan, &'static Desc), cudnnError_t> {
     handle(h)?;
     let (pd, vd) = (desc(plan_d)?, desc(vp)?);
-    if pd.kind != D_EXECUTION_PLAN || vd.kind != D_VARIANT_PACK || !pd.done || !vd.done {
-        return Err(fail("Execute: a finalized execution plan and variant pack expected", CUDNN_STATUS_BAD_PARAM));
+    if pd.kind != Kind::CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR || vd.kind != Kind::CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR || !pd.done || !vd.done {
+        return Err(fail("Execute: a finalized execution plan and variant pack expected", cudnnError_t::BAD_PARAM));
     }
-    Ok((plan(engine_graph(pd.desc(A_EXECUTION_PLAN_ENGINE_CONFIG, D_ENGINECFG)?)?)?, vd))
+    Ok((plan(engine_graph(pd.desc(Name::CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG,
+        Kind::CUDNN_BACKEND_ENGINECFG_DESCRIPTOR)?)?)?, vd))
 }
 
-entry! {
-    fn cudnnBackendCreateDescriptor(kind: c_int, d: *mut cudnnBackendDescriptor_t) {
-        if !(0..=D_LAST).contains(&kind) {
-            return Err(fail(format!("backend descriptor type {kind}"), CUDNN_STATUS_BAD_PARAM));
-        }
-        create(d, Desc::new(kind))
+pub(crate) unsafe fn backend_create_descriptor(kind: cudnnBackendDescriptorType_t, d: &mut cudnnBackendDescriptor_t) -> R {
+    if kind.0 > D_LAST {
+        return Err(fail(format!("backend descriptor type {}", kind.0), cudnnError_t::BAD_PARAM));
     }
-    fn cudnnBackendDestroyDescriptor(d: cudnnBackendDescriptor_t) {
-        destroy(d)
+    new_desc(d, Desc::new(kind))
+}
+
+pub(crate) unsafe fn backend_destroy_descriptor(d: cudnnBackendDescriptor_t) -> R {
+    drop_desc::<Desc, _>(d)
+}
+
+pub(crate) unsafe fn backend_initialize(d: cudnnBackendDescriptor_t) -> R {
+    let d = desc(d)?;
+    *d = Desc::new(d.kind);
+    Ok(())
+}
+
+pub(crate) unsafe fn backend_finalize(d: cudnnBackendDescriptor_t) -> R {
+    let d = desc(d)?;
+    if d.done {
+        return Err(fail("a backend descriptor finalized twice", cudnnError_t::BAD_PARAM));
     }
-    fn cudnnBackendInitialize(d: cudnnBackendDescriptor_t) {
-        let d = desc(d)?;
-        *d = Desc::new(d.kind);
-        Ok(())
+    finalize(d)?;
+    d.done = true;
+    Ok(())
+}
+
+pub(crate) unsafe fn backend_set_attribute(d: cudnnBackendDescriptor_t, name: cudnnBackendAttributeName_t, ty: cudnnBackendAttributeType_t, count: i64, elems: *const c_void) -> R {
+    let d = desc(d)?;
+    if d.done {
+        return Err(fail("SetAttribute on a finalized backend descriptor", cudnnError_t::BAD_PARAM));
     }
-    fn cudnnBackendFinalize(d: cudnnBackendDescriptor_t) {
-        let d = desc(d)?;
-        if d.done {
-            return Err(fail("a backend descriptor finalized twice", CUDNN_STATUS_BAD_PARAM));
-        }
-        finalize(d)?;
-        d.done = true;
-        Ok(())
+    let es = elem_size(ty).ok_or_else(|| fail(format!("attribute type {}", ty.0), cudnnError_t::BAD_PARAM))?;
+    if count < 0 || (count > 0 && elems.is_null()) {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnBackendSetAttribute(d: cudnnBackendDescriptor_t, name: c_int, ty: c_int, count: i64, elems: *const c_void) {
-        let d = desc(d)?;
-        if d.done {
-            return Err(fail("SetAttribute on a finalized backend descriptor", CUDNN_STATUS_BAD_PARAM));
-        }
-        let es = elem_size(ty).ok_or_else(|| fail(format!("attribute type {ty}"), CUDNN_STATUS_BAD_PARAM))?;
-        if count < 0 || (count > 0 && elems.is_null()) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let n = count as usize;
-        let a = if ty == T_BACKEND_DESCRIPTOR {
-            Attr::Descs(copy_descs(n, elems)?)
-        } else {
-            let data = if n == 0 { Vec::new() } else { std::slice::from_raw_parts(elems as *const u8, n * es).to_vec() };
-            Attr::Raw { ty, n, data }
-        };
-        d.attrs.insert(name, a);
-        Ok(())
+    let n = count as usize;
+    let a = if ty == Type::CUDNN_TYPE_BACKEND_DESCRIPTOR {
+        Attr::Descs(copy_descs(n, elems)?)
+    } else {
+        let data = if n == 0 { Vec::new() } else { std::slice::from_raw_parts(elems as *const u8, n * es).to_vec() };
+        Attr::Raw { ty, n, data }
+    };
+    d.attrs.insert(name, a);
+    Ok(())
+}
+
+pub(crate) unsafe fn backend_get_attribute(d: cudnnBackendDescriptor_t, name: cudnnBackendAttributeName_t, ty: cudnnBackendAttributeType_t, req: i64, count: *mut i64, elems: *mut c_void) -> R {
+    let d = desc(d)?;
+    if count.is_null() && elems.is_null() {
+        return Err(cudnnError_t::BAD_PARAM_NULL_POINTER);
     }
-    fn cudnnBackendGetAttribute(d: cudnnBackendDescriptor_t, name: c_int, ty: c_int, req: i64, count: *mut i64, elems: *mut c_void) {
-        let d = desc(d)?;
-        if count.is_null() && elems.is_null() {
-            return Err(CUDNN_STATUS_BAD_PARAM_NULL_POINTER);
-        }
-        if let Some(a) = d.attrs.get(&name) {
-            return give(a, ty, req, count, elems);
-        }
-        match derived(d, name, ty) {
-            Some(a) => give(&a, ty, req, count, elems),
-            None => {
-                // an attribute that was not set: no elements
-                if !count.is_null() {
-                    *count = 0;
-                }
-                Ok(())
+    if let Some(a) = d.attrs.get(&name) {
+        return give(a, ty, req, count, elems);
+    }
+    match derived(d, name, ty) {
+        Some(a) => give(&a, ty, req, count, elems),
+        None => {
+            // an attribute that was not set: no elements
+            if !count.is_null() {
+                *count = 0;
             }
+            Ok(())
         }
     }
-    fn cudnnGetExecutionPlanWorkspaceSize(h: *mut Handle, plan_d: cudnnBackendDescriptor_t, _vp: cudnnBackendDescriptor_t, size: *mut usize) {
+}
+undeclared! {
+    fn cudnnGetExecutionPlanWorkspaceSize(h: cudnnHandle_t, plan_d: cudnnBackendDescriptor_t, _vp: cudnnBackendDescriptor_t, size: *mut usize) {
         handle(h)?;
         let p = desc(plan_d)?;
-        if p.kind != D_EXECUTION_PLAN {
-            return Err(CUDNN_STATUS_BAD_PARAM);
+        if p.kind != Kind::CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR {
+            return Err(cudnnError_t::BAD_PARAM);
         }
-        out(size, 0)
+        *size.as_mut().ok_or(cudnnError_t::BAD_PARAM)? = 0;
+        Ok(())
     }
-    fn cudnnBackendExecute(h: *mut Handle, plan_d: cudnnBackendDescriptor_t, vp: cudnnBackendDescriptor_t) {
-        let (p, vd) = exec_plan(h, plan_d, vp)?;
-        execute(&p, vd)
-    }
-    fn cudnnBackendPopulateCudaGraph(h: *mut Handle, plan_d: cudnnBackendDescriptor_t, vp: cudnnBackendDescriptor_t, _graph: *mut c_void) {
-        exec_plan(h, plan_d, vp)?;
-        Err(fail("cudnnBackendPopulateCudaGraph: library calls are not captured into graphs", CUDNN_STATUS_NOT_SUPPORTED))
-    }
-    fn cudnnBackendUpdateCudaGraph(h: *mut Handle, plan_d: cudnnBackendDescriptor_t, vp: cudnnBackendDescriptor_t, _graph: *mut c_void) {
-        exec_plan(h, plan_d, vp)?;
-        Err(fail("cudnnBackendUpdateCudaGraph: library calls are not captured into graphs", CUDNN_STATUS_NOT_SUPPORTED))
-    }
+}
+
+pub(crate) unsafe fn backend_execute(h: cudnnHandle_t, plan_d: cudnnBackendDescriptor_t, vp: cudnnBackendDescriptor_t) -> R {
+    let (p, vd) = exec_plan(h, plan_d, vp)?;
+    execute(&p, vd)
+}
+
+pub(crate) unsafe fn backend_populate_cuda_graph(h: cudnnHandle_t, plan_d: cudnnBackendDescriptor_t, vp: cudnnBackendDescriptor_t, _graph: cudaGraph_t) -> R {
+    exec_plan(h, plan_d, vp)?;
+    Err(fail("cudnnBackendPopulateCudaGraph: library calls are not captured into graphs", cudnnError_t::NOT_SUPPORTED))
+}
+
+pub(crate) unsafe fn backend_update_cuda_graph(h: cudnnHandle_t, plan_d: cudnnBackendDescriptor_t, vp: cudnnBackendDescriptor_t, _graph: cudaGraph_t) -> R {
+    exec_plan(h, plan_d, vp)?;
+    Err(fail("cudnnBackendUpdateCudaGraph: library calls are not captured into graphs", cudnnError_t::NOT_SUPPORTED))
 }

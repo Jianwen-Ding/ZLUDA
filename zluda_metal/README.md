@@ -745,7 +745,12 @@ cuDNN's legacy descriptor API (through a `libcudnn.so.9` link; signatures and en
 bindings), on cuBLAS's GEMMs and its own kernels (MLIR, `dnn/gen_kernels.py` on `mlir/mlirgen.py`, `dnn/build.sh`,
 checked-in `dnn/zluda_dnn.agx.o`). Float, double and half tensors (half computed in float), any strides (up to 8
 dimensions for the pointwise ops and reductions), broadcasting where cuDNN allows it, and `alpha` / `beta` blending throughout (the output is not read
-when `beta` is 0):
+when `beta` is 0). Every cuDNN 9 entry point is declared by `cuda_macros::cudnn9_function_declarations!`
+(`cuda_types::cudnn9`'s types; `cudnnGetVersion` / `cudnnGetProperty` report 9.10.0, the libcudnn.so.9 this stands in
+for); the ones not implemented (CTC loss, multi-head attention, fused ops, sequence data, spatial transformers,
+tensor transforms, the normalization API and others) answer `CUDNN_STATUS_NOT_SUPPORTED`. cuDNN 8's sub-library
+version checks, `cudnnSubquadraticOpsVersionCheck` and `cudnnGetExecutionPlanWorkspaceSize`, which `cuda_types::cudnn9`
+does not declare, are exported alongside:
 
 * Convolution forward, backward data, backward filter and backward bias, 1 to 3 spatial dimensions, with padding, strides,
   dilation, groups, convolution or cross-correlation, NCHW / NHWC or any strides: im2col into column chunks of at

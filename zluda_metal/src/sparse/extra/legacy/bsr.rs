@@ -11,11 +11,6 @@
 
 use super::*;
 
-const DIR_ROW: c_int = 0;
-const DIR_COL: c_int = 1;
-const FILL_LOWER: c_int = 0;
-const DIAG_UNIT: c_int = 1;
-
 /// a BSR structure on the host (indices without the base)
 struct Bsr {
     mb: usize,
@@ -60,21 +55,21 @@ impl Bsr {
     }
 }
 
-fn dir_ok(dir: c_int) -> R {
-    if matches!(dir, DIR_ROW | DIR_COL) { Ok(()) } else { Err(CUSPARSE_STATUS_INVALID_VALUE) }
+fn dir_ok(dir: cusparseDirection_t) -> R {
+    if matches!(dir, DIR_ROW | DIR_COL) { Ok(()) } else { Err(cusparseError_t::INVALID_VALUE) }
 }
 
 /// a BSR structure from device memory (block rows mb, block columns checked against nb)
-unsafe fn bsr(dir: c_int, mb: c_int, nb: c_int, rp: u64, ci: u64, rbd: c_int, cbd: c_int, base: i32)
-              -> Result<Bsr, cusparseStatus_t> {
+unsafe fn bsr(dir: cusparseDirection_t, mb: c_int, nb: c_int, rp: u64, ci: u64, rbd: c_int, cbd: c_int, base: i32)
+              -> Result<Bsr, cusparseError_t> {
     dir_ok(dir)?;
     if mb < 0 || nb < 0 || rbd < 1 || cbd < 1 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let nnzb = if mb == 0 { 0 } else { ri(rp + 4 * mb as u64, 1)?[0] - base };
     let (ptr, ind) = csr(rp, ci, mb, nnzb.max(0), base)?;
     if ind.iter().any(|&j| j < 0 || j >= nb) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     Ok(Bsr { mb: mb as usize, nb: nb as usize, rbd: rbd as usize, cbd: cbd as usize, ptr, ind, row_major: dir == DIR_ROW })
 }
@@ -121,12 +116,13 @@ fn with_base(v: &[usize], base: i32) -> Vec<i32> {
 // ------------------------------------------------------------------------------------------------ conversions
 
 /// csr2gebsr's Nnz step: the block row offsets and the total
-unsafe fn csr2gebsr_nnz(h: cusparseHandle_t, dir: c_int, m: c_int, n: c_int, da: *const MatDescr, rpa: u64, cia: u64,
-                        dc: *const MatDescr, rpc: u64, rbd: c_int, cbd: c_int, total: *mut c_int) -> R {
+unsafe fn csr2gebsr_nnz(h: cusparseHandle_t, dir: cusparseDirection_t, m: c_int, n: c_int, da: cusparseMatDescr_t,
+                        rpa: u64, cia: u64, dc: cusparseMatDescr_t, rpc: u64, rbd: c_int, cbd: c_int, total: *mut c_int)
+    -> R {
     let hd = handle(h)?;
     dir_ok(dir)?;
     if m < 0 || n < 0 || rbd < 1 || cbd < 1 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (ba, bc) = (base_of(da)?, base_of(dc)?);
     let nnz = if m == 0 { 0 } else { ri(rpa + 4 * m as u64, 1)?[0] - ba };
@@ -136,12 +132,13 @@ unsafe fn csr2gebsr_nnz(h: cusparseHandle_t, dir: c_int, m: c_int, n: c_int, da:
     out_int(hd, total, *ptr.last().unwrap() as c_int)
 }
 
-unsafe fn csr2gebsr(h: cusparseHandle_t, vt: VT, dir: c_int, m: c_int, n: c_int, da: *const MatDescr, va: u64, rpa: u64,
-                    cia: u64, dc: *const MatDescr, vc: u64, rpc: u64, cic: u64, rbd: c_int, cbd: c_int) -> R {
+unsafe fn csr2gebsr(h: cusparseHandle_t, vt: VT, dir: cusparseDirection_t, m: c_int, n: c_int, da: cusparseMatDescr_t,
+                    va: u64, rpa: u64, cia: u64, dc: cusparseMatDescr_t, vc: u64, rpc: u64, cic: u64, rbd: c_int,
+                    cbd: c_int) -> R {
     handle(h)?;
     dir_ok(dir)?;
     if m < 0 || n < 0 || rbd < 1 || cbd < 1 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (ba, bc) = (base_of(da)?, base_of(dc)?);
     let nnz = if m == 0 { 0 } else { ri(rpa + 4 * m as u64, 1)?[0] - ba };
@@ -157,9 +154,9 @@ unsafe fn csr2gebsr(h: cusparseHandle_t, vt: VT, dir: c_int, m: c_int, n: c_int,
 }
 
 /// gebsr2csr: every value of every block an entry; values only when vt is given
-unsafe fn gebsr2csr(h: cusparseHandle_t, vt: Option<VT>, dir: c_int, mb: c_int, nb: c_int, da: *const MatDescr,
-                    va: u64, rpa: u64, cia: u64, rbd: c_int, cbd: c_int, dc: *const MatDescr, vc: u64, rpc: u64,
-                    cic: u64) -> R {
+unsafe fn gebsr2csr(h: cusparseHandle_t, vt: Option<VT>, dir: cusparseDirection_t, mb: c_int, nb: c_int,
+                    da: cusparseMatDescr_t, va: u64, rpa: u64, cia: u64, rbd: c_int, cbd: c_int, dc: cusparseMatDescr_t,
+                    vc: u64, rpc: u64, cic: u64) -> R {
     handle(h)?;
     let (ba, bc) = (base_of(da)?, base_of(dc)?);
     let b = bsr(dir, mb, nb, rpa, cia, rbd, cbd, ba)?;
@@ -175,14 +172,16 @@ unsafe fn gebsr2csr(h: cusparseHandle_t, vt: Option<VT>, dir: c_int, mb: c_int, 
 
 /// gebsr2gebsc: the block structure by block columns (the blocks themselves copied unchanged)
 unsafe fn gebsr2gebsc(h: cusparseHandle_t, vt: VT, mb: c_int, nb: c_int, nnzb: c_int, va: u64, rpa: u64, cia: u64,
-                      rbd: c_int, cbd: c_int, vc: u64, rowc: u64, ptrc: u64, copy: c_int, base: c_int) -> R {
+                      rbd: c_int, cbd: c_int, vc: u64, rowc: u64, ptrc: u64, copy: cusparseAction_t,
+                      base: cusparseIndexBase_t) -> R {
     handle(h)?;
-    if !matches!(copy, 0 | 1) || !matches!(base, 0 | 1) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    if copy.0 > 1 || base.0 > 1 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
+    let base = base.0 as i32;
     let b = bsr(DIR_ROW, mb, nb, rpa, cia, rbd, cbd, base)?;
     if b.nnzb() != nnzb as usize {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let mut cnt = vec![0usize; b.nb + 1];
     for &j in &b.ind {
@@ -204,7 +203,7 @@ unsafe fn gebsr2gebsc(h: cusparseHandle_t, vt: VT, mb: c_int, nb: c_int, nnzb: c
     }
     wi(ptrc, &with_base(&cnt, base))?;
     wi(rowc, &rows)?;
-    if copy == 1 {
+    if copy == cusparseAction_t::CUSPARSE_ACTION_NUMERIC {
         let bs = b.rbd * b.cbd;
         let v = rv(vt, va, b.nnzb() * bs)?;
         let out: Vec<Cx> = src.iter().flat_map(|&k| v[k * bs..(k + 1) * bs].iter().copied()).collect();
@@ -214,14 +213,14 @@ unsafe fn gebsr2gebsc(h: cusparseHandle_t, vt: VT, mb: c_int, nb: c_int, nnzb: c
 }
 
 /// gebsr2gebsr's Nnz step: C's block structure covers every block of A's (as element patterns)
-unsafe fn gebsr2gebsr_nnz(h: cusparseHandle_t, dir: c_int, mb: c_int, nb: c_int, nnzb: c_int, da: *const MatDescr,
-                          rpa: u64, cia: u64, rbda: c_int, cbda: c_int, dc: *const MatDescr, rpc: u64, rbdc: c_int,
-                          cbdc: c_int, total: *mut c_int) -> R {
+unsafe fn gebsr2gebsr_nnz(h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nb: c_int, nnzb: c_int,
+                          da: cusparseMatDescr_t, rpa: u64, cia: u64, rbda: c_int, cbda: c_int, dc: cusparseMatDescr_t,
+                          rpc: u64, rbdc: c_int, cbdc: c_int, total: *mut c_int) -> R {
     let hd = handle(h)?;
     let (ba, bc) = (base_of(da)?, base_of(dc)?);
     let a = bsr(dir, mb, nb, rpa, cia, rbda, cbda, ba)?;
     if a.nnzb() != nnzb as usize || rbdc < 1 || cbdc < 1 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (ep, ei, _) = a.elems();
     let (ptr, _) = blocks_of(a.mb * a.rbd, &ep, &ei, rbdc as usize, cbdc as usize);
@@ -229,14 +228,14 @@ unsafe fn gebsr2gebsr_nnz(h: cusparseHandle_t, dir: c_int, mb: c_int, nb: c_int,
     out_int(hd, total, *ptr.last().unwrap() as c_int)
 }
 
-unsafe fn gebsr2gebsr(h: cusparseHandle_t, vt: VT, dir: c_int, mb: c_int, nb: c_int, nnzb: c_int, da: *const MatDescr,
-                      va: u64, rpa: u64, cia: u64, rbda: c_int, cbda: c_int, dc: *const MatDescr, vc: u64, rpc: u64,
-                      cic: u64, rbdc: c_int, cbdc: c_int) -> R {
+unsafe fn gebsr2gebsr(h: cusparseHandle_t, vt: VT, dir: cusparseDirection_t, mb: c_int, nb: c_int, nnzb: c_int,
+                      da: cusparseMatDescr_t, va: u64, rpa: u64, cia: u64, rbda: c_int, cbda: c_int,
+                      dc: cusparseMatDescr_t, vc: u64, rpc: u64, cic: u64, rbdc: c_int, cbdc: c_int) -> R {
     handle(h)?;
     let (ba, bc) = (base_of(da)?, base_of(dc)?);
     let a = bsr(dir, mb, nb, rpa, cia, rbda, cbda, ba)?;
     if a.nnzb() != nnzb as usize || rbdc < 1 || cbdc < 1 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (ep, ei, map) = a.elems();
     let v = rv(vt, va, a.nnzb() * a.rbd * a.cbd)?;
@@ -255,7 +254,7 @@ unsafe fn gebsr2gebsr(h: cusparseHandle_t, vt: VT, dir: c_int, mb: c_int, nb: c_
 
 /// y := alpha op(A) x + beta y over the element view, for the block rows in `rows` (all when None); op(A)'s
 /// result rows are A's rows (N) or columns (T, C)
-fn mv(b: &Bsr, v: &[Cx], op: c_int, rows: Option<&[(usize, usize, usize)]>, alpha: Cx, x: &[Cx], beta: Cx,
+fn mv(b: &Bsr, v: &[Cx], op: cusparseOperation_t, rows: Option<&[(usize, usize, usize)]>, alpha: Cx, x: &[Cx], beta: Cx,
       y: &mut [Cx]) {
     let scaled = |y: &mut [Cx]| {
         for t in y.iter_mut() {
@@ -303,16 +302,16 @@ fn mv(b: &Bsr, v: &[Cx], op: c_int, rows: Option<&[(usize, usize, usize)]>, alph
     }
 }
 
-unsafe fn bsrmv(h: cusparseHandle_t, vt: VT, dir: c_int, op: c_int, mb: c_int, nb: c_int, nnzb: c_int,
-                alpha: *const c_void, da: *const MatDescr, va: u64, rp: u64, ci: u64, bd: c_int, x: u64,
+unsafe fn bsrmv(h: cusparseHandle_t, vt: VT, dir: cusparseDirection_t, op: cusparseOperation_t, mb: c_int, nb: c_int,
+                nnzb: c_int, alpha: *const c_void, da: cusparseMatDescr_t, va: u64, rp: u64, ci: u64, bd: c_int, x: u64,
                 beta: *const c_void, y: u64) -> R {
     let hd = handle(h)?;
-    if !matches!(op, 0..=2) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    if op.0 > 2 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let b = bsr(dir, mb, nb, rp, ci, bd, bd, base_of(da)?)?;
     if b.nnzb() != nnzb as usize {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar_v(hd, alpha, vt)?, scalar_v(hd, beta, vt)?);
     let (al, be) = (Cx(al.0, al.1), Cx(be.0, be.1));
@@ -326,30 +325,30 @@ unsafe fn bsrmv(h: cusparseHandle_t, vt: VT, dir: c_int, op: c_int, mb: c_int, n
 
 /// bsrxmv: bsrmv over the masked block rows only (block row i's blocks from rowptr(i) to endptr(i)); the other
 /// rows of y are kept
-unsafe fn bsrxmv(h: cusparseHandle_t, vt: VT, dir: c_int, op: c_int, nmask: c_int, mb: c_int, nb: c_int, nnzb: c_int,
-                 alpha: *const c_void, da: *const MatDescr, va: u64, mask: u64, rp: u64, ep: u64, ci: u64, bd: c_int,
-                 x: u64, beta: *const c_void, y: u64) -> R {
+unsafe fn bsrxmv(h: cusparseHandle_t, vt: VT, dir: cusparseDirection_t, op: cusparseOperation_t, nmask: c_int,
+                 mb: c_int, nb: c_int, nnzb: c_int, alpha: *const c_void, da: cusparseMatDescr_t, va: u64, mask: u64,
+                 rp: u64, ep: u64, ci: u64, bd: c_int, x: u64, beta: *const c_void, y: u64) -> R {
     let hd = handle(h)?;
     dir_ok(dir)?;
     if op != OP_N || nmask < 0 || nmask > mb || mb < 0 || nb < 0 || nnzb < 0 || bd < 1 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let base = base_of(da)?;
     let ms = ri(mask, nmask as usize)?;
     let (st_, en) = (ri(rp, mb as usize)?, ri(ep, mb as usize)?);
     let ind: Vec<i32> = ri(ci, nnzb as usize)?.iter().map(|&j| j - base).collect();
     if ind.iter().any(|&j| j < 0 || j >= nb) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let mut rows = Vec::with_capacity(ms.len());
     for &i in &ms {
         let i = (i - base) as usize;
         if i >= mb as usize {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
         let (s, e) = ((st_[i] - base) as usize, (en[i] - base) as usize);
         if s > e || e > nnzb as usize {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
         rows.push((i, s, e));
     }
@@ -365,21 +364,21 @@ unsafe fn bsrxmv(h: cusparseHandle_t, vt: VT, dir: c_int, op: c_int, nmask: c_in
 }
 
 /// bsrmm: C := alpha op(A) op(B) + beta C, A mb x kb blocks, C (rows of op(A)) x n, B (or B^T) (columns of op(A)) x n
-unsafe fn bsrmm(h: cusparseHandle_t, vt: VT, dir: c_int, ta: c_int, tb: c_int, mb: c_int, n: c_int, kb: c_int,
-                nnzb: c_int, alpha: *const c_void, da: *const MatDescr, va: u64, rp: u64, ci: u64, bs: c_int, bm: u64,
-                ldb: c_int, beta: *const c_void, cm: u64, ldc: c_int) -> R {
+unsafe fn bsrmm(h: cusparseHandle_t, vt: VT, dir: cusparseDirection_t, ta: cusparseOperation_t, tb: cusparseOperation_t,
+                mb: c_int, n: c_int, kb: c_int, nnzb: c_int, alpha: *const c_void, da: cusparseMatDescr_t, va: u64,
+                rp: u64, ci: u64, bs: c_int, bm: u64, ldb: c_int, beta: *const c_void, cm: u64, ldc: c_int) -> R {
     let hd = handle(h)?;
-    if !matches!(ta, 0..=2) || !matches!(tb, 0..=2) || n < 0 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    if ta.0 > 2 || tb.0 > 2 || n < 0 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let b = bsr(dir, mb, kb, rp, ci, bs, bs, base_of(da)?)?;
     if b.nnzb() != nnzb as usize {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (rows, inner) = if ta == OP_N { (b.mb * b.rbd, b.nb * b.cbd) } else { (b.nb * b.cbd, b.mb * b.rbd) };
     let (nu, ldb, ldc) = (n as usize, ldb as usize, ldc as usize);
     if ldc < rows.max(1) || (tb == OP_N && ldb < inner.max(1)) || (tb != OP_N && ldb < nu.max(1)) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar_v(hd, alpha, vt)?, scalar_v(hd, beta, vt)?);
     let (al, be) = (Cx(al.0, al.1), Cx(be.0, be.1));
@@ -459,7 +458,8 @@ unsafe fn bsrmm(h: cusparseHandle_t, vt: VT, dir: c_int, ta: c_int, tb: c_int, m
 
 /// x := op(T)^-1 x for the element CSR matrix's lower or upper triangle (unit: diagonal taken as 1); the first row
 /// whose diagonal is zero or missing (non-unit), that row then left undivided
-fn trsv(ptr: &[usize], ind: &[i32], v: &[Cx], lower: bool, unit: bool, op: c_int, x: &mut [Cx]) -> Option<usize> {
+fn trsv(ptr: &[usize], ind: &[i32], v: &[Cx], lower: bool, unit: bool, op: cusparseOperation_t, x: &mut [Cx])
+    -> Option<usize> {
     let n = ptr.len() - 1;
     let mut bad = None;
     let mut diag = vec![None; n];
@@ -514,14 +514,14 @@ fn trsv(ptr: &[usize], ind: &[i32], v: &[Cx], lower: bool, unit: bool, op: c_int
 }
 
 /// analysis of bsrsv2 / bsrsm2 / bsrilu02 / bsric02: the first block row without its diagonal block
-unsafe fn bsr_analysis(h: cusparseHandle_t, dir: c_int, mb: c_int, nnzb: c_int, da: *const MatDescr, rp: u64, ci: u64,
-                       bd: c_int, info: FactInfo_t) -> R {
+unsafe fn bsr_analysis(h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nnzb: c_int, da: cusparseMatDescr_t,
+                       rp: u64, ci: u64, bd: c_int, info: *mut impl Opaque<Data = FactInfo>) -> R {
     handle(h)?;
-    let inf = info.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    let inf = d(info)?;
     let base = base_of(da)?;
     let b = bsr(dir, mb, mb, rp, ci, bd, bd, base)?;
     if b.nnzb() != nnzb as usize {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     inf.pos = (0..b.mb)
         .find(|&i| !b.ind[b.ptr[i]..b.ptr[i + 1]].contains(&(i as i32)))
@@ -530,24 +530,26 @@ unsafe fn bsr_analysis(h: cusparseHandle_t, dir: c_int, mb: c_int, nnzb: c_int, 
 }
 
 /// X := alpha op(A)^-1 B for nrhs columns (B, X n x nrhs with ld, or their transposes with txy)
-unsafe fn bsrsm(h: cusparseHandle_t, vt: VT, dir: c_int, ta: c_int, txy: c_int, mb: c_int, nrhs: c_int, nnzb: c_int,
-                alpha: *const c_void, da: *const MatDescr, va: u64, rp: u64, ci: u64, bd: c_int, info: FactInfo_t,
+unsafe fn bsrsm(h: cusparseHandle_t, vt: VT, dir: cusparseDirection_t, ta: cusparseOperation_t,
+                txy: cusparseOperation_t, mb: c_int, nrhs: c_int, nnzb: c_int, alpha: *const c_void,
+                da: cusparseMatDescr_t, va: u64, rp: u64, ci: u64, bd: c_int, info: *mut impl Opaque<Data = FactInfo>,
                 bm: u64, ldb: c_int, xm: u64, ldx: c_int) -> R {
     let hd = handle(h)?;
-    let inf = info.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
-    let dsc = da.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
-    if !matches!(ta, 0..=2) || !matches!(txy, 0..=2) || nrhs < 0 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+    let inf = d(info)?;
+    let dsc = legacy(da).ok_or(cusparseError_t::INVALID_VALUE)?;
+    let base = dsc.base.0 as i32;
+    if ta.0 > 2 || txy.0 > 2 || nrhs < 0 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    let b = bsr(dir, mb, mb, rp, ci, bd, bd, dsc.base)?;
+    let b = bsr(dir, mb, mb, rp, ci, bd, bd, base)?;
     if b.nnzb() != nnzb as usize {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let n = b.mb * b.rbd;
     let (k, ldb, ldx) = (nrhs as usize, ldb as usize, ldx as usize);
     let (rows_ld, cols) = if txy == OP_N { (n, k) } else { (k, n) };
     if ldb < rows_ld.max(1) || ldx < rows_ld.max(1) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let al = scalar_v(hd, alpha, vt)?;
     let al = Cx(al.0, al.1);
@@ -559,7 +561,8 @@ unsafe fn bsrsm(h: cusparseHandle_t, vt: VT, dir: c_int, ta: c_int, txy: c_int, 
     }
     let bv = rv(vt, bm, ldb * (cols - 1) + rows_ld)?;
     let mut xv = rv(vt, xm, ldx * (cols - 1) + rows_ld)?;
-    let (lower, unit) = (dsc.fill == FILL_LOWER, dsc.diag == DIAG_UNIT);
+    let (lower, unit) = (dsc.fill == cusparseFillMode_t::CUSPARSE_FILL_MODE_LOWER,
+                         dsc.diag == cusparseDiagType_t::CUSPARSE_DIAG_TYPE_UNIT);
     let mut bad: Option<usize> = None;
     let mut col = vec![Cx::ZERO; n];
     for j in 0..k {
@@ -581,12 +584,13 @@ unsafe fn bsrsm(h: cusparseHandle_t, vt: VT, dir: c_int, ta: c_int, txy: c_int, 
         }
     }
     // (a missing diagonal block is a zero pivot of the solve too, unless the diagonal is unit)
-    inf.pos = bad.map_or(-1, |r| (r / b.rbd) as i32 + dsc.base);
+    inf.pos = bad.map_or(-1, |r| (r / b.rbd) as i32 + base);
     wv(vt, xm, &xv)
 }
 
-unsafe fn bsrsv(h: cusparseHandle_t, vt: VT, dir: c_int, ta: c_int, mb: c_int, nnzb: c_int, alpha: *const c_void,
-                da: *const MatDescr, va: u64, rp: u64, ci: u64, bd: c_int, info: FactInfo_t, f: u64, x: u64) -> R {
+unsafe fn bsrsv(h: cusparseHandle_t, vt: VT, dir: cusparseDirection_t, ta: cusparseOperation_t, mb: c_int, nnzb: c_int,
+                alpha: *const c_void, da: cusparseMatDescr_t, va: u64, rp: u64, ci: u64, bd: c_int,
+                info: *mut impl Opaque<Data = FactInfo>, f: u64, x: u64) -> R {
     let n = mb.max(0) * bd.max(1);
     bsrsm(h, vt, dir, ta, OP_N, mb, 1, nnzb, alpha, da, va, rp, ci, bd, info, f, n.max(1), x, n.max(1))
 }
@@ -594,14 +598,15 @@ unsafe fn bsrsv(h: cusparseHandle_t, vt: VT, dir: c_int, ta: c_int, mb: c_int, n
 // ----------------------------------------------------------------------------------- incomplete factorizations
 
 /// bsrilu02 (ic: bsric02) in place over the element view; the zero pivot's block row
-unsafe fn bsr_fact(h: cusparseHandle_t, vt: VT, dir: c_int, mb: c_int, nnzb: c_int, da: *const MatDescr, va: u64,
-                   rp: u64, ci: u64, bd: c_int, info: FactInfo_t, ic: bool) -> R {
+unsafe fn bsr_fact(h: cusparseHandle_t, vt: VT, dir: cusparseDirection_t, mb: c_int, nnzb: c_int,
+                   da: cusparseMatDescr_t, va: u64, rp: u64, ci: u64, bd: c_int,
+                   info: *mut impl Opaque<Data = FactInfo>, ic: bool) -> R {
     handle(h)?;
-    let inf = info.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    let inf = d(info)?;
     let base = base_of(da)?;
     let b = bsr(dir, mb, mb, rp, ci, bd, bd, base)?;
     if b.nnzb() != nnzb as usize {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (ep, ei, map) = b.elems();
     let mut v = rv(vt, va, b.nnzb() * b.rbd * b.cbd)?;
@@ -616,219 +621,235 @@ unsafe fn bsr_fact(h: cusparseHandle_t, vt: VT, dir: c_int, mb: c_int, nnzb: c_i
 
 // ------------------------------------------------------------------------------------------------ entries
 
-entry! {
-    fn cusparseXcsr2bsrNnz(h: cusparseHandle_t, dir: c_int, m: c_int, n: c_int, da: *const MatDescr, rpa: *const c_int,
-                           cia: *const c_int, bd: c_int, dc: *const MatDescr, rpc: *mut c_int, total: *mut c_int) {
-        csr2gebsr_nnz(h, dir, m, n, da, rpa as u64, cia as u64, dc, rpc as u64, bd, bd, total)
-    }
-    fn cusparseXcsr2gebsrNnz(h: cusparseHandle_t, dir: c_int, m: c_int, n: c_int, da: *const MatDescr,
-                             rpa: *const c_int, cia: *const c_int, dc: *const MatDescr, rpc: *mut c_int, rbd: c_int,
-                             cbd: c_int, total: *mut c_int, _buf: *mut c_void) {
-        csr2gebsr_nnz(h, dir, m, n, da, rpa as u64, cia as u64, dc, rpc as u64, rbd, cbd, total)
-    }
-    fn cusparseXgebsr2csr(h: cusparseHandle_t, dir: c_int, mb: c_int, nb: c_int, da: *const MatDescr,
-                          rpa: *const c_int, cia: *const c_int, rbd: c_int, cbd: c_int, dc: *const MatDescr,
-                          rpc: *mut c_int, cic: *mut c_int) {
-        gebsr2csr(h, None, dir, mb, nb, da, 0, rpa as u64, cia as u64, rbd, cbd, dc, 0, rpc as u64, cic as u64)
-    }
-    fn cusparseXgebsr2gebsrNnz(h: cusparseHandle_t, dir: c_int, mb: c_int, nb: c_int, nnzb: c_int, da: *const MatDescr,
-                               rpa: *const c_int, cia: *const c_int, rbda: c_int, cbda: c_int, dc: *const MatDescr,
-                               rpc: *mut c_int, rbdc: c_int, cbdc: c_int, total: *mut c_int, _buf: *mut c_void) {
-        gebsr2gebsr_nnz(h, dir, mb, nb, nnzb, da, rpa as u64, cia as u64, rbda, cbda, dc, rpc as u64, rbdc, cbdc,
-                        total)
-    }
-    fn cusparseCreateBsrsv2Info(p: *mut FactInfo_t) {
-        info_create(p)
-    }
-    fn cusparseDestroyBsrsv2Info(p: FactInfo_t) {
-        info_destroy(p)
-    }
-    fn cusparseCreateBsrsm2Info(p: *mut FactInfo_t) {
-        info_create(p)
-    }
-    fn cusparseDestroyBsrsm2Info(p: FactInfo_t) {
-        info_destroy(p)
-    }
-    fn cusparseCreateBsrilu02Info(p: *mut FactInfo_t) {
-        info_create(p)
-    }
-    fn cusparseDestroyBsrilu02Info(p: FactInfo_t) {
-        info_destroy(p)
-    }
-    fn cusparseCreateBsric02Info(p: *mut FactInfo_t) {
-        info_create(p)
-    }
-    fn cusparseDestroyBsric02Info(p: FactInfo_t) {
-        info_destroy(p)
-    }
-    fn cusparseXbsrsv2_zeroPivot(h: cusparseHandle_t, info: FactInfo_t, pos: *mut c_int) {
-        zero_pivot(h, info, pos)
-    }
-    fn cusparseXbsrsm2_zeroPivot(h: cusparseHandle_t, info: FactInfo_t, pos: *mut c_int) {
-        zero_pivot(h, info, pos)
-    }
-    fn cusparseXbsrilu02_zeroPivot(h: cusparseHandle_t, info: FactInfo_t, pos: *mut c_int) {
-        zero_pivot(h, info, pos)
-    }
-    fn cusparseXbsric02_zeroPivot(h: cusparseHandle_t, info: FactInfo_t, pos: *mut c_int) {
-        zero_pivot(h, info, pos)
-    }
+pub(crate) unsafe fn xcsr2bsr_nnz(h: cusparseHandle_t, dir: cusparseDirection_t, m: c_int, n: c_int,
+                                  da: cusparseMatDescr_t, rpa: *const c_int, cia: *const c_int, bd: c_int,
+                                  dc: cusparseMatDescr_t, rpc: *mut c_int, total: *mut c_int) -> cusparseStatus_t {
+    csr2gebsr_nnz(h, dir, m, n, da, rpa as u64, cia as u64, dc, rpc as u64, bd, bd, total)
+}
+
+pub(crate) unsafe fn xcsr2gebsr_nnz(h: cusparseHandle_t, dir: cusparseDirection_t, m: c_int, n: c_int,
+                                    da: cusparseMatDescr_t, rpa: *const c_int, cia: *const c_int,
+                                    dc: cusparseMatDescr_t, rpc: *mut c_int, rbd: c_int, cbd: c_int, total: *mut c_int,
+                                    _buf: *mut c_void) -> cusparseStatus_t {
+    csr2gebsr_nnz(h, dir, m, n, da, rpa as u64, cia as u64, dc, rpc as u64, rbd, cbd, total)
+}
+
+pub(crate) unsafe fn xgebsr2csr(h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nb: c_int,
+                                da: cusparseMatDescr_t, rpa: *const c_int, cia: *const c_int, rbd: c_int, cbd: c_int,
+                                dc: cusparseMatDescr_t, rpc: *mut c_int, cic: *mut c_int) -> cusparseStatus_t {
+    gebsr2csr(h, None, dir, mb, nb, da, 0, rpa as u64, cia as u64, rbd, cbd, dc, 0, rpc as u64, cic as u64)
+}
+
+pub(crate) unsafe fn xgebsr2gebsr_nnz(h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nb: c_int, nnzb: c_int,
+                                      da: cusparseMatDescr_t, rpa: *const c_int, cia: *const c_int, rbda: c_int,
+                                      cbda: c_int, dc: cusparseMatDescr_t, rpc: *mut c_int, rbdc: c_int, cbdc: c_int,
+                                      total: *mut c_int, _buf: *mut c_void) -> cusparseStatus_t {
+    gebsr2gebsr_nnz(h, dir, mb, nb, nnzb, da, rpa as u64, cia as u64, rbda, cbda, dc, rpc as u64, rbdc, cbdc,
+                    total)
+}
+
+pub(crate) unsafe fn create_bsrsv2_info(p: &mut bsrsv2Info_t) -> cusparseStatus_t {
+    info_create(p)
+}
+
+pub(crate) unsafe fn destroy_bsrsv2_info(p: bsrsv2Info_t) -> cusparseStatus_t {
+    info_destroy(p)
+}
+
+pub(crate) unsafe fn create_bsrsm2_info(p: &mut bsrsm2Info_t) -> cusparseStatus_t {
+    info_create(p)
+}
+
+pub(crate) unsafe fn destroy_bsrsm2_info(p: bsrsm2Info_t) -> cusparseStatus_t {
+    info_destroy(p)
+}
+
+pub(crate) unsafe fn create_bsrilu02_info(p: &mut bsrilu02Info_t) -> cusparseStatus_t {
+    info_create(p)
+}
+
+pub(crate) unsafe fn destroy_bsrilu02_info(p: bsrilu02Info_t) -> cusparseStatus_t {
+    info_destroy(p)
+}
+
+pub(crate) unsafe fn create_bsric02_info(p: &mut bsric02Info_t) -> cusparseStatus_t {
+    info_create(p)
+}
+
+pub(crate) unsafe fn destroy_bsric02_info(p: bsric02Info_t) -> cusparseStatus_t {
+    info_destroy(p)
+}
+
+pub(crate) unsafe fn xbsrsv2_zero_pivot(h: cusparseHandle_t, info: bsrsv2Info_t, pos: *mut c_int) -> cusparseStatus_t {
+    zero_pivot(h, info, pos)
+}
+
+pub(crate) unsafe fn xbsrsm2_zero_pivot(h: cusparseHandle_t, info: bsrsm2Info_t, pos: *mut c_int) -> cusparseStatus_t {
+    zero_pivot(h, info, pos)
+}
+
+pub(crate) unsafe fn xbsrilu02_zero_pivot(h: cusparseHandle_t, info: bsrilu02Info_t,
+                                          pos: *mut c_int) -> cusparseStatus_t {
+    zero_pivot(h, info, pos)
+}
+
+pub(crate) unsafe fn xbsric02_zero_pivot(h: cusparseHandle_t, info: bsric02Info_t, pos: *mut c_int)
+    -> cusparseStatus_t {
+    zero_pivot(h, info, pos)
 }
 
 sdcz_l! {
-    cusparseScsr2bsr cusparseDcsr2bsr cusparseCcsr2bsr cusparseZcsr2bsr
-        (h: cusparseHandle_t, dir: c_int, m: c_int, n: c_int, da: *const MatDescr, va: *const c_void,
-         rpa: *const c_int, cia: *const c_int, bd: c_int, dc: *const MatDescr, vc: *mut c_void, rpc: *mut c_int,
+    scsr2bsr dcsr2bsr ccsr2bsr zcsr2bsr
+        (h: cusparseHandle_t, dir: cusparseDirection_t, m: c_int, n: c_int, da: cusparseMatDescr_t, va: *const T,
+         rpa: *const c_int, cia: *const c_int, bd: c_int, dc: cusparseMatDescr_t, vc: *mut T, rpc: *mut c_int,
          cic: *mut c_int)
         => csr2gebsr(h, V, dir, m, n, da, va as u64, rpa as u64, cia as u64, dc, vc as u64, rpc as u64, cic as u64,
                      bd, bd);
-    cusparseScsr2gebsr_bufferSize cusparseDcsr2gebsr_bufferSize cusparseCcsr2gebsr_bufferSize
-    cusparseZcsr2gebsr_bufferSize
-        (h: cusparseHandle_t, _dir: c_int, _m: c_int, _n: c_int, _da: *const MatDescr, _va: *const c_void,
+    scsr2gebsr_buffer_size dcsr2gebsr_buffer_size ccsr2gebsr_buffer_size zcsr2gebsr_buffer_size
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _m: c_int, _n: c_int, _da: cusparseMatDescr_t, _va: *const T,
          _rpa: *const c_int, _cia: *const c_int, _rbd: c_int, _cbd: c_int, size: *mut c_int) => buf_size_i(h, size);
-    cusparseScsr2gebsr_bufferSizeExt cusparseDcsr2gebsr_bufferSizeExt cusparseCcsr2gebsr_bufferSizeExt
-    cusparseZcsr2gebsr_bufferSizeExt
-        (h: cusparseHandle_t, _dir: c_int, _m: c_int, _n: c_int, _da: *const MatDescr, _va: *const c_void,
+    scsr2gebsr_buffer_size_ext dcsr2gebsr_buffer_size_ext ccsr2gebsr_buffer_size_ext zcsr2gebsr_buffer_size_ext
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _m: c_int, _n: c_int, _da: cusparseMatDescr_t, _va: *const T,
          _rpa: *const c_int, _cia: *const c_int, _rbd: c_int, _cbd: c_int, size: *mut usize) => buf_size(h, size);
-    cusparseScsr2gebsr cusparseDcsr2gebsr cusparseCcsr2gebsr cusparseZcsr2gebsr
-        (h: cusparseHandle_t, dir: c_int, m: c_int, n: c_int, da: *const MatDescr, va: *const c_void,
-         rpa: *const c_int, cia: *const c_int, dc: *const MatDescr, vc: *mut c_void, rpc: *mut c_int, cic: *mut c_int,
+    scsr2gebsr dcsr2gebsr ccsr2gebsr zcsr2gebsr
+        (h: cusparseHandle_t, dir: cusparseDirection_t, m: c_int, n: c_int, da: cusparseMatDescr_t, va: *const T,
+         rpa: *const c_int, cia: *const c_int, dc: cusparseMatDescr_t, vc: *mut T, rpc: *mut c_int, cic: *mut c_int,
          rbd: c_int, cbd: c_int, _buf: *mut c_void)
         => csr2gebsr(h, V, dir, m, n, da, va as u64, rpa as u64, cia as u64, dc, vc as u64, rpc as u64, cic as u64,
                      rbd, cbd);
-    cusparseSbsr2csr cusparseDbsr2csr cusparseCbsr2csr cusparseZbsr2csr
-        (h: cusparseHandle_t, dir: c_int, mb: c_int, nb: c_int, da: *const MatDescr, va: *const c_void,
-         rpa: *const c_int, cia: *const c_int, bd: c_int, dc: *const MatDescr, vc: *mut c_void, rpc: *mut c_int,
+    sbsr2csr dbsr2csr cbsr2csr zbsr2csr
+        (h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nb: c_int, da: cusparseMatDescr_t, va: *const T,
+         rpa: *const c_int, cia: *const c_int, bd: c_int, dc: cusparseMatDescr_t, vc: *mut T, rpc: *mut c_int,
          cic: *mut c_int)
         => gebsr2csr(h, Some(V), dir, mb, nb, da, va as u64, rpa as u64, cia as u64, bd, bd, dc, vc as u64,
                      rpc as u64, cic as u64);
-    cusparseSgebsr2csr cusparseDgebsr2csr cusparseCgebsr2csr cusparseZgebsr2csr
-        (h: cusparseHandle_t, dir: c_int, mb: c_int, nb: c_int, da: *const MatDescr, va: *const c_void,
-         rpa: *const c_int, cia: *const c_int, rbd: c_int, cbd: c_int, dc: *const MatDescr, vc: *mut c_void,
+    sgebsr2csr dgebsr2csr cgebsr2csr zgebsr2csr
+        (h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nb: c_int, da: cusparseMatDescr_t, va: *const T,
+         rpa: *const c_int, cia: *const c_int, rbd: c_int, cbd: c_int, dc: cusparseMatDescr_t, vc: *mut T,
          rpc: *mut c_int, cic: *mut c_int)
         => gebsr2csr(h, Some(V), dir, mb, nb, da, va as u64, rpa as u64, cia as u64, rbd, cbd, dc, vc as u64,
                      rpc as u64, cic as u64);
-    cusparseSgebsr2gebsc_bufferSize cusparseDgebsr2gebsc_bufferSize cusparseCgebsr2gebsc_bufferSize
-    cusparseZgebsr2gebsc_bufferSize
-        (h: cusparseHandle_t, _mb: c_int, _nb: c_int, _nnzb: c_int, _va: *const c_void, _rpa: *const c_int,
+    sgebsr2gebsc_buffer_size dgebsr2gebsc_buffer_size cgebsr2gebsc_buffer_size zgebsr2gebsc_buffer_size
+        (h: cusparseHandle_t, _mb: c_int, _nb: c_int, _nnzb: c_int, _va: *const T, _rpa: *const c_int,
          _cia: *const c_int, _rbd: c_int, _cbd: c_int, size: *mut c_int) => buf_size_i(h, size);
-    cusparseSgebsr2gebsc_bufferSizeExt cusparseDgebsr2gebsc_bufferSizeExt cusparseCgebsr2gebsc_bufferSizeExt
-    cusparseZgebsr2gebsc_bufferSizeExt
-        (h: cusparseHandle_t, _mb: c_int, _nb: c_int, _nnzb: c_int, _va: *const c_void, _rpa: *const c_int,
+    sgebsr2gebsc_buffer_size_ext dgebsr2gebsc_buffer_size_ext cgebsr2gebsc_buffer_size_ext zgebsr2gebsc_buffer_size_ext
+        (h: cusparseHandle_t, _mb: c_int, _nb: c_int, _nnzb: c_int, _va: *const T, _rpa: *const c_int,
          _cia: *const c_int, _rbd: c_int, _cbd: c_int, size: *mut usize) => buf_size(h, size);
-    cusparseSgebsr2gebsc cusparseDgebsr2gebsc cusparseCgebsr2gebsc cusparseZgebsr2gebsc
-        (h: cusparseHandle_t, mb: c_int, nb: c_int, nnzb: c_int, va: *const c_void, rpa: *const c_int,
-         cia: *const c_int, rbd: c_int, cbd: c_int, vc: *mut c_void, rowc: *mut c_int, ptrc: *mut c_int, copy: c_int,
-         base: c_int, _buf: *mut c_void)
+    sgebsr2gebsc dgebsr2gebsc cgebsr2gebsc zgebsr2gebsc
+        (h: cusparseHandle_t, mb: c_int, nb: c_int, nnzb: c_int, va: *const T, rpa: *const c_int, cia: *const c_int,
+         rbd: c_int, cbd: c_int, vc: *mut T, rowc: *mut c_int, ptrc: *mut c_int, copy: cusparseAction_t,
+         base: cusparseIndexBase_t, _buf: *mut c_void)
         => gebsr2gebsc(h, V, mb, nb, nnzb, va as u64, rpa as u64, cia as u64, rbd, cbd, vc as u64, rowc as u64,
                        ptrc as u64, copy, base);
-    cusparseSgebsr2gebsr_bufferSize cusparseDgebsr2gebsr_bufferSize cusparseCgebsr2gebsr_bufferSize
-    cusparseZgebsr2gebsr_bufferSize
-        (h: cusparseHandle_t, _dir: c_int, _mb: c_int, _nb: c_int, _nnzb: c_int, _da: *const MatDescr,
-         _va: *const c_void, _rpa: *const c_int, _cia: *const c_int, _rbda: c_int, _cbda: c_int, _rbdc: c_int,
-         _cbdc: c_int, size: *mut c_int) => buf_size_i(h, size);
-    cusparseSgebsr2gebsr_bufferSizeExt cusparseDgebsr2gebsr_bufferSizeExt cusparseCgebsr2gebsr_bufferSizeExt
-    cusparseZgebsr2gebsr_bufferSizeExt
-        (h: cusparseHandle_t, _dir: c_int, _mb: c_int, _nb: c_int, _nnzb: c_int, _da: *const MatDescr,
-         _va: *const c_void, _rpa: *const c_int, _cia: *const c_int, _rbda: c_int, _cbda: c_int, _rbdc: c_int,
-         _cbdc: c_int, size: *mut usize) => buf_size(h, size);
-    cusparseSgebsr2gebsr cusparseDgebsr2gebsr cusparseCgebsr2gebsr cusparseZgebsr2gebsr
-        (h: cusparseHandle_t, dir: c_int, mb: c_int, nb: c_int, nnzb: c_int, da: *const MatDescr, va: *const c_void,
-         rpa: *const c_int, cia: *const c_int, rbda: c_int, cbda: c_int, dc: *const MatDescr, vc: *mut c_void,
-         rpc: *mut c_int, cic: *mut c_int, rbdc: c_int, cbdc: c_int, _buf: *mut c_void)
+    sgebsr2gebsr_buffer_size dgebsr2gebsr_buffer_size cgebsr2gebsr_buffer_size zgebsr2gebsr_buffer_size
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _mb: c_int, _nb: c_int, _nnzb: c_int, _da: cusparseMatDescr_t,
+         _va: *const T, _rpa: *const c_int, _cia: *const c_int, _rbda: c_int, _cbda: c_int, _rbdc: c_int, _cbdc: c_int,
+         size: *mut c_int) => buf_size_i(h, size);
+    sgebsr2gebsr_buffer_size_ext dgebsr2gebsr_buffer_size_ext cgebsr2gebsr_buffer_size_ext zgebsr2gebsr_buffer_size_ext
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _mb: c_int, _nb: c_int, _nnzb: c_int, _da: cusparseMatDescr_t,
+         _va: *const T, _rpa: *const c_int, _cia: *const c_int, _rbda: c_int, _cbda: c_int, _rbdc: c_int, _cbdc: c_int,
+         size: *mut usize) => buf_size(h, size);
+    sgebsr2gebsr dgebsr2gebsr cgebsr2gebsr zgebsr2gebsr
+        (h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nb: c_int, nnzb: c_int, da: cusparseMatDescr_t,
+         va: *const T, rpa: *const c_int, cia: *const c_int, rbda: c_int, cbda: c_int, dc: cusparseMatDescr_t,
+         vc: *mut T, rpc: *mut c_int, cic: *mut c_int, rbdc: c_int, cbdc: c_int, _buf: *mut c_void)
         => gebsr2gebsr(h, V, dir, mb, nb, nnzb, da, va as u64, rpa as u64, cia as u64, rbda, cbda, dc, vc as u64,
                        rpc as u64, cic as u64, rbdc, cbdc);
-    cusparseSbsrmv cusparseDbsrmv cusparseCbsrmv cusparseZbsrmv
-        (h: cusparseHandle_t, dir: c_int, op: c_int, mb: c_int, nb: c_int, nnzb: c_int, alpha: *const c_void,
-         da: *const MatDescr, va: *const c_void, rp: *const c_int, ci: *const c_int, bd: c_int, x: *const c_void,
-         beta: *const c_void, y: *mut c_void)
-        => bsrmv(h, V, dir, op, mb, nb, nnzb, alpha, da, va as u64, rp as u64, ci as u64, bd, x as u64, beta,
-                 y as u64);
-    cusparseSbsrxmv cusparseDbsrxmv cusparseCbsrxmv cusparseZbsrxmv
-        (h: cusparseHandle_t, dir: c_int, op: c_int, nmask: c_int, mb: c_int, nb: c_int, nnzb: c_int,
-         alpha: *const c_void, da: *const MatDescr, va: *const c_void, mask: *const c_int, rp: *const c_int,
-         ep: *const c_int, ci: *const c_int, bd: c_int, x: *const c_void, beta: *const c_void, y: *mut c_void)
-        => bsrxmv(h, V, dir, op, nmask, mb, nb, nnzb, alpha, da, va as u64, mask as u64, rp as u64, ep as u64,
-                  ci as u64, bd, x as u64, beta, y as u64);
-    cusparseSbsrmm cusparseDbsrmm cusparseCbsrmm cusparseZbsrmm
-        (h: cusparseHandle_t, dir: c_int, ta: c_int, tb: c_int, mb: c_int, n: c_int, kb: c_int, nnzb: c_int,
-         alpha: *const c_void, da: *const MatDescr, va: *const c_void, rp: *const c_int, ci: *const c_int, bs: c_int,
-         b: *const c_void, ldb: c_int, beta: *const c_void, c: *mut c_void, ldc: c_int)
-        => bsrmm(h, V, dir, ta, tb, mb, n, kb, nnzb, alpha, da, va as u64, rp as u64, ci as u64, bs, b as u64, ldb,
-                 beta, c as u64, ldc);
-    cusparseSbsrsv2_bufferSize cusparseDbsrsv2_bufferSize cusparseCbsrsv2_bufferSize cusparseZbsrsv2_bufferSize
-        (h: cusparseHandle_t, _dir: c_int, _op: c_int, _mb: c_int, _nnzb: c_int, _da: *const MatDescr,
-         _va: *const c_void, _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: FactInfo_t, size: *mut c_int)
+    sbsrmv dbsrmv cbsrmv zbsrmv
+        (h: cusparseHandle_t, dir: cusparseDirection_t, op: cusparseOperation_t, mb: c_int, nb: c_int, nnzb: c_int,
+         alpha: *const T, da: cusparseMatDescr_t, va: *const T, rp: *const c_int, ci: *const c_int, bd: c_int,
+         x: *const T, beta: *const T, y: *mut T)
+        => bsrmv(h, V, dir, op, mb, nb, nnzb, alpha.cast(), da, va as u64, rp as u64, ci as u64, bd, x as u64,
+                 beta.cast(), y as u64);
+    sbsrxmv dbsrxmv cbsrxmv zbsrxmv
+        (h: cusparseHandle_t, dir: cusparseDirection_t, op: cusparseOperation_t, nmask: c_int, mb: c_int, nb: c_int,
+         nnzb: c_int, alpha: *const T, da: cusparseMatDescr_t, va: *const T, mask: *const c_int, rp: *const c_int,
+         ep: *const c_int, ci: *const c_int, bd: c_int, x: *const T, beta: *const T, y: *mut T)
+        => bsrxmv(h, V, dir, op, nmask, mb, nb, nnzb, alpha.cast(), da, va as u64, mask as u64, rp as u64, ep as u64,
+                  ci as u64, bd, x as u64, beta.cast(), y as u64);
+    sbsrmm dbsrmm cbsrmm zbsrmm
+        (h: cusparseHandle_t, dir: cusparseDirection_t, ta: cusparseOperation_t, tb: cusparseOperation_t, mb: c_int,
+         n: c_int, kb: c_int, nnzb: c_int, alpha: *const T, da: cusparseMatDescr_t, va: *const T, rp: *const c_int,
+         ci: *const c_int, bs: c_int, b: *const T, ldb: c_int, beta: *const T, c: *mut T, ldc: c_int)
+        => bsrmm(h, V, dir, ta, tb, mb, n, kb, nnzb, alpha.cast(), da, va as u64, rp as u64, ci as u64, bs, b as u64,
+                 ldb, beta.cast(), c as u64, ldc);
+    sbsrsv2_buffer_size dbsrsv2_buffer_size cbsrsv2_buffer_size zbsrsv2_buffer_size
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _op: cusparseOperation_t, _mb: c_int, _nnzb: c_int,
+         _da: cusparseMatDescr_t, _va: *mut T, _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: bsrsv2Info_t,
+         size: *mut c_int)
         => buf_size_i(h, size);
-    cusparseSbsrsv2_bufferSizeExt cusparseDbsrsv2_bufferSizeExt cusparseCbsrsv2_bufferSizeExt
-    cusparseZbsrsv2_bufferSizeExt
-        (h: cusparseHandle_t, _dir: c_int, _op: c_int, _mb: c_int, _nnzb: c_int, _da: *const MatDescr,
-         _va: *const c_void, _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: FactInfo_t, size: *mut usize)
+    sbsrsv2_buffer_size_ext dbsrsv2_buffer_size_ext cbsrsv2_buffer_size_ext zbsrsv2_buffer_size_ext
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _op: cusparseOperation_t, _mb: c_int, _nnzb: c_int,
+         _da: cusparseMatDescr_t, _va: *mut T, _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: bsrsv2Info_t,
+         size: *mut usize)
         => buf_size(h, size);
-    cusparseSbsrsv2_analysis cusparseDbsrsv2_analysis cusparseCbsrsv2_analysis cusparseZbsrsv2_analysis
-        (h: cusparseHandle_t, dir: c_int, _op: c_int, mb: c_int, nnzb: c_int, da: *const MatDescr,
-         _va: *const c_void, rp: *const c_int, ci: *const c_int, bd: c_int, info: FactInfo_t, _policy: c_int,
-         _buf: *mut c_void)
+    sbsrsv2_analysis dbsrsv2_analysis cbsrsv2_analysis zbsrsv2_analysis
+        (h: cusparseHandle_t, dir: cusparseDirection_t, _op: cusparseOperation_t, mb: c_int, nnzb: c_int,
+         da: cusparseMatDescr_t, _va: *const T, rp: *const c_int, ci: *const c_int, bd: c_int, info: bsrsv2Info_t,
+         _policy: cusparseSolvePolicy_t, _buf: *mut c_void)
         => bsr_analysis(h, dir, mb, nnzb, da, rp as u64, ci as u64, bd, info);
-    cusparseSbsrsv2_solve cusparseDbsrsv2_solve cusparseCbsrsv2_solve cusparseZbsrsv2_solve
-        (h: cusparseHandle_t, dir: c_int, op: c_int, mb: c_int, nnzb: c_int, alpha: *const c_void,
-         da: *const MatDescr, va: *const c_void, rp: *const c_int, ci: *const c_int, bd: c_int, info: FactInfo_t,
-         f: *const c_void, x: *mut c_void, _policy: c_int, _buf: *mut c_void)
-        => bsrsv(h, V, dir, op, mb, nnzb, alpha, da, va as u64, rp as u64, ci as u64, bd, info, f as u64, x as u64);
-    cusparseSbsrsm2_bufferSize cusparseDbsrsm2_bufferSize cusparseCbsrsm2_bufferSize cusparseZbsrsm2_bufferSize
-        (h: cusparseHandle_t, _dir: c_int, _ta: c_int, _txy: c_int, _mb: c_int, _n: c_int, _nnzb: c_int,
-         _da: *const MatDescr, _va: *const c_void, _rp: *const c_int, _ci: *const c_int, _bs: c_int,
-         _info: FactInfo_t, size: *mut c_int) => buf_size_i(h, size);
-    cusparseSbsrsm2_bufferSizeExt cusparseDbsrsm2_bufferSizeExt cusparseCbsrsm2_bufferSizeExt
-    cusparseZbsrsm2_bufferSizeExt
-        (h: cusparseHandle_t, _dir: c_int, _ta: c_int, _txy: c_int, _mb: c_int, _n: c_int, _nnzb: c_int,
-         _da: *const MatDescr, _va: *const c_void, _rp: *const c_int, _ci: *const c_int, _bs: c_int,
-         _info: FactInfo_t, size: *mut usize) => buf_size(h, size);
-    cusparseSbsrsm2_analysis cusparseDbsrsm2_analysis cusparseCbsrsm2_analysis cusparseZbsrsm2_analysis
-        (h: cusparseHandle_t, dir: c_int, _ta: c_int, _txy: c_int, mb: c_int, _n: c_int, nnzb: c_int,
-         da: *const MatDescr, _va: *const c_void, rp: *const c_int, ci: *const c_int, bs: c_int, info: FactInfo_t,
-         _policy: c_int, _buf: *mut c_void)
+    sbsrsv2_solve dbsrsv2_solve cbsrsv2_solve zbsrsv2_solve
+        (h: cusparseHandle_t, dir: cusparseDirection_t, op: cusparseOperation_t, mb: c_int, nnzb: c_int,
+         alpha: *const T, da: cusparseMatDescr_t, va: *const T, rp: *const c_int, ci: *const c_int, bd: c_int,
+         info: bsrsv2Info_t, f: *const T, x: *mut T, _policy: cusparseSolvePolicy_t, _buf: *mut c_void)
+        => bsrsv(h, V, dir, op, mb, nnzb, alpha.cast(), da, va as u64, rp as u64, ci as u64, bd, info, f as u64,
+                 x as u64);
+    sbsrsm2_buffer_size dbsrsm2_buffer_size cbsrsm2_buffer_size zbsrsm2_buffer_size
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _ta: cusparseOperation_t, _txy: cusparseOperation_t,
+         _mb: c_int, _n: c_int, _nnzb: c_int, _da: cusparseMatDescr_t, _va: *mut T, _rp: *const c_int,
+         _ci: *const c_int, _bs: c_int, _info: bsrsm2Info_t, size: *mut c_int) => buf_size_i(h, size);
+    sbsrsm2_buffer_size_ext dbsrsm2_buffer_size_ext cbsrsm2_buffer_size_ext zbsrsm2_buffer_size_ext
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _ta: cusparseOperation_t, _txy: cusparseOperation_t,
+         _mb: c_int, _n: c_int, _nnzb: c_int, _da: cusparseMatDescr_t, _va: *mut T, _rp: *const c_int,
+         _ci: *const c_int, _bs: c_int, _info: bsrsm2Info_t, size: *mut usize) => buf_size(h, size);
+    sbsrsm2_analysis dbsrsm2_analysis cbsrsm2_analysis zbsrsm2_analysis
+        (h: cusparseHandle_t, dir: cusparseDirection_t, _ta: cusparseOperation_t, _txy: cusparseOperation_t, mb: c_int,
+         _n: c_int, nnzb: c_int, da: cusparseMatDescr_t, _va: *const T, rp: *const c_int, ci: *const c_int, bs: c_int,
+         info: bsrsm2Info_t, _policy: cusparseSolvePolicy_t, _buf: *mut c_void)
         => bsr_analysis(h, dir, mb, nnzb, da, rp as u64, ci as u64, bs, info);
-    cusparseSbsrsm2_solve cusparseDbsrsm2_solve cusparseCbsrsm2_solve cusparseZbsrsm2_solve
-        (h: cusparseHandle_t, dir: c_int, ta: c_int, txy: c_int, mb: c_int, n: c_int, nnzb: c_int,
-         alpha: *const c_void, da: *const MatDescr, va: *const c_void, rp: *const c_int, ci: *const c_int, bs: c_int,
-         info: FactInfo_t, b: *const c_void, ldb: c_int, x: *mut c_void, ldx: c_int, _policy: c_int,
-         _buf: *mut c_void)
-        => bsrsm(h, V, dir, ta, txy, mb, n, nnzb, alpha, da, va as u64, rp as u64, ci as u64, bs, info, b as u64,
+    sbsrsm2_solve dbsrsm2_solve cbsrsm2_solve zbsrsm2_solve
+        (h: cusparseHandle_t, dir: cusparseDirection_t, ta: cusparseOperation_t, txy: cusparseOperation_t, mb: c_int,
+         n: c_int, nnzb: c_int, alpha: *const T, da: cusparseMatDescr_t, va: *const T, rp: *const c_int,
+         ci: *const c_int, bs: c_int, info: bsrsm2Info_t, b: *const T, ldb: c_int, x: *mut T, ldx: c_int,
+         _policy: cusparseSolvePolicy_t, _buf: *mut c_void)
+        => bsrsm(h, V, dir, ta, txy, mb, n, nnzb, alpha.cast(), da, va as u64, rp as u64, ci as u64, bs, info, b as u64,
                  ldb, x as u64, ldx);
-    cusparseSbsrilu02_numericBoost cusparseDbsrilu02_numericBoost cusparseCbsrilu02_numericBoost
-    cusparseZbsrilu02_numericBoost
-        (h: cusparseHandle_t, info: FactInfo_t, enable: c_int, tol: *const f64, val: *const c_void)
-        => boost(h, V, info, enable, tol, val);
-    cusparseSbsrilu02_bufferSize cusparseDbsrilu02_bufferSize cusparseCbsrilu02_bufferSize
-    cusparseZbsrilu02_bufferSize
-        (h: cusparseHandle_t, _dir: c_int, _mb: c_int, _nnzb: c_int, _da: *const MatDescr, _va: *const c_void,
-         _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: FactInfo_t, size: *mut c_int) => buf_size_i(h, size);
-    cusparseSbsrilu02_bufferSizeExt cusparseDbsrilu02_bufferSizeExt cusparseCbsrilu02_bufferSizeExt
-    cusparseZbsrilu02_bufferSizeExt
-        (h: cusparseHandle_t, _dir: c_int, _mb: c_int, _nnzb: c_int, _da: *const MatDescr, _va: *const c_void,
-         _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: FactInfo_t, size: *mut usize) => buf_size(h, size);
-    cusparseSbsrilu02_analysis cusparseDbsrilu02_analysis cusparseCbsrilu02_analysis cusparseZbsrilu02_analysis
-        (h: cusparseHandle_t, dir: c_int, mb: c_int, nnzb: c_int, da: *const MatDescr, _va: *const c_void,
-         rp: *const c_int, ci: *const c_int, bd: c_int, info: FactInfo_t, _policy: c_int, _buf: *mut c_void)
+    sbsrilu02_numeric_boost dbsrilu02_numeric_boost cbsrilu02_numeric_boost zbsrilu02_numeric_boost
+        (h: cusparseHandle_t, info: bsrilu02Info_t, enable: c_int, tol: *mut f64, val: *mut T)
+        => boost(h, V, info, enable, tol, val.cast());
+    sbsrilu02_buffer_size dbsrilu02_buffer_size cbsrilu02_buffer_size zbsrilu02_buffer_size
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _mb: c_int, _nnzb: c_int, _da: cusparseMatDescr_t, _va: *mut T,
+         _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: bsrilu02Info_t, size: *mut c_int)
+        => buf_size_i(h, size);
+    sbsrilu02_buffer_size_ext dbsrilu02_buffer_size_ext cbsrilu02_buffer_size_ext zbsrilu02_buffer_size_ext
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _mb: c_int, _nnzb: c_int, _da: cusparseMatDescr_t, _va: *mut T,
+         _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: bsrilu02Info_t, size: *mut usize)
+        => buf_size(h, size);
+    sbsrilu02_analysis dbsrilu02_analysis cbsrilu02_analysis zbsrilu02_analysis
+        (h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nnzb: c_int, da: cusparseMatDescr_t, _va: *mut T,
+         rp: *const c_int, ci: *const c_int, bd: c_int, info: bsrilu02Info_t, _policy: cusparseSolvePolicy_t,
+         _buf: *mut c_void)
         => bsr_analysis(h, dir, mb, nnzb, da, rp as u64, ci as u64, bd, info);
-    cusparseSbsrilu02 cusparseDbsrilu02 cusparseCbsrilu02 cusparseZbsrilu02
-        (h: cusparseHandle_t, dir: c_int, mb: c_int, nnzb: c_int, da: *const MatDescr, va: *mut c_void,
-         rp: *const c_int, ci: *const c_int, bd: c_int, info: FactInfo_t, _policy: c_int, _buf: *mut c_void)
+    sbsrilu02 dbsrilu02 cbsrilu02 zbsrilu02
+        (h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nnzb: c_int, da: cusparseMatDescr_t, va: *mut T,
+         rp: *const c_int, ci: *const c_int, bd: c_int, info: bsrilu02Info_t, _policy: cusparseSolvePolicy_t,
+         _buf: *mut c_void)
         => bsr_fact(h, V, dir, mb, nnzb, da, va as u64, rp as u64, ci as u64, bd, info, false);
-    cusparseSbsric02_bufferSize cusparseDbsric02_bufferSize cusparseCbsric02_bufferSize cusparseZbsric02_bufferSize
-        (h: cusparseHandle_t, _dir: c_int, _mb: c_int, _nnzb: c_int, _da: *const MatDescr, _va: *const c_void,
-         _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: FactInfo_t, size: *mut c_int) => buf_size_i(h, size);
-    cusparseSbsric02_bufferSizeExt cusparseDbsric02_bufferSizeExt cusparseCbsric02_bufferSizeExt
-    cusparseZbsric02_bufferSizeExt
-        (h: cusparseHandle_t, _dir: c_int, _mb: c_int, _nnzb: c_int, _da: *const MatDescr, _va: *const c_void,
-         _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: FactInfo_t, size: *mut usize) => buf_size(h, size);
-    cusparseSbsric02_analysis cusparseDbsric02_analysis cusparseCbsric02_analysis cusparseZbsric02_analysis
-        (h: cusparseHandle_t, dir: c_int, mb: c_int, nnzb: c_int, da: *const MatDescr, _va: *const c_void,
-         rp: *const c_int, ci: *const c_int, bd: c_int, info: FactInfo_t, _policy: c_int, _buf: *mut c_void)
+    sbsric02_buffer_size dbsric02_buffer_size cbsric02_buffer_size zbsric02_buffer_size
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _mb: c_int, _nnzb: c_int, _da: cusparseMatDescr_t, _va: *mut T,
+         _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: bsric02Info_t, size: *mut c_int)
+        => buf_size_i(h, size);
+    sbsric02_buffer_size_ext dbsric02_buffer_size_ext cbsric02_buffer_size_ext zbsric02_buffer_size_ext
+        (h: cusparseHandle_t, _dir: cusparseDirection_t, _mb: c_int, _nnzb: c_int, _da: cusparseMatDescr_t, _va: *mut T,
+         _rp: *const c_int, _ci: *const c_int, _bd: c_int, _info: bsric02Info_t, size: *mut usize) => buf_size(h, size);
+    sbsric02_analysis dbsric02_analysis cbsric02_analysis zbsric02_analysis
+        (h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nnzb: c_int, da: cusparseMatDescr_t, _va: *const T,
+         rp: *const c_int, ci: *const c_int, bd: c_int, info: bsric02Info_t, _policy: cusparseSolvePolicy_t,
+         _buf: *mut c_void)
         => bsr_analysis(h, dir, mb, nnzb, da, rp as u64, ci as u64, bd, info);
-    cusparseSbsric02 cusparseDbsric02 cusparseCbsric02 cusparseZbsric02
-        (h: cusparseHandle_t, dir: c_int, mb: c_int, nnzb: c_int, da: *const MatDescr, va: *mut c_void,
-         rp: *const c_int, ci: *const c_int, bd: c_int, info: FactInfo_t, _policy: c_int, _buf: *mut c_void)
+    sbsric02 dbsric02 cbsric02 zbsric02
+        (h: cusparseHandle_t, dir: cusparseDirection_t, mb: c_int, nnzb: c_int, da: cusparseMatDescr_t, va: *mut T,
+         rp: *const c_int, ci: *const c_int, bd: c_int, info: bsric02Info_t, _policy: cusparseSolvePolicy_t,
+         _buf: *mut c_void)
         => bsr_fact(h, V, dir, mb, nnzb, da, va as u64, rp as u64, ci as u64, bd, info, true);
 }

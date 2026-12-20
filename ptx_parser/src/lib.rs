@@ -118,9 +118,12 @@ struct PtxParserState<'a, 'input> {
         FxHashMap<&'input str, (Vec<(ast::Type, StateSpace)>, Vec<(ast::Type, StateSpace)>)>,
     /// names of the `.reg .pred` variables declared so far (instructions whose operand may be a predicate or an
     /// integer, such as cp.async's ignore-src / src-size)
-    pred_regs: rustc_hash::FxHashSet<&'input str>,
+    pred_regs: rustc_hash::FxHashSet<std::borrow::Cow<'input, str>>,
     /// instructions that follow the last fallback instruction (helper_table::extra), under its predicate
     helper_extra: Vec<ast::Instruction<ParsedOperandStr<'input>>>,
+    /// lower what the grammar does not cover (or covers differently from the ISA) to helper calls
+    /// (helpers.rs, helper_table): only for a helper library that defines them (zluda_metal's)
+    helpers: bool,
 }
 
 impl<'a, 'input> PtxParserState<'a, 'input> {
@@ -131,6 +134,7 @@ impl<'a, 'input> PtxParserState<'a, 'input> {
             function_declarations: FxHashMap::default(),
             pred_regs: Default::default(),
             helper_extra: Vec::new(),
+            helpers: false,
         }
     }
 
@@ -139,14 +143,12 @@ impl<'a, 'input> PtxParserState<'a, 'input> {
             MultiVariable::List(items) => items.iter().for_each(|v| self.record_preds(v)),
             MultiVariable::Names { info, names } => {
                 if info.v_type == ast::Type::Scalar(ScalarType::Pred) {
-                    self.pred_regs.extend(names.iter().copied());
+                    self.pred_regs.extend(names.iter().map(|n| std::borrow::Cow::Borrowed(*n)));
                 }
             }
             MultiVariable::Parameterized { info, name, count } => {
                 if info.v_type == ast::Type::Scalar(ScalarType::Pred) {
-                    for i in 0..*count {
-                        self.pred_regs.insert(&*Box::leak(format!("{name}{i}").into_boxed_str()));
-                    }
+                    self.pred_regs.extend((0..*count).map(|i| std::borrow::Cow::Owned(format!("{name}{i}"))));
                 }
             }
         }
@@ -233,6 +235,13 @@ fn num<'a, 'input>(stream: &mut PtxParser<'a, 'input>) -> PResult<(&'input str, 
                         (&s[2..s.len() - 1], 16, true)
                     } else {
                         (&s[2..], 16, false)
+                    }
+                }
+                Token::Binary(s) => {
+                    if s.ends_with('U') {
+                        (&s[2..s.len() - 1], 2, true)
+                    } else {
+                        (&s[2..], 2, false)
                     }
                 }
                 Token::Decimal(s) => {
@@ -480,6 +489,20 @@ fn lex_with_span_unchecked<'input>(
 pub fn parse_module_checked<'input>(
     text: &'input str,
 ) -> Result<ast::Module<'input>, Vec<PtxError<'input>>> {
+    parse_checked(text, false)
+}
+
+/// parse_module_checked, with the instructions outside the grammar lowered to helper calls (helpers.rs)
+pub fn parse_module_checked_with_helpers<'input>(
+    text: &'input str,
+) -> Result<ast::Module<'input>, Vec<PtxError<'input>>> {
+    parse_checked(text, true)
+}
+
+fn parse_checked<'input>(
+    text: &'input str,
+    helpers: bool,
+) -> Result<ast::Module<'input>, Vec<PtxError<'input>>> {
     let mut lexer = Token::lexer(text);
     let mut errors = Vec::new();
     let mut tokens = Vec::new();
@@ -500,7 +523,10 @@ pub fn parse_module_checked<'input>(
         return Err(errors);
     }
     let parse_result = {
-        let state = PtxParserState::new(text, &mut errors);
+        let state = PtxParserState {
+            helpers,
+            ..PtxParserState::new(text, &mut errors)
+        };
         let parser = PtxParser {
             state,
             input: &tokens[..],
@@ -970,6 +996,9 @@ fn statement<'a, 'input>(
 fn preempt_statement<'a, 'input>(
     stream: &mut PtxParser<'a, 'input>,
 ) -> PResult<Option<Statement<ParsedOperandStr<'input>>>> {
+    if !stream.state.helpers {
+        return Err(ErrMode::from_error_kind(stream, ErrorKind::Verify));
+    }
     let (p, i, _) = (opt(pred_at), helpers::preempt_instruction, Token::Semicolon).parse_next(stream)?;
     with_helper_extra(stream, p, i)
 }
@@ -977,6 +1006,9 @@ fn preempt_statement<'a, 'input>(
 fn helper_statement<'a, 'input>(
     stream: &mut PtxParser<'a, 'input>,
 ) -> PResult<Option<Statement<ParsedOperandStr<'input>>>> {
+    if !stream.state.helpers {
+        return Err(ErrMode::from_error_kind(stream, ErrorKind::Verify));
+    }
     let (p, i, _) = (opt(pred_at), helpers::helper_instruction, Token::Semicolon).parse_next(stream)?;
     with_helper_extra(stream, p, i)
 }
@@ -2241,6 +2273,8 @@ derive_parser!(
         F64Hex(&'input str),
         #[regex(r"0[xX][0-9a-zA-Z]+U?", |lex| lex.slice())]
         Hex(&'input str),
+        #[regex(r"0[bB][01]+U?", |lex| lex.slice())]
+        Binary(&'input str),
         #[regex(r"[0-9]*\.[0-9]+([eE][-+]?[0-9]+)?|[0-9]+[eE][-+]?[0-9]+", |lex| lex.slice())]
         F64(&'input str),
         #[regex(r"[0-9]+U?", |lex| lex.slice())]
@@ -2964,8 +2998,10 @@ derive_parser!(
 
     // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cvt
     cvt{.ifrnd}{.ftz}{.sat}.dtype.atype         d, a => {
-        if let Some(i) = crate::helper_table::cvt::grammar_override(&mut state.errors, ifrnd.map(|r| r.to_string()), ftz, sat, false, false, dtype.to_string(), atype.to_string(), vec![d.clone(), a.clone()]) {
-            return i;
+        if state.helpers {
+            if let Some(i) = crate::helper_table::cvt::grammar_override(&mut state.errors, ifrnd.map(|r| r.to_string()), ftz, sat, false, false, dtype.to_string(), atype.to_string(), vec![d.clone(), a.clone()]) {
+                return i;
+            }
         }
         let data = ast::CvtDetails::new(&mut state.errors, ifrnd, ftz, sat, false, dtype, atype);
         let arguments = ast::CvtArgs { dst: d, src: a, src2: None };
@@ -2977,12 +3013,14 @@ derive_parser!(
     // cvt.frnd2{.relu}{.satfinite}.f16x2.f32     d, a, b;
     // cvt.frnd2{.relu}{.satfinite}.bf16.f32      d, a;
     cvt.frnd2{.relu}{.satfinite}.x2_to_type.x2_from_type    d, a {, b} => {
-        {
+        if state.helpers {
             let mut ops = vec![d.clone(), a.clone()];
             ops.extend(b.clone());
             if let Some(i) = crate::helper_table::cvt::grammar_override(&mut state.errors, Some(frnd2.to_string()), false, false, relu, satfinite, x2_to_type.to_string(), x2_from_type.to_string(), ops) {
                 return i;
             }
+        } else if satfinite {
+            state.errors.push(PtxError::Todo("cvt.frnd2 instruction with satfinite modifier".to_string()));
         }
         let data = ast::CvtDetails::new(&mut state.errors, Some(frnd2), false, false, relu, x2_to_type, x2_from_type);
         ast::Instruction::Cvt {
@@ -2993,8 +3031,11 @@ derive_parser!(
     // cvt.rna{.satfinite}.tf32.f32               d, a;
     // cvt.frnd2{.relu}.tf32.f32                   d, a;
     cvt.rn.satfinite{.relu}.f8x2type.f32       d, a, b => {
-        if relu {
+        if relu && state.helpers {
             return crate::helper_table::cvt::grammar_override(&mut state.errors, Some(".rn".to_string()), false, false, true, true, f8x2type.to_string(), ".f32".to_string(), vec![d.clone(), a.clone(), b.clone()]).unwrap();
+        }
+        if relu {
+            state.errors.push(PtxError::Todo("cvt.rn.satfinite.f8x2 instruction with relu modifier".to_string()));
         }
         let data = ast::CvtDetails::new(&mut state.errors, Some(rn), false, false, false, f8x2type, ScalarType::F32);
         ast::Instruction::Cvt {
@@ -4304,13 +4345,44 @@ derive_parser!(
     cp.async.cop.space.global{.level::cache_hint}{.level::prefetch_size}
                              [dst], [src], cp-size{, src-size}{, cache-policy} => {
         // a helper (helper_table/memory.rs): src-size may be a register, or an ignore-src predicate
-        let _ = (level_prefetch_size, cop, space);
-        let pred = matches!(src_size, Some(ast::ParsedOperand::Reg(r)) if state.pred_regs.contains(r));
-        match crate::helper_table::cp_async(dst, src, cp_size, src_size, level_cache_hint, cache_policy, pred) {
-            Ok(i) => i,
-            Err(e) => {
-                state.errors.push(PtxError::Todo(e));
-                Instruction::CpAsyncCommitGroup {}
+        if state.helpers {
+            let pred = matches!(src_size, Some(ast::ParsedOperand::Reg(r)) if state.pred_regs.contains(r));
+            return match crate::helper_table::cp_async(dst, src, cp_size, src_size, level_cache_hint, cache_policy, pred) {
+                Ok(i) => i,
+                Err(e) => {
+                    state.errors.push(PtxError::Todo(e));
+                    Instruction::CpAsyncCommitGroup {}
+                }
+            };
+        }
+        // TODO: handle cache hints and cache policies
+        let _ = level_cache_hint;
+        let _ = level_prefetch_size;
+        let _ = cache_policy;
+
+        let cp_size = cp_size
+            .as_immediate()
+            .and_then(|imm| imm.as_u64())
+            .and_then(|n| CpAsyncCpSize::from_u64(n))
+            .unwrap_or_else(|| {
+                state.errors.push(PtxError::SyntaxError(format!("invalid cp.async cp-size {} in {:?}", cp_size, state.text)));
+                CpAsyncCpSize::Bytes4
+            });
+
+        let src_size = src_size
+            .and_then(|op| op.as_immediate())
+            .and_then(|imm| imm.as_u64());
+
+        Instruction::CpAsync {
+            data: CpAsyncDetails {
+                caching: cop.into(),
+                space,
+                cp_size,
+                src_size,
+            },
+            arguments: CpAsyncArgs {
+                src_to: dst,
+                src_from: src,
             }
         }
     }
@@ -4513,10 +4585,13 @@ derive_parser!(
 
     prefetch{.space}.level [a] => {
         // a cache hint without effect on the results: a no-op helper (helper_table/memory.rs)
-        let _ = (space, level, a);
-        ast::Instruction::Helper {
-            data: ast::HelperData::new("mem_nop"),
-            arguments: ast::HelperArgs { dst: None, dst2: None, src1: None, src2: None, src3: None, src4: None, src5: None, src6: None },
+        if state.helpers {
+            return ast::Instruction::helper_without_operands("mem_nop");
+        }
+        let space = space.unwrap_or(StateSpace::Generic);
+        ast::Instruction::Prefetch {
+            data: PrefetchData { space, level, },
+            arguments: PrefetchArgs { src: a }
         }
     }
 
@@ -5059,7 +5134,7 @@ mod tests {
                 mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32{%r1, %r2, %r3, %r4}, {%r5, %r6, %r7, %r8},{%r9, %r10}, {%r1, %r2, %r3, %r4};
                 ret;
             }";
-        assert!(parse_module_checked(text).is_ok());
+        assert!(super::parse_module_checked_with_helpers(text).is_ok());
     }
 
     #[test]
@@ -5388,5 +5463,7 @@ mod tests {
         assert_eq!(parse_value("-1.5"), crate::ImmediateValue::F64(-1.5));
         assert_eq!(parse_value("-1.5e-2"), crate::ImmediateValue::F64(-0.015));
         assert_eq!(parse_value("-1.5E+2"), crate::ImmediateValue::F64(-150.0));
+        assert_eq!(parse_value("0b1011"), crate::ImmediateValue::S64(11));
+        assert_eq!(parse_value("0B11U"), crate::ImmediateValue::U64(3));
     }
 }

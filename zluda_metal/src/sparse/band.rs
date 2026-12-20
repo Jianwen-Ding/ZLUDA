@@ -42,10 +42,10 @@ pub(super) trait Band {
     /// the most rows of {v}pcr1's systems (sparse/gen_extra.py's PCR_MAX)
     const PCR_MAX: i64 = 1024;
 }
-pub(super) struct S;
-pub(super) struct D;
-pub(super) struct C;
-pub(super) struct Z;
+struct S;
+struct D;
+struct C;
+struct Z;
 impl Band for S {
     const P: &'static str = "s";
     const K: u64 = 4;
@@ -88,11 +88,7 @@ fn work_bytes<T: Band>(kl: i64, m: i64, cnt: i64) -> usize {
 }
 
 unsafe fn size_out(p: *mut usize, v: usize) -> R {
-    if p.is_null() {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
-    }
-    *p = v;
-    Ok(())
+    out(p, v)
 }
 
 /// Solves `cnt` systems: thread g's band entries of row r at g cs + r ce, its right-hand side / solution entry r at
@@ -103,17 +99,17 @@ unsafe fn solve<T: Band>(kl: i64, m: i64, cnt: i64, cs: i64, ce: i64, xs: i64, x
         return Ok(());
     }
     if bands.iter().any(|&b| b == 0) || x == 0 || work == 0 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let top = (cnt - 1) * cs.max(xs) + (m - 1) * ce.max(xe);
     if top > i32::MAX as i64 || (2 * kl + 2) * m * cnt > i32::MAX as i64 / 2 {
-        return Err(fail("cuSPARSE gtsv / gpsv: systems beyond 2^31 elements", CUSPARSE_STATUS_NOT_SUPPORTED));
+        return Err(fail("cuSPARSE gtsv / gpsv: systems beyond 2^31 elements", cusparseError_t::NOT_SUPPORTED));
     }
     if !crate::backend::use_agx() {
-        return Err(fail("cuSPARSE needs ZLUDA_METAL_BACKEND=agx", CUSPARSE_STATUS_NOT_SUPPORTED));
+        return Err(fail("cuSPARSE needs ZLUDA_METAL_BACKEND=agx", cusparseError_t::NOT_SUPPORTED));
     }
     if crate::cuda::current_sticky() != 0 {
-        return Err(CUSPARSE_STATUS_EXECUTION_FAILED);
+        return Err(cusparseError_t::EXECUTION_FAILED);
     }
     let (p, _) = vt::<T>();
     let steps = 64 - (m.max(1) as u64 - 1).leading_zeros() as i64;
@@ -130,10 +126,10 @@ unsafe fn solve<T: Band>(kl: i64, m: i64, cnt: i64, cs: i64, ce: i64, xs: i64, x
         let block = (m as u32).div_ceil(WARP) * WARP;
         let grid = cnt.clamp(1, 1 << 16) as u32;
         let name = format!("{p}pcr1");
-        return match crate::cuda::launch_result(kernel(&name)?.launch_args([grid, 1, 1], [block, 1, 1], &args, 0)) {
-            0 => Ok(()),
-            e => Err(fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED)),
-        };
+        return crate::cuda::launch_result(kernel(&name)?.launch_args([grid, 1, 1], [block, 1, 1], &args, 0))
+            .map_err(|crate::cuda::CUerror(e)| {
+                fail(format!("{name}: launch failed ({e})"), cusparseError_t::EXECUTION_FAILED)
+            });
     }
     let mut args = vec![i32v(m), i32v(cnt), i32v(cs), i32v(ce), i32v(xs), i32v(xe), i32v(pivot as i64)];
     args.extend(bands.iter().map(|&b| Arg::Addr(b)));
@@ -145,10 +141,10 @@ unsafe fn solve<T: Band>(kl: i64, m: i64, cnt: i64, cs: i64, ce: i64, xs: i64, x
 /// launches `name` with a thread per item (small workgroups: many systems spread over the cores)
 fn run(name: &str, args: &[Arg], threads: i64) -> R {
     let grid = (threads as u64).div_ceil(WARP as u64).clamp(1, 1 << 20) as u32;
-    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [WARP, 1, 1], args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED)),
-    }
+    crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [WARP, 1, 1], args, 0))
+        .map_err(|crate::cuda::CUerror(e)| {
+            fail(format!("{name}: launch failed ({e})"), cusparseError_t::EXECUTION_FAILED)
+        })
 }
 
 /// gtsv2's partitioned solve of one system of m rows and n right-hand sides: (rows per partition L, partitions P),
@@ -189,7 +185,7 @@ fn spike_layout<T: Band>(m: i64, n: i64, l: i64, p: i64) -> [usize; 6] {
 /// the partitioned solve (see sparse/gen_extra.py's spike / spkred / spkfix); Ok(false) when a partition's
 /// diagonal block is (nearly) singular: then b is untouched and the sequential kernel solves the system
 unsafe fn spike<T: Band>(m: i64, n: i64, l: i64, np: i64, pivot: bool, bands: [u64; 3], b: u64, ldb: i64,
-                         work: u64) -> Result<bool, cusparseStatus_t> {
+                         work: u64) -> Result<bool, cusparseError_t> {
     let (pf, _) = vt::<T>();
     let off = spike_layout::<T>(m, n, l, np);
     let at = |i: usize| work + off[i] as u64;
@@ -203,7 +199,7 @@ unsafe fn spike<T: Band>(m: i64, n: i64, l: i64, np: i64, pivot: bool, bands: [u
     let k = T::K as usize;
     let host = |a: u64, bytes: usize| match agx::host_pointer(a) {
         Some((p, n)) if n >= bytes as u64 => Ok(p as *const u8),
-        _ => Err(CUSPARSE_STATUS_INVALID_VALUE),
+        _ => Err(cusparseError_t::INVALID_VALUE),
     };
     let mut big = 0f64;
     for (j, &a) in bands.iter().enumerate() {
@@ -238,22 +234,22 @@ unsafe fn gtsv2<T: Band>(h: cusparseHandle_t, m: c_int, n: c_int, dl: *const c_v
                          du: *const c_void, b: *mut c_void, ldb: c_int, work: *mut c_void, pivot: bool) -> R {
     handle(h)?;
     if m < 0 || n < 0 || ldb < m.max(1) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (m, n, ldb) = (m as i64, n as i64, ldb as i64);
     let bands = [dl as u64, d as u64, du as u64];
     if let Some((l, np)) = parts(m, n) {
         if bands.iter().any(|&a| a == 0) || b.is_null() || work.is_null() {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
         if (n + 2) * m * 4 > i32::MAX as i64 / 2 || n * ldb > i32::MAX as i64 {
-            return Err(fail("cuSPARSE gtsv2: systems beyond 2^31 elements", CUSPARSE_STATUS_NOT_SUPPORTED));
+            return Err(fail("cuSPARSE gtsv2: systems beyond 2^31 elements", cusparseError_t::NOT_SUPPORTED));
         }
         if !crate::backend::use_agx() {
-            return Err(fail("cuSPARSE needs ZLUDA_METAL_BACKEND=agx", CUSPARSE_STATUS_NOT_SUPPORTED));
+            return Err(fail("cuSPARSE needs ZLUDA_METAL_BACKEND=agx", cusparseError_t::NOT_SUPPORTED));
         }
         if crate::cuda::current_sticky() != 0 {
-            return Err(CUSPARSE_STATUS_EXECUTION_FAILED);
+            return Err(cusparseError_t::EXECUTION_FAILED);
         }
         if spike::<T>(m, n, l, np, pivot, bands, b as u64, ldb, work as u64)? {
             return Ok(());
@@ -265,7 +261,7 @@ unsafe fn gtsv2<T: Band>(h: cusparseHandle_t, m: c_int, n: c_int, dl: *const c_v
 unsafe fn gtsv2_size<T: Band>(h: cusparseHandle_t, m: c_int, n: c_int, ldb: c_int, size: *mut usize) -> R {
     handle(h)?;
     if m < 0 || n < 0 || ldb < m.max(1) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (m, n) = (m as i64, n as i64);
     let part = parts(m, n).map_or(0, |(l, np)| spike_layout::<T>(m, n, l, np)[5] + 256);
@@ -276,7 +272,7 @@ unsafe fn strided<T: Band>(h: cusparseHandle_t, m: c_int, dl: *const c_void, d: 
                            x: *mut c_void, batch: c_int, stride: c_int, work: *mut c_void) -> R {
     handle(h)?;
     if m < 0 || batch < 0 || stride < m {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let s = stride as i64;
     solve::<T>(1, m as i64, batch as i64, s, 1, s, 1, false, &[dl as u64, d as u64, du as u64], x as u64, work as u64)
@@ -285,7 +281,7 @@ unsafe fn strided<T: Band>(h: cusparseHandle_t, m: c_int, dl: *const c_void, d: 
 unsafe fn strided_size<T: Band>(h: cusparseHandle_t, m: c_int, batch: c_int, stride: c_int, size: *mut usize) -> R {
     handle(h)?;
     if m < 0 || batch < 0 || stride < m {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     size_out(size, work_bytes::<T>(1, m as i64, batch as i64))
 }
@@ -296,7 +292,7 @@ unsafe fn interleaved<T: Band>(h: cusparseHandle_t, kl: i64, algo: c_int, m: c_i
     handle(h)?;
     let algos = if kl == 1 { 0..=2 } else { 0..=0 };
     if !algos.contains(&algo) || m < 0 || batch < 0 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     // gpsv's algorithm 0 (QR) and gtsv's 1 and 2 pivot
     let pivot = kl == 2 || algo != 0;
@@ -309,60 +305,58 @@ unsafe fn interleaved_size<T: Band>(h: cusparseHandle_t, kl: i64, algo: c_int, m
     handle(h)?;
     let algos = if kl == 1 { 0..=2 } else { 0..=0 };
     if !algos.contains(&algo) || m < 0 || batch < 0 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     size_out(size, work_bytes::<T>(kl, m as i64, batch as i64))
 }
 
+/// The four value types' implementations of one routine: T is the routine's value type (f32, f64, cuComplex,
+/// cuDoubleComplex), as cuda_types declares each
 macro_rules! sdcz {
-    ($($s:ident $d:ident $c:ident $z:ident ($($a:ident: $t:ty),*) => $f:ident($($call:expr),*);)*) => {
-        entry! {$(
-            fn $s($($a: $t),*) { $f::<S>($($call),*) }
-            fn $d($($a: $t),*) { $f::<D>($($call),*) }
-            fn $c($($a: $t),*) { $f::<C>($($call),*) }
-            fn $z($($a: $t),*) { $f::<Z>($($call),*) }
-        )*}
-    };
+    ($($s:ident $d:ident $c:ident $z:ident ($($a:ident: $t:ty),*) => $f:ident($($call:expr),*);)*) => {$(
+        pub(crate) unsafe fn $s<T>($($a: $t),*) -> cusparseStatus_t { $f::<S>($($call),*) }
+        pub(crate) unsafe fn $d<T>($($a: $t),*) -> cusparseStatus_t { $f::<D>($($call),*) }
+        pub(crate) unsafe fn $c<T>($($a: $t),*) -> cusparseStatus_t { $f::<C>($($call),*) }
+        pub(crate) unsafe fn $z<T>($($a: $t),*) -> cusparseStatus_t { $f::<Z>($($call),*) }
+    )*};
 }
 
 sdcz! {
-    cusparseSgtsv2_bufferSizeExt cusparseDgtsv2_bufferSizeExt cusparseCgtsv2_bufferSizeExt cusparseZgtsv2_bufferSizeExt
-        (h: cusparseHandle_t, m: c_int, n: c_int, _dl: *const c_void, _d: *const c_void, _du: *const c_void,
-         _b: *const c_void, ldb: c_int, size: *mut usize) => gtsv2_size(h, m, n, ldb, size);
-    cusparseSgtsv2 cusparseDgtsv2 cusparseCgtsv2 cusparseZgtsv2
-        (h: cusparseHandle_t, m: c_int, n: c_int, dl: *const c_void, d: *const c_void, du: *const c_void,
-         b: *mut c_void, ldb: c_int, work: *mut c_void) => gtsv2(h, m, n, dl, d, du, b, ldb, work, true);
-    cusparseSgtsv2_nopivot_bufferSizeExt cusparseDgtsv2_nopivot_bufferSizeExt cusparseCgtsv2_nopivot_bufferSizeExt
-    cusparseZgtsv2_nopivot_bufferSizeExt
-        (h: cusparseHandle_t, m: c_int, n: c_int, _dl: *const c_void, _d: *const c_void, _du: *const c_void,
-         _b: *const c_void, ldb: c_int, size: *mut usize) => gtsv2_size(h, m, n, ldb, size);
-    cusparseSgtsv2_nopivot cusparseDgtsv2_nopivot cusparseCgtsv2_nopivot cusparseZgtsv2_nopivot
-        (h: cusparseHandle_t, m: c_int, n: c_int, dl: *const c_void, d: *const c_void, du: *const c_void,
-         b: *mut c_void, ldb: c_int, work: *mut c_void) => gtsv2(h, m, n, dl, d, du, b, ldb, work, false);
-    cusparseSgtsv2StridedBatch_bufferSizeExt cusparseDgtsv2StridedBatch_bufferSizeExt
-    cusparseCgtsv2StridedBatch_bufferSizeExt cusparseZgtsv2StridedBatch_bufferSizeExt
-        (h: cusparseHandle_t, m: c_int, _dl: *const c_void, _d: *const c_void, _du: *const c_void, _x: *const c_void,
-         batch: c_int, stride: c_int, size: *mut usize) => strided_size(h, m, batch, stride, size);
-    cusparseSgtsv2StridedBatch cusparseDgtsv2StridedBatch cusparseCgtsv2StridedBatch cusparseZgtsv2StridedBatch
-        (h: cusparseHandle_t, m: c_int, dl: *const c_void, d: *const c_void, du: *const c_void, x: *mut c_void,
-         batch: c_int, stride: c_int, work: *mut c_void) => strided(h, m, dl, d, du, x, batch, stride, work);
-    cusparseSgtsvInterleavedBatch_bufferSizeExt cusparseDgtsvInterleavedBatch_bufferSizeExt
-    cusparseCgtsvInterleavedBatch_bufferSizeExt cusparseZgtsvInterleavedBatch_bufferSizeExt
-        (h: cusparseHandle_t, algo: c_int, m: c_int, _dl: *const c_void, _d: *const c_void, _du: *const c_void,
-         _x: *const c_void, batch: c_int, size: *mut usize) => interleaved_size(h, 1, algo, m, batch, size);
-    cusparseSgtsvInterleavedBatch cusparseDgtsvInterleavedBatch cusparseCgtsvInterleavedBatch
-    cusparseZgtsvInterleavedBatch
-        (h: cusparseHandle_t, algo: c_int, m: c_int, dl: *mut c_void, d: *mut c_void, du: *mut c_void,
-         x: *mut c_void, batch: c_int, work: *mut c_void)
-        => interleaved(h, 1, algo, m, &[dl as u64, d as u64, du as u64], x, batch, work);
-    cusparseSgpsvInterleavedBatch_bufferSizeExt cusparseDgpsvInterleavedBatch_bufferSizeExt
-    cusparseCgpsvInterleavedBatch_bufferSizeExt cusparseZgpsvInterleavedBatch_bufferSizeExt
-        (h: cusparseHandle_t, algo: c_int, m: c_int, _ds: *const c_void, _dl: *const c_void, _d: *const c_void,
-         _du: *const c_void, _dw: *const c_void, _x: *const c_void, batch: c_int, size: *mut usize)
+    sgtsv2_buffer_size_ext dgtsv2_buffer_size_ext cgtsv2_buffer_size_ext zgtsv2_buffer_size_ext
+        (h: cusparseHandle_t, m: c_int, n: c_int, _dl: *const T, _d: *const T, _du: *const T, _b: *const T, ldb: c_int,
+         size: *mut usize) => gtsv2_size(h, m, n, ldb, size);
+    sgtsv2 dgtsv2 cgtsv2 zgtsv2
+        (h: cusparseHandle_t, m: c_int, n: c_int, dl: *const T, d: *const T, du: *const T, b: *mut T, ldb: c_int,
+         work: *mut c_void) => gtsv2(h, m, n, dl.cast(), d.cast(), du.cast(), b.cast(), ldb, work, true);
+    sgtsv2_nopivot_buffer_size_ext dgtsv2_nopivot_buffer_size_ext
+    cgtsv2_nopivot_buffer_size_ext zgtsv2_nopivot_buffer_size_ext
+        (h: cusparseHandle_t, m: c_int, n: c_int, _dl: *const T, _d: *const T, _du: *const T, _b: *const T, ldb: c_int,
+         size: *mut usize) => gtsv2_size(h, m, n, ldb, size);
+    sgtsv2_nopivot dgtsv2_nopivot cgtsv2_nopivot zgtsv2_nopivot
+        (h: cusparseHandle_t, m: c_int, n: c_int, dl: *const T, d: *const T, du: *const T, b: *mut T, ldb: c_int,
+         work: *mut c_void) => gtsv2(h, m, n, dl.cast(), d.cast(), du.cast(), b.cast(), ldb, work, false);
+    sgtsv2_strided_batch_buffer_size_ext dgtsv2_strided_batch_buffer_size_ext
+    cgtsv2_strided_batch_buffer_size_ext zgtsv2_strided_batch_buffer_size_ext
+        (h: cusparseHandle_t, m: c_int, _dl: *const T, _d: *const T, _du: *const T, _x: *const T, batch: c_int,
+         stride: c_int, size: *mut usize) => strided_size(h, m, batch, stride, size);
+    sgtsv2_strided_batch dgtsv2_strided_batch cgtsv2_strided_batch zgtsv2_strided_batch
+        (h: cusparseHandle_t, m: c_int, dl: *const T, d: *const T, du: *const T, x: *mut T, batch: c_int, stride: c_int,
+         work: *mut c_void) => strided(h, m, dl.cast(), d.cast(), du.cast(), x.cast(), batch, stride, work);
+    sgtsv_interleaved_batch_buffer_size_ext dgtsv_interleaved_batch_buffer_size_ext
+    cgtsv_interleaved_batch_buffer_size_ext zgtsv_interleaved_batch_buffer_size_ext
+        (h: cusparseHandle_t, algo: c_int, m: c_int, _dl: *const T, _d: *const T, _du: *const T, _x: *const T,
+         batch: c_int, size: *mut usize) => interleaved_size(h, 1, algo, m, batch, size);
+    sgtsv_interleaved_batch dgtsv_interleaved_batch cgtsv_interleaved_batch zgtsv_interleaved_batch
+        (h: cusparseHandle_t, algo: c_int, m: c_int, dl: *mut T, d: *mut T, du: *mut T, x: *mut T, batch: c_int,
+         work: *mut c_void)
+        => interleaved(h, 1, algo, m, &[dl as u64, d as u64, du as u64], x.cast(), batch, work);
+    sgpsv_interleaved_batch_buffer_size_ext dgpsv_interleaved_batch_buffer_size_ext
+    cgpsv_interleaved_batch_buffer_size_ext zgpsv_interleaved_batch_buffer_size_ext
+        (h: cusparseHandle_t, algo: c_int, m: c_int, _ds: *const T, _dl: *const T, _d: *const T, _du: *const T,
+         _dw: *const T, _x: *const T, batch: c_int, size: *mut usize)
         => interleaved_size(h, 2, algo, m, batch, size);
-    cusparseSgpsvInterleavedBatch cusparseDgpsvInterleavedBatch cusparseCgpsvInterleavedBatch
-    cusparseZgpsvInterleavedBatch
-        (h: cusparseHandle_t, algo: c_int, m: c_int, ds: *mut c_void, dl: *mut c_void, d: *mut c_void,
-         du: *mut c_void, dw: *mut c_void, x: *mut c_void, batch: c_int, work: *mut c_void)
-        => interleaved(h, 2, algo, m, &[ds as u64, dl as u64, d as u64, du as u64, dw as u64], x, batch, work);
+    sgpsv_interleaved_batch dgpsv_interleaved_batch cgpsv_interleaved_batch zgpsv_interleaved_batch
+        (h: cusparseHandle_t, algo: c_int, m: c_int, ds: *mut T, dl: *mut T, d: *mut T, du: *mut T, dw: *mut T,
+         x: *mut T, batch: c_int, work: *mut c_void)
+        => interleaved(h, 2, algo, m, &[ds as u64, dl as u64, d as u64, du as u64, dw as u64], x.cast(), batch, work);
 }

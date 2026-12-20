@@ -9,7 +9,6 @@ pub struct ZmtlDeviceInfo {
     pub total_memory: u64,
     pub max_threads_per_threadgroup: u64,
     pub max_threadgroup_memory: u64,
-    pub simd_width: u64,
     pub unified_memory: c_int,
 }
 
@@ -59,139 +58,139 @@ extern "C" {
     ) -> c_int;
 }
 
-fn take_error(e: *mut c_char) -> String {
+/// Runs a backend call that reports failure as nonzero with an error string to free.
+fn ffi(f: impl FnOnce(*mut *mut c_char) -> c_int) -> Result<(), String> {
+    let mut e = ptr::null_mut();
+    if f(&mut e) == 0 {
+        return Ok(());
+    }
     if e.is_null() {
-        return "unknown Metal backend error".to_string();
+        return Err("unknown Metal backend error".to_string());
     }
     let s = unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned();
     unsafe { zmtl_free_string(e) };
-    s
+    Err(s)
 }
 
-fn check(r: c_int, e: *mut c_char) -> Result<(), String> {
-    if r == 0 {
-        Ok(())
-    } else {
-        Err(take_error(e))
-    }
+/// Where kernels run, from `ZLUDA_METAL_BACKEND`: `agx` the AGX simulator (src/agx.rs), `air` a real Apple GPU
+/// through the AIR service (src/remote.rs), otherwise the metal-cpp device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Metal,
+    Agx,
+    Remote,
 }
 
+pub fn backend() -> Backend {
+    static B: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
+    *B.get_or_init(|| match std::env::var("ZLUDA_METAL_BACKEND").as_deref() {
+        Ok("agx") => Backend::Agx,
+        Ok("air") => Backend::Remote,
+        _ => Backend::Metal,
+    })
+}
 
-/// `ZLUDA_METAL_BACKEND=agx`: run kernels on the AGX simulator (src/agx.rs)
-/// instead of the metal-cpp device.
 pub fn use_agx() -> bool {
-    static AGX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AGX.get_or_init(|| std::env::var("ZLUDA_METAL_BACKEND").map(|v| v == "agx").unwrap_or(false))
+    backend() == Backend::Agx
 }
 
-/// `ZLUDA_METAL_BACKEND=air`: run kernels on a real Apple GPU through the AIR service (src/remote.rs)
 pub fn use_remote() -> bool {
-    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *R.get_or_init(|| std::env::var("ZLUDA_METAL_BACKEND").map(|v| v == "air").unwrap_or(false))
+    backend() == Backend::Remote
+}
+
+/// Calls the selected backend's module function of the same name.
+macro_rules! dispatch {
+    ($f:ident($($a:expr),*)) => {
+        match backend() {
+            Backend::Metal => metal::$f($($a),*),
+            Backend::Agx => crate::agx::$f($($a),*),
+            Backend::Remote => crate::remote::$f($($a),*),
+        }
+    };
 }
 
 pub fn init() -> Result<DeviceInfo, String> {
-    if use_remote() {
-        return Ok(DeviceInfo {
-            name: crate::remote::device_name()?,
-            total_memory: 16 << 30,
-            max_threads_per_threadgroup: 1024,
-            max_threadgroup_memory: 32768,
-            simd_width: 32,
-            unified_memory: true,
-        });
-    }
-    if use_agx() {
-        return Ok(DeviceInfo {
-            name: format!("Apple AGX {} (AGX Performance Simulator)", crate::agx::mcpu()),
-            total_memory: 32 << 30,
-            max_threads_per_threadgroup: 1024,
-            max_threadgroup_memory: 65536,
-            simd_width: 32,
-            unified_memory: true,
-        });
-    }
-    metal_init()
+    let (name, total_memory, max_threadgroup_memory) = match backend() {
+        Backend::Metal => return metal::init(),
+        Backend::Remote => (crate::remote::device_name()?, 16 << 30, 32768),
+        Backend::Agx => (format!("Apple AGX {} (AGX Performance Simulator)", crate::agx::mcpu()), 32 << 30, 65536),
+    };
+    Ok(DeviceInfo {
+        name,
+        total_memory,
+        max_threads_per_threadgroup: 1024,
+        max_threadgroup_memory,
+        unified_memory: true,
+    })
 }
+
+/// The entry of an address map whose bytes hold `addr`: (base, size). An empty entry holds its base.
+pub(crate) fn containing<V>(m: &std::collections::BTreeMap<u64, V>, addr: u64, size: impl Fn(&V) -> u64) -> Option<(u64, u64)> {
+    let (b, v) = m.range(..=addr).next_back()?;
+    (addr - b < size(v).max(1)).then(|| (*b, size(v)))
+}
+
 pub fn alloc(size: u64) -> Result<u64, String> {
-    if use_remote() {
-        return crate::remote::alloc(size);
-    }
-    if use_agx() { crate::agx::alloc(size) } else { metal_alloc(size) }
+    dispatch!(alloc(size))
 }
+
 pub fn free(addr: u64) -> bool {
-    if use_remote() {
-        return crate::remote::free(addr);
-    }
-    if use_agx() { crate::agx::free(addr) } else { metal_free(addr) }
+    dispatch!(free(addr))
 }
+
+/// Host view of device memory: (pointer, bytes until the end of the allocation)
 pub fn host_pointer(addr: u64) -> Option<(*mut u8, u64)> {
-    if use_remote() {
-        return crate::remote::host_pointer(addr);
-    }
-    if use_agx() { crate::agx::host_pointer(addr) } else { metal_host_pointer(addr) }
+    dispatch!(host_pointer(addr))
 }
+
+/// Allocation containing `addr`: (base address, size)
 pub fn range(addr: u64) -> Option<(u64, u64)> {
-    if use_remote() {
-        return crate::remote::range(addr);
-    }
-    if use_agx() { crate::agx::range(addr) } else { metal_range(addr) }
+    dispatch!(range(addr))
 }
+
 /// Host memory the device reaches: its device address. The AGX simulator and the AIR service see it at the host
 /// address; Metal through a no-copy buffer over its pages, at that buffer's GPU address.
 pub fn register_host(p: *mut u8, len: u64) -> Result<u64, String> {
-    if use_remote() {
-        return crate::remote::register_host(p, len);
-    }
-    if use_agx() {
-        return crate::agx::register_host(p, len);
-    }
-    let mut addr = 0;
-    let mut e = ptr::null_mut();
-    check(unsafe { zmtl_register_host(p as *mut c_void, len, &mut addr, &mut e) }, e)?;
-    Ok(addr)
+    dispatch!(register_host(p, len))
 }
-/// `host` / `dev`: the registered range's host and device address
-pub fn unregister_host(host: u64, dev: u64) -> bool {
-    if use_remote() {
-        return crate::remote::unregister_host(host);
-    }
-    if use_agx() {
-        return crate::agx::unregister_host(host);
-    }
-    unsafe { zmtl_unregister_host(dev) == 0 }
+
+/// `dev`: the device address register_host returned
+pub fn unregister_host(dev: u64) -> bool {
+    dispatch!(unregister_host(dev))
 }
+
 pub fn synchronize() -> Result<(), String> {
-    if use_agx() || use_remote() { Ok(()) } else { metal_synchronize() }
+    match backend() {
+        Backend::Metal => ffi(|e| unsafe { zmtl_synchronize(e) }),
+        Backend::Agx | Backend::Remote => Ok(()),
+    }
 }
 
 pub enum Library {
     Remote(crate::remote::Library),
-    Metal(MetalLibrary),
+    Metal(metal::Library),
     Agx(crate::agx::Library),
 }
 impl Library {
     pub fn new(metallib: &[u8], kernels: &[crate::compile::Kernel]) -> Result<Self, String> {
-        if use_remote() {
-            return crate::remote::Library::new(kernels).map(Library::Remote);
-        }
-        if use_agx() {
-            crate::agx::Library::new(metallib).map(Library::Agx)
-        } else {
-            MetalLibrary::new(metallib).map(Library::Metal)
+        match backend() {
+            Backend::Metal => metal::Library::new(metallib).map(Library::Metal),
+            Backend::Agx => crate::agx::Library::new(metallib).map(Library::Agx),
+            Backend::Remote => crate::remote::Library::new(kernels).map(Library::Remote),
         }
     }
     pub fn kernel(&self, name: &str) -> Result<Kernel, String> {
+        let k = |max_threads, static_shared, imp| Kernel { imp, max_threads, static_shared };
         match self {
-            Library::Metal(l) => l.kernel(name).map(|k| Kernel { max_threads: k.max_threads, static_shared: k.static_shared, imp: KernelImpl::Metal(k) }),
-            Library::Remote(l) => l.kernel(name).map(|k| Kernel { max_threads: 1024, static_shared: k.static_shared, imp: KernelImpl::Remote(k) }),
-            Library::Agx(l) => l.kernel(name).map(|k| Kernel { max_threads: k.max_threads(), static_shared: k.static_shared(), imp: KernelImpl::Agx(k) }),
+            Library::Metal(l) => l.kernel(name).map(|m| k(m.max_threads, m.static_shared, KernelImpl::Metal(m))),
+            Library::Remote(l) => l.kernel(name).map(|r| k(1024, r.static_shared, KernelImpl::Remote(r))),
+            Library::Agx(l) => l.kernel(name).map(|a| k(1024, a.static_shared(), KernelImpl::Agx(a))),
         }
     }
 }
 enum KernelImpl {
     Remote(crate::remote::Kernel),
-    Metal(MetalKernel),
+    Metal(metal::Kernel),
     Agx(crate::agx::Kernel),
 }
 pub struct Kernel {
@@ -199,8 +198,6 @@ pub struct Kernel {
     pub max_threads: u64,
     pub static_shared: u64,
 }
-unsafe impl Send for Kernel {}
-unsafe impl Sync for Kernel {}
 impl Kernel {
     /// The AGX kernel (its record: registers, stack), on the AGX backend
     pub fn agx(&self) -> Option<&crate::agx::Kernel> {
@@ -223,139 +220,102 @@ pub struct DeviceInfo {
     pub total_memory: u64,
     pub max_threads_per_threadgroup: u64,
     pub max_threadgroup_memory: u64,
-    pub simd_width: u64,
     pub unified_memory: bool,
 }
 
-fn metal_init() -> Result<DeviceInfo, String> {
-    let mut info: ZmtlDeviceInfo = unsafe { std::mem::zeroed() };
-    let mut e = ptr::null_mut();
-    check(unsafe { zmtl_init(&mut info, &mut e) }, e)?;
-    Ok(DeviceInfo {
-        name: unsafe { CStr::from_ptr(info.name.as_ptr()) }
-            .to_string_lossy()
-            .into_owned(),
-        total_memory: info.total_memory,
-        max_threads_per_threadgroup: info.max_threads_per_threadgroup,
-        max_threadgroup_memory: info.max_threadgroup_memory,
-        simd_width: info.simd_width,
-        unified_memory: info.unified_memory != 0,
-    })
-}
+/// The metal-cpp device (cpp/metal_backend.cpp)
+mod metal {
+    use super::*;
 
-fn metal_alloc(size: u64) -> Result<u64, String> {
-    let mut addr = 0;
-    let mut e = ptr::null_mut();
-    check(unsafe { zmtl_mem_alloc(size, &mut addr, &mut e) }, e)?;
-    Ok(addr)
-}
-
-fn metal_free(addr: u64) -> bool {
-    unsafe { zmtl_mem_free(addr) == 0 }
-}
-
-/// Host view of device memory: (pointer, bytes until the end of the allocation)
-fn metal_host_pointer(addr: u64) -> Option<(*mut u8, u64)> {
-    let mut left = 0;
-    let p = unsafe { zmtl_host_pointer(addr, &mut left) };
-    (!p.is_null()).then_some((p as *mut u8, left))
-}
-
-/// Allocation containing `addr`: (base address, size)
-fn metal_range(addr: u64) -> Option<(u64, u64)> {
-    let (mut base, mut size) = (0, 0);
-    (unsafe { zmtl_mem_range(addr, &mut base, &mut size) } == 0).then_some((base, size))
-}
-
-fn metal_synchronize() -> Result<(), String> {
-    let mut e = ptr::null_mut();
-    check(unsafe { zmtl_synchronize(&mut e) }, e)
-}
-
-pub struct MetalLibrary(*mut ZmtlLibrary);
-unsafe impl Send for MetalLibrary {}
-unsafe impl Sync for MetalLibrary {}
-
-impl MetalLibrary {
-    pub fn new(metallib: &[u8]) -> Result<Self, String> {
-        let mut lib = ptr::null_mut();
-        let mut e = ptr::null_mut();
-        check(
-            unsafe { zmtl_library_create(metallib.as_ptr(), metallib.len(), &mut lib, &mut e) },
-            e,
-        )?;
-        Ok(MetalLibrary(lib))
-    }
-
-    pub fn kernel(&self, name: &str) -> Result<MetalKernel, String> {
-        let cname = CString::new(name).map_err(|_| "invalid kernel name".to_string())?;
-        let mut k = ptr::null_mut();
-        let mut max_threads = 0;
-        let mut static_shared = 0;
-        let mut e = ptr::null_mut();
-        check(
-            unsafe {
-                zmtl_kernel_create(
-                    self.0,
-                    cname.as_ptr(),
-                    &mut k,
-                    &mut max_threads,
-                    &mut static_shared,
-                    &mut e,
-                )
-            },
-            e,
-        )?;
-        Ok(MetalKernel {
-            raw: k,
-            max_threads,
-            static_shared,
+    pub fn init() -> Result<DeviceInfo, String> {
+        let mut info: ZmtlDeviceInfo = unsafe { std::mem::zeroed() };
+        ffi(|e| unsafe { zmtl_init(&mut info, e) })?;
+        Ok(DeviceInfo {
+            name: unsafe { CStr::from_ptr(info.name.as_ptr()) }.to_string_lossy().into_owned(),
+            total_memory: info.total_memory,
+            max_threads_per_threadgroup: info.max_threads_per_threadgroup,
+            max_threadgroup_memory: info.max_threadgroup_memory,
+            unified_memory: info.unified_memory != 0,
         })
     }
-}
 
-impl Drop for MetalLibrary {
-    fn drop(&mut self) {
-        unsafe { zmtl_library_destroy(self.0) }
+    pub fn alloc(size: u64) -> Result<u64, String> {
+        let mut addr = 0;
+        ffi(|e| unsafe { zmtl_mem_alloc(size, &mut addr, e) })?;
+        Ok(addr)
     }
-}
 
-pub struct MetalKernel {
-    raw: *mut ZmtlKernel,
-    pub max_threads: u64,
-    pub static_shared: u64,
-}
-unsafe impl Send for MetalKernel {}
-unsafe impl Sync for MetalKernel {}
-
-impl MetalKernel {
-    pub fn launch(
-        &self,
-        grid: [u32; 3],
-        block: [u32; 3],
-        params: &[u8],
-        dynamic_shared: u32,
-    ) -> Result<(), String> {
-        let mut e = ptr::null_mut();
-        check(
-            unsafe {
-                zmtl_launch(
-                    self.raw,
-                    grid.as_ptr(),
-                    block.as_ptr(),
-                    params.as_ptr().cast(),
-                    params.len(),
-                    dynamic_shared,
-                    &mut e,
-                )
-            },
-            e,
-        )
+    pub fn free(addr: u64) -> bool {
+        unsafe { zmtl_mem_free(addr) == 0 }
     }
-}
 
-impl Drop for MetalKernel {
-    fn drop(&mut self) {
-        unsafe { zmtl_kernel_destroy(self.raw) }
+    pub fn host_pointer(addr: u64) -> Option<(*mut u8, u64)> {
+        let mut left = 0;
+        let p = unsafe { zmtl_host_pointer(addr, &mut left) };
+        (!p.is_null()).then_some((p as *mut u8, left))
+    }
+
+    pub fn range(addr: u64) -> Option<(u64, u64)> {
+        let (mut base, mut size) = (0, 0);
+        (unsafe { zmtl_mem_range(addr, &mut base, &mut size) } == 0).then_some((base, size))
+    }
+
+    pub fn register_host(p: *mut u8, len: u64) -> Result<u64, String> {
+        let mut addr = 0;
+        ffi(|e| unsafe { zmtl_register_host(p as *mut c_void, len, &mut addr, e) })?;
+        Ok(addr)
+    }
+
+    pub fn unregister_host(dev: u64) -> bool {
+        unsafe { zmtl_unregister_host(dev) == 0 }
+    }
+
+    pub struct Library(*mut ZmtlLibrary);
+    unsafe impl Send for Library {}
+    unsafe impl Sync for Library {}
+
+    impl Library {
+        pub fn new(metallib: &[u8]) -> Result<Self, String> {
+            let mut lib = ptr::null_mut();
+            ffi(|e| unsafe { zmtl_library_create(metallib.as_ptr(), metallib.len(), &mut lib, e) })?;
+            Ok(Library(lib))
+        }
+
+        pub fn kernel(&self, name: &str) -> Result<Kernel, String> {
+            let cname = CString::new(name).map_err(|_| "invalid kernel name".to_string())?;
+            let (mut raw, mut max_threads, mut static_shared) = (ptr::null_mut(), 0, 0);
+            ffi(|e| unsafe {
+                zmtl_kernel_create(self.0, cname.as_ptr(), &mut raw, &mut max_threads, &mut static_shared, e)
+            })?;
+            Ok(Kernel { raw, max_threads, static_shared })
+        }
+    }
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            unsafe { zmtl_library_destroy(self.0) }
+        }
+    }
+
+    pub struct Kernel {
+        raw: *mut ZmtlKernel,
+        pub max_threads: u64,
+        pub static_shared: u64,
+    }
+    unsafe impl Send for Kernel {}
+    unsafe impl Sync for Kernel {}
+
+    impl Kernel {
+        pub fn launch(&self, grid: [u32; 3], block: [u32; 3], params: &[u8], dynamic_shared: u32) -> Result<(), String> {
+            ffi(|e| unsafe {
+                zmtl_launch(self.raw, grid.as_ptr(), block.as_ptr(), params.as_ptr().cast(), params.len(), dynamic_shared, e)
+            })
+        }
+    }
+
+    impl Drop for Kernel {
+        fn drop(&mut self) {
+            unsafe { zmtl_kernel_destroy(self.raw) }
+        }
     }
 }

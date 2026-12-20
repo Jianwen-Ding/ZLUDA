@@ -52,6 +52,22 @@ std::string describe(NS::Error *err)
     return d ? d->utf8String() : "unknown error";
 }
 
+// The buffer that holds a GPU address (s.buffers.end() if none); the caller holds the mutex
+std::map<uint64_t, MTL::Buffer *>::iterator containing(State &s, uint64_t gpu_address)
+{
+    auto it = s.buffers.upper_bound(gpu_address);
+    if (it == s.buffers.begin() || gpu_address >= std::prev(it)->first + std::prev(it)->second->length())
+        return s.buffers.end();
+    return std::prev(it);
+}
+
+// An autorelease pool for the objects a call creates
+struct Pool
+{
+    NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
+    ~Pool() { pool->release(); }
+};
+
 // Caller holds the mutex
 int waitAll(State &s, char **error)
 {
@@ -87,30 +103,21 @@ extern "C" int zmtl_init(ZmtlDeviceInfo *info, char **error)
 {
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
+    Pool pool;
     if (!s.device)
     {
         s.device = MTL::CreateSystemDefaultDevice();
         if (!s.device)
-        {
-            pool->release();
             return setError(error, "no Metal device available");
-        }
         s.queue = s.device->newCommandQueue();
     }
-    if (info)
-    {
-        memset(info, 0, sizeof(*info));
-        NS::String *name = s.device->name();
-        strncpy(info->name, name ? name->utf8String() : "Metal device", sizeof(info->name) - 1);
-        info->total_memory = s.device->recommendedMaxWorkingSetSize();
-        MTL::Size maxThreads = s.device->maxThreadsPerThreadgroup();
-        info->max_threads_per_threadgroup = maxThreads.width;
-        info->max_threadgroup_memory = s.device->maxThreadgroupMemoryLength();
-        info->simd_width = 32;
-        info->unified_memory = s.device->hasUnifiedMemory();
-    }
-    pool->release();
+    // (*info is zeroed by the caller)
+    NS::String *name = s.device->name();
+    strncpy(info->name, name ? name->utf8String() : "Metal device", sizeof(info->name) - 1);
+    info->total_memory = s.device->recommendedMaxWorkingSetSize();
+    info->max_threads_per_threadgroup = s.device->maxThreadsPerThreadgroup().width;
+    info->max_threadgroup_memory = s.device->maxThreadgroupMemoryLength();
+    info->unified_memory = s.device->hasUnifiedMemory();
     return 0;
 }
 
@@ -161,11 +168,8 @@ extern "C" int zmtl_unregister_host(uint64_t gpu_address)
 {
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    auto it = s.buffers.upper_bound(gpu_address);
-    if (it == s.buffers.begin())
-        return 1;
-    --it;
-    if (gpu_address >= it->first + it->second->length())
+    auto it = containing(s, gpu_address);
+    if (it == s.buffers.end())
         return 1;
     waitAll(s, nullptr);
     it->second->release();
@@ -177,32 +181,22 @@ extern "C" void *zmtl_host_pointer(uint64_t gpu_address, uint64_t *bytes_left)
 {
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    auto it = s.buffers.upper_bound(gpu_address);
-    if (it == s.buffers.begin())
+    auto it = containing(s, gpu_address);
+    if (it == s.buffers.end())
         return nullptr;
-    --it;
-    uint64_t base = it->first;
-    uint64_t len = it->second->length();
-    if (gpu_address >= base + len)
-        return nullptr;
-    if (bytes_left)
-        *bytes_left = base + len - gpu_address;
-    return (char *)it->second->contents() + (gpu_address - base);
+    *bytes_left = it->first + it->second->length() - gpu_address;
+    return (char *)it->second->contents() + (gpu_address - it->first);
 }
 
 extern "C" int zmtl_mem_range(uint64_t gpu_address, uint64_t *base, uint64_t *size)
 {
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    auto it = s.buffers.upper_bound(gpu_address);
-    if (it == s.buffers.begin())
-        return 1;
-    --it;
-    uint64_t len = it->second->length();
-    if (gpu_address >= it->first + len)
+    auto it = containing(s, gpu_address);
+    if (it == s.buffers.end())
         return 1;
     *base = it->first;
-    *size = len;
+    *size = it->second->length();
     return 0;
 }
 
@@ -217,26 +211,19 @@ extern "C" int zmtl_library_create(const uint8_t *metallib, size_t len, ZmtlLibr
 {
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
+    Pool pool;
     dispatch_data_t data = dispatch_data_create(metallib, len, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     NS::Error *err = nullptr;
     MTL::Library *library = s.device->newLibrary(data, &err);
     dispatch_release(data);
     if (!library)
-    {
-        int r = setError(error, "newLibraryWithData failed: " + describe(err));
-        pool->release();
-        return r;
-    }
+        return setError(error, "newLibraryWithData failed: " + describe(err));
     *lib = new ZmtlLibrary{library};
-    pool->release();
     return 0;
 }
 
 extern "C" void zmtl_library_destroy(ZmtlLibrary *lib)
 {
-    if (!lib)
-        return;
     lib->library->release();
     delete lib;
 }
@@ -246,35 +233,23 @@ extern "C" int zmtl_kernel_create(ZmtlLibrary *lib, const char *name, ZmtlKernel
 {
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
+    Pool pool;
     MTL::Function *fn = lib->library->newFunction(NS::String::string(name, NS::UTF8StringEncoding));
     if (!fn)
-    {
-        pool->release();
         return setError(error, std::string("function not found in metallib: ") + name);
-    }
     NS::Error *err = nullptr;
     MTL::ComputePipelineState *pso = s.device->newComputePipelineState(fn, &err);
     fn->release();
     if (!pso)
-    {
-        int r = setError(error, "newComputePipelineStateWithFunction failed: " + describe(err));
-        pool->release();
-        return r;
-    }
-    if (max_threads)
-        *max_threads = pso->maxTotalThreadsPerThreadgroup();
-    if (static_shared)
-        *static_shared = pso->staticThreadgroupMemoryLength();
+        return setError(error, "newComputePipelineStateWithFunction failed: " + describe(err));
+    *max_threads = pso->maxTotalThreadsPerThreadgroup();
+    *static_shared = pso->staticThreadgroupMemoryLength();
     *kernel = new ZmtlKernel{pso};
-    pool->release();
     return 0;
 }
 
 extern "C" void zmtl_kernel_destroy(ZmtlKernel *kernel)
 {
-    if (!kernel)
-        return;
     kernel->pipeline->release();
     delete kernel;
 }
@@ -284,7 +259,7 @@ extern "C" int zmtl_launch(ZmtlKernel *kernel, const uint32_t grid[3], const uin
 {
     State &s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
+    Pool pool;
     MTL::CommandBuffer *cb = s.queue->commandBuffer();
     MTL::ComputeCommandEncoder *enc = cb->computeCommandEncoder();
     enc->setComputePipelineState(kernel->pipeline);
@@ -312,14 +287,10 @@ extern "C" int zmtl_launch(ZmtlKernel *kernel, const uint32_t grid[3], const uin
     cb->commit();
     cb->retain();
     s.inFlight.push_back(cb);
-    if (paramBuffer)
-    {
-        // keep it alive until the work is done
-        int r = waitAll(s, error);
-        paramBuffer->release();
-        pool->release();
-        return r;
-    }
-    pool->release();
-    return 0;
+    if (!paramBuffer)
+        return 0;
+    // keep it alive until the work is done
+    int r = waitAll(s, error);
+    paramBuffer->release();
+    return r;
 }

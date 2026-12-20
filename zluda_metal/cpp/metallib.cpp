@@ -30,22 +30,16 @@ constexpr uint32_t CPU_TYPE_AIR64 = 0x01000017;
 struct Writer
 {
     std::vector<uint8_t> bytes;
-    void u8(uint8_t v) { bytes.push_back(v); }
-    void u16(uint16_t v)
+    // little-endian integers
+    template <class T> void put(T v)
     {
-        for (int i = 0; i < 2; i++)
-            bytes.push_back(uint8_t(v >> (8 * i)));
+        for (size_t i = 0; i < sizeof(T); i++)
+            bytes.push_back(uint8_t(uint64_t(v) >> (8 * i)));
     }
-    void u32(uint32_t v)
-    {
-        for (int i = 0; i < 4; i++)
-            bytes.push_back(uint8_t(v >> (8 * i)));
-    }
-    void u64(uint64_t v)
-    {
-        for (int i = 0; i < 8; i++)
-            bytes.push_back(uint8_t(v >> (8 * i)));
-    }
+    void u8(uint8_t v) { put(v); }
+    void u16(uint16_t v) { put(v); }
+    void u32(uint32_t v) { put(v); }
+    void u64(uint64_t v) { put(v); }
     void raw(const void *p, size_t n)
     {
         const uint8_t *b = (const uint8_t *)p;
@@ -75,44 +69,37 @@ struct Reader
             ok = false;
         return ok;
     }
-    uint16_t u16()
+    // little-endian integers (0 past the end, and !ok)
+    template <class T> T get()
     {
-        if (!need(2))
-            return 0;
-        uint16_t v = data[pos] | (data[pos + 1] << 8);
-        pos += 2;
-        return v;
-    }
-    uint32_t u32()
-    {
-        if (!need(4))
-            return 0;
-        uint32_t v = 0;
-        for (int i = 0; i < 4; i++)
-            v |= uint32_t(data[pos + i]) << (8 * i);
-        pos += 4;
-        return v;
-    }
-    uint64_t u64()
-    {
-        if (!need(8))
+        if (!need(sizeof(T)))
             return 0;
         uint64_t v = 0;
-        for (int i = 0; i < 8; i++)
+        for (size_t i = 0; i < sizeof(T); i++)
             v |= uint64_t(data[pos + i]) << (8 * i);
-        pos += 8;
-        return v;
+        pos += sizeof(T);
+        return T(v);
     }
+    uint16_t u16() { return get<uint16_t>(); }
+    uint32_t u32() { return get<uint32_t>(); }
+    uint64_t u64() { return get<uint64_t>(); }
 };
 
 uint32_t read32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (uint32_t(p[3]) << 24); }
 
-char *dupString(const std::string &s)
+bool isWrapped(const uint8_t *bc, size_t len) { return len >= WRAPPER_HEADER_SIZE && read32(bc) == WRAPPER_MAGIC; }
+
+// Strips an Apple bitcode wrapper, if any; false when its bounds are bad.
+bool unwrapBitcode(const uint8_t *&bc, size_t &len)
 {
-    char *p = (char *)malloc(s.size() + 1);
-    memcpy(p, s.data(), s.size());
-    p[s.size()] = 0;
-    return p;
+    if (!isWrapped(bc, len))
+        return true;
+    uint32_t off = read32(bc + 8), size = read32(bc + 12);
+    if (size_t(off) + size > len)
+        return false;
+    bc += off;
+    len = size;
+    return true;
 }
 
 void freeNames(std::vector<ZludaMetallibEntry> &v)
@@ -132,15 +119,7 @@ extern "C" int zluda_metallib_write(const ZludaMetallibFunction *functions, size
         const uint8_t *bc = functions[i].air;
         size_t bcLen = functions[i].air_len;
         // LLVM already wraps bitcode for Darwin-style triples; unwrap and re-wrap
-        if (bcLen >= WRAPPER_HEADER_SIZE && read32(bc) == WRAPPER_MAGIC)
-        {
-            uint32_t off = read32(bc + 8), size = read32(bc + 12);
-            if ((size_t)off + size > bcLen)
-                return 1;
-            bc += off;
-            bcLen = size;
-        }
-        if (bcLen < 4 || bc[0] != 'B' || bc[1] != 'C')
+        if (!unwrapBitcode(bc, bcLen) || bcLen < 4 || bc[0] != 'B' || bc[1] != 'C')
             return 1;
         Writer w;
         w.u32(WRAPPER_MAGIC);
@@ -186,14 +165,12 @@ extern "C" int zluda_metallib_write(const ZludaMetallibFunction *functions, size
         bitcodeOffset += wrapped[i].size();
     }
 
-    // per-function public / private metadata (empty tag groups)
-    Writer publicMd, privateMd;
+    // per-function public and private metadata: identical empty tag groups
+    Writer emptyMd;
     for (size_t i = 0; i < count; i++)
     {
-        publicMd.u32(8);
-        publicMd.raw("ENDT", 4);
-        privateMd.u32(8);
-        privateMd.raw("ENDT", 4);
+        emptyMd.u32(8);
+        emptyMd.raw("ENDT", 4);
     }
 
     Writer file;
@@ -208,14 +185,12 @@ extern "C" int zluda_metallib_write(const ZludaMetallibFunction *functions, size
     size_t sizesAt = file.bytes.size();
     for (int i = 0; i < 9; i++)
         file.u64(0);
-    if (file.bytes.size() != HEADER_SIZE)
-        return 1;
     uint64_t listOff = file.bytes.size();
     file.raw(list.bytes.data(), list.bytes.size());
     uint64_t pubOff = file.bytes.size();
-    file.raw(publicMd.bytes.data(), publicMd.bytes.size());
+    file.raw(emptyMd.bytes.data(), emptyMd.bytes.size());
     uint64_t privOff = file.bytes.size();
-    file.raw(privateMd.bytes.data(), privateMd.bytes.size());
+    file.raw(emptyMd.bytes.data(), emptyMd.bytes.size());
     while (file.bytes.size() % 16)
         file.u8(0);
     uint64_t bcOff = file.bytes.size();
@@ -225,9 +200,9 @@ extern "C" int zluda_metallib_write(const ZludaMetallibFunction *functions, size
     file.patch64(sizesAt + 8, listOff);
     file.patch64(sizesAt + 16, list.bytes.size());
     file.patch64(sizesAt + 24, pubOff);
-    file.patch64(sizesAt + 32, publicMd.bytes.size());
+    file.patch64(sizesAt + 32, emptyMd.bytes.size());
     file.patch64(sizesAt + 40, privOff);
-    file.patch64(sizesAt + 48, privateMd.bytes.size());
+    file.patch64(sizesAt + 48, emptyMd.bytes.size());
     file.patch64(sizesAt + 56, bcOff);
     file.patch64(sizesAt + 64, bitcodeOffset);
 
@@ -246,7 +221,7 @@ extern "C" int zluda_metallib_read(const uint8_t *data, size_t len, ZludaMetalli
     *count = 0;
     *error = nullptr;
     auto err = [&](const char *msg) {
-        *error = dupString(msg);
+        *error = strdup(msg);
         return 1;
     };
     if (len < HEADER_SIZE || memcmp(data, "MTLB", 4) != 0)
@@ -264,6 +239,10 @@ extern "C" int zluda_metallib_read(const uint8_t *data, size_t len, ZludaMetalli
     Reader r{data, listOff + listSize, listOff};
     uint32_t n = r.u32();
     std::vector<ZludaMetallibEntry> out;
+    auto fail = [&](const char *msg) {
+        freeNames(out);
+        return err(msg);
+    };
     for (uint32_t i = 0; i < n && r.ok; i++)
     {
         size_t entryStart = r.pos;
@@ -306,39 +285,20 @@ extern "C" int zluda_metallib_read(const uint8_t *data, size_t len, ZludaMetalli
         }
         r.pos = entryEnd;
         if (!haveOffsets || bcRel + mdsz > bcSize)
-        {
-            freeNames(out);
-            return err("function entry without valid bitcode offsets");
-        }
+            return fail("function entry without valid bitcode offsets");
         const uint8_t *bc = data + bcOff + bcRel;
         size_t bcLen = mdsz;
-        if (bcLen >= WRAPPER_HEADER_SIZE && read32(bc) == WRAPPER_MAGIC)
-        {
-            uint32_t off = read32(bc + 8), size = read32(bc + 12);
-            if (off + size > bcLen)
-            {
-                freeNames(out);
-                return err("bad bitcode wrapper");
-            }
-            auto hash = zluda::sha256(bc, bcLen);
-            if (memcmp(hash.data(), e.hash, 32) != 0)
-            {
-                freeNames(out);
-                return err("function hash mismatch");
-            }
-            bc += off;
-            bcLen = size;
-        }
-        e.name = dupString(name);
+        if (isWrapped(bc, bcLen) && memcmp(zluda::sha256(bc, bcLen).data(), e.hash, 32) != 0)
+            return fail("function hash mismatch");
+        if (!unwrapBitcode(bc, bcLen))
+            return fail("bad bitcode wrapper");
+        e.name = strdup(name.c_str());
         e.air = bc;
         e.air_len = bcLen;
         out.push_back(e);
     }
     if (!r.ok)
-    {
-        freeNames(out);
-        return err("truncated function list");
-    }
+        return fail("truncated function list");
     *count = out.size();
     *entries = (ZludaMetallibEntry *)calloc(out.size() ? out.size() : 1, sizeof(ZludaMetallibEntry));
     if (!out.empty())

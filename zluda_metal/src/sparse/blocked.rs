@@ -28,15 +28,15 @@ struct Expanded {
 
 /// Walks the stored elements row by row (each format's rows can be walked in order, so op N needs no sort:
 /// 4096^2 in 16 x 16 blocks, 5 %: about 15 ms of host work per SpMV)
-unsafe fn expand(a: &SpMat) -> Result<Expanded, cusparseStatus_t> {
+unsafe fn expand(a: &SpMat) -> Result<Expanded, cusparseError_t> {
     if a.rows > i32::MAX as i64 || a.cols > i32::MAX as i64 {
-        return Err(CUSPARSE_STATUS_NOT_SUPPORTED);
+        return Err(cusparseError_t::NOT_SUPPORTED);
     }
-    let base = a.base as i64;
+    let base = a.base.0 as i64;
     let (mut row, mut col, mut val) = (Vec::new(), Vec::new(), Vec::new());
     let mut push = |r: i64, c: i64, k: i64| -> R {
         if r < 0 || r >= a.rows || c < 0 || c >= a.cols {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
         row.push(r as i32);
         col.push(c as i32);
@@ -47,17 +47,17 @@ unsafe fn expand(a: &SpMat) -> Result<Expanded, cusparseStatus_t> {
         Format::Bsr => {
             let [rb, cb, order] = a.ext;
             let (brows, bnnz) = (a.rows / rb, a.nnz);
-            let nvals = bnnz.checked_mul(rb * cb).ok_or(CUSPARSE_STATUS_NOT_SUPPORTED)?;
+            let nvals = bnnz.checked_mul(rb * cb).ok_or(cusparseError_t::NOT_SUPPORTED)?;
             if nvals > i32::MAX as i64 {
-                return Err(CUSPARSE_STATUS_NOT_SUPPORTED);
+                return Err(cusparseError_t::NOT_SUPPORTED);
             }
             let ptr = read_idx(a.p0, brows + 1, a.p0_type)?;
             let ind = read_idx(a.p1, bnnz, a.p1_type)?;
-            let (rs, cs) = if order == ORDER_ROW as i64 { (cb, 1) } else { (1, rb) };
+            let (rs, cs) = if order == ORDER_ROW.0 as i64 { (cb, 1) } else { (1, rb) };
             for i in 0..brows {
                 let (s, e) = (ptr[i as usize] - base, ptr[i as usize + 1] - base);
                 if s < 0 || e < s || e > bnnz {
-                    return Err(CUSPARSE_STATUS_INVALID_VALUE);
+                    return Err(cusparseError_t::INVALID_VALUE);
                 }
                 for r in 0..rb {
                     for k in s..e {
@@ -73,9 +73,9 @@ unsafe fn expand(a: &SpMat) -> Result<Expanded, cusparseStatus_t> {
         Format::BlockedEll => {
             let [bs, ell_cols, _] = a.ext;
             let bcols = ell_cols / bs;
-            let nvals = a.rows.checked_mul(ell_cols).ok_or(CUSPARSE_STATUS_NOT_SUPPORTED)?;
+            let nvals = a.rows.checked_mul(ell_cols).ok_or(cusparseError_t::NOT_SUPPORTED)?;
             if nvals > i32::MAX as i64 {
-                return Err(CUSPARSE_STATUS_NOT_SUPPORTED);
+                return Err(cusparseError_t::NOT_SUPPORTED);
             }
             let ind = read_idx(a.p1, a.rows / bs * bcols, a.p1_type)?;
             for row in 0..a.rows {
@@ -95,7 +95,7 @@ unsafe fn expand(a: &SpMat) -> Result<Expanded, cusparseStatus_t> {
         Format::SlicedEll => {
             let [ss, nvals, _] = a.ext;
             if nvals > i32::MAX as i64 {
-                return Err(CUSPARSE_STATUS_NOT_SUPPORTED);
+                return Err(cusparseError_t::NOT_SUPPORTED);
             }
             let slices = (a.rows + ss - 1) / ss;
             let off = read_idx(a.p0, slices + 1, a.p0_type)?;
@@ -103,7 +103,7 @@ unsafe fn expand(a: &SpMat) -> Result<Expanded, cusparseStatus_t> {
             for s in 0..slices {
                 let (b, e) = (off[s as usize] - base, off[s as usize + 1] - base);
                 if b < 0 || e < b || e > nvals || (e - b) % ss != 0 {
-                    return Err(CUSPARSE_STATUS_INVALID_VALUE);
+                    return Err(cusparseError_t::INVALID_VALUE);
                 }
                 for r in 0..ss {
                     for k in 0..(e - b) / ss {
@@ -117,17 +117,17 @@ unsafe fn expand(a: &SpMat) -> Result<Expanded, cusparseStatus_t> {
             }
             nvals
         }
-        _ => return Err(CUSPARSE_STATUS_INTERNAL_ERROR),
+        _ => return Err(cusparseError_t::INTERNAL_ERROR),
     };
     Ok(Expanded { row, col, val, nvals })
 }
 
 /// op(A)'s CSR view of a blocked matrix
-pub(super) unsafe fn view(a: &SpMat, op: c_int) -> Result<View, cusparseStatus_t> {
+pub(super) unsafe fn view(a: &SpMat, op: cusparseOperation_t) -> Result<View, cusparseError_t> {
     let x = expand(a)?;
     let n = x.row.len();
     if n > i32::MAX as usize {
-        return Err(CUSPARSE_STATUS_NOT_SUPPORTED);
+        return Err(cusparseError_t::NOT_SUPPORTED);
     }
     let (rows, cols) = if op != OP_N { (a.cols, a.rows) } else { (a.rows, a.cols) };
     let (rowptr, colind, perm) = if op == OP_N {
@@ -158,70 +158,67 @@ pub(super) unsafe fn view(a: &SpMat, op: c_int) -> Result<View, cusparseStatus_t
 pub(super) unsafe fn to_dense(a: &SpMat, values: u64, rs: i64, cs: i64) -> R {
     let e = match a.vtype {
         CUDA_R_32F => 4,
-        CUDA_R_64F | 4 => 8,
-        5 => 16,
-        _ => return Err(CUSPARSE_STATUS_NOT_SUPPORTED),
+        CUDA_R_64F | CUDA_C_32F => 8,
+        CUDA_C_64F => 16,
+        _ => return Err(cusparseError_t::NOT_SUPPORTED),
     };
     let x = expand(a)?;
-    let (sp, sn) = agx::host_pointer(a.vals).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
-    let (dp, dn) = agx::host_pointer(values).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    let (sp, sn) = agx::host_pointer(a.vals).ok_or(cusparseError_t::INVALID_VALUE)?;
+    let (dp, dn) = agx::host_pointer(values).ok_or(cusparseError_t::INVALID_VALUE)?;
     if (sn as i64) < x.nvals * e {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     for ((&r, &c), &k) in x.row.iter().zip(x.col.iter()).zip(x.val.iter()) {
         let at = (r as i64 * rs + c as i64 * cs) * e;
         if at < 0 || at + e > dn as i64 {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
         std::ptr::copy_nonoverlapping(sp.add(k as usize * e as usize), dp.add(at as usize), e as usize);
     }
     Ok(())
 }
 
-unsafe fn out<T>(p: *mut T, v: T) -> R {
-    if p.is_null() {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
-    }
-    *p = v;
-    Ok(())
-}
-
-unsafe fn create_bsr(d: *mut cusparseSpMatDescr_t, brows: i64, bcols: i64, bnnz: i64, rb: i64, cb: i64,
-                     offsets: *const c_void, ind: *const c_void, vals: *const c_void, ot: c_int, it: c_int, base: c_int,
-                     vtype: c_int, order: c_int) -> R {
-    if rb <= 0 || cb <= 0 || brows < 0 || bcols < 0 || (order != ORDER_ROW && order != ORDER_COL) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+fn bsr(brows: i64, bcols: i64, bnnz: i64, rb: i64, cb: i64, offsets: *const c_void, ind: *const c_void,
+       vals: *const c_void, ot: cusparseIndexType_t, it: cusparseIndexType_t, base: cusparseIndexBase_t,
+       vtype: cudaDataType, order: cusparseOrder_t) -> Result<SpMat, cusparseError_t> {
+    if rb <= 0 || cb <= 0 || brows < 0 || bcols < 0 || order != ORDER_ROW && order != ORDER_COL {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (rows, cols) = (brows.checked_mul(rb), bcols.checked_mul(cb));
-    let (rows, cols) = (rows.ok_or(CUSPARSE_STATUS_INVALID_VALUE)?, cols.ok_or(CUSPARSE_STATUS_INVALID_VALUE)?);
-    new_mat(d, SpMat { format: Format::Bsr, rows, cols, nnz: bnnz, p0: offsets as u64, p1: ind as u64,
-                       vals: vals as u64, p0_type: ot, p1_type: it, base, vtype, attrs: [0; 2], ext: [rb, cb, order as i64] })
+    let (rows, cols) = (rows.ok_or(cusparseError_t::INVALID_VALUE)?, cols.ok_or(cusparseError_t::INVALID_VALUE)?);
+    let mut m = sp_mat(Format::Bsr, rows, cols, bnnz, offsets, ind, vals, ot, it, base, vtype);
+    m.ext = [rb, cb, order.0 as i64];
+    Ok(m)
 }
 
-unsafe fn create_bell(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, bs: i64, ell_cols: i64,
-                      ind: *const c_void, vals: *const c_void, it: c_int, base: c_int, vtype: c_int) -> R {
+fn bell(rows: i64, cols: i64, bs: i64, ell_cols: i64, ind: *const c_void, vals: *const c_void, it: cusparseIndexType_t,
+        base: cusparseIndexBase_t, vtype: cudaDataType) -> Result<SpMat, cusparseError_t> {
     if bs <= 0 || rows < 0 || ell_cols < 0 || rows % bs != 0 || ell_cols % bs != 0 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    new_mat(d, SpMat { format: Format::BlockedEll, rows, cols, nnz: rows * ell_cols, p0: 0, p1: ind as u64,
-                       vals: vals as u64, p0_type: it, p1_type: it, base, vtype, attrs: [0; 2], ext: [bs, ell_cols, 0] })
+    let nnz = rows * ell_cols;
+    let mut m = sp_mat(Format::BlockedEll, rows, cols, nnz, std::ptr::null(), ind, vals, it, it, base, vtype);
+    m.ext = [bs, ell_cols, 0];
+    Ok(m)
 }
 
-unsafe fn create_sell(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, size: i64, ss: i64,
-                      offsets: *const c_void, ind: *const c_void, vals: *const c_void, ot: c_int, it: c_int, base: c_int,
-                      vtype: c_int) -> R {
+fn sell(rows: i64, cols: i64, nnz: i64, size: i64, ss: i64, offsets: *const c_void, ind: *const c_void,
+        vals: *const c_void, ot: cusparseIndexType_t, it: cusparseIndexType_t, base: cusparseIndexBase_t,
+        vtype: cudaDataType) -> Result<SpMat, cusparseError_t> {
     if ss <= 0 || size < 0 || nnz > size {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    new_mat(d, SpMat { format: Format::SlicedEll, rows, cols, nnz, p0: offsets as u64, p1: ind as u64,
-                       vals: vals as u64, p0_type: ot, p1_type: it, base, vtype, attrs: [0; 2], ext: [ss, size, 0] })
+    let mut m = sp_mat(Format::SlicedEll, rows, cols, nnz, offsets, ind, vals, ot, it, base, vtype);
+    m.ext = [ss, size, 0];
+    Ok(m)
 }
 
-unsafe fn bell_get(m: *const SpMat, rows: *mut i64, cols: *mut i64, bs: *mut i64, ell_cols: *mut i64,
-                   ind: *mut *mut c_void, vals: *mut *mut c_void, it: *mut c_int, base: *mut c_int, vt: *mut c_int) -> R {
-    let m = m.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+unsafe fn bell_get(m: cusparseConstSpMatDescr_t, rows: *mut i64, cols: *mut i64, bs: *mut i64, ell_cols: *mut i64,
+                   ind: *mut *mut c_void, vals: *mut *mut c_void, it: &mut cusparseIndexType_t,
+                   base: &mut cusparseIndexBase_t, vt: &mut cudaDataType) -> R {
+    let m = d(m)?;
     if m.format != Format::BlockedEll {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     out(rows, m.rows)?;
     out(cols, m.cols)?;
@@ -229,60 +226,74 @@ unsafe fn bell_get(m: *const SpMat, rows: *mut i64, cols: *mut i64, bs: *mut i64
     out(ell_cols, m.ext[1])?;
     out(ind, m.p1 as *mut c_void)?;
     out(vals, m.vals as *mut c_void)?;
-    out(it, m.p1_type)?;
-    out(base, m.base)?;
-    out(vt, m.vtype)
+    (*it, *base, *vt) = (m.p1_type, m.base, m.vtype);
+    Ok(())
 }
 
-entry! {
-    fn cusparseCreateBsr(d: *mut cusparseSpMatDescr_t, brows: i64, bcols: i64, bnnz: i64, rb: i64, cb: i64,
-                         offsets: *mut c_void, ind: *mut c_void, vals: *mut c_void, ot: c_int, it: c_int, base: c_int,
-                         vtype: c_int, order: c_int) {
-        create_bsr(d, brows, bcols, bnnz, rb, cb, offsets, ind, vals, ot, it, base, vtype, order)
+pub(crate) unsafe fn create_bsr(d: &mut cusparseSpMatDescr_t, brows: i64, bcols: i64, bnnz: i64, rb: i64, cb: i64,
+                                offsets: *mut c_void, ind: *mut c_void, vals: *mut c_void, ot: cusparseIndexType_t,
+                                it: cusparseIndexType_t, base: cusparseIndexBase_t, vtype: cudaDataType,
+                                order: cusparseOrder_t) -> cusparseStatus_t {
+    new_mat(d, bsr(brows, bcols, bnnz, rb, cb, offsets, ind, vals, ot, it, base, vtype, order)?)
+}
+
+pub(crate) unsafe fn create_const_bsr(d: &mut cusparseConstSpMatDescr_t, brows: i64, bcols: i64, bnnz: i64, rb: i64,
+                                      cb: i64, offsets: *const c_void, ind: *const c_void, vals: *const c_void,
+                                      ot: cusparseIndexType_t, it: cusparseIndexType_t, base: cusparseIndexBase_t,
+                                      vtype: cudaDataType, order: cusparseOrder_t) -> cusparseStatus_t {
+    new_const_mat(d, bsr(brows, bcols, bnnz, rb, cb, offsets, ind, vals, ot, it, base, vtype, order)?)
+}
+
+// one matrix only: a batch of more answers NOT_SUPPORTED
+pub(crate) unsafe fn bsr_set_strided_batch(d: cusparseSpMatDescr_t, count: c_int, _offsets_stride: i64,
+                                           _cols_stride: i64, _vals_stride: i64) -> cusparseStatus_t {
+    let m = super::d(d)?;
+    if m.format != Format::Bsr || count < 1 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    fn cusparseCreateConstBsr(d: *mut cusparseSpMatDescr_t, brows: i64, bcols: i64, bnnz: i64, rb: i64, cb: i64,
-                              offsets: *const c_void, ind: *const c_void, vals: *const c_void, ot: c_int, it: c_int,
-                              base: c_int, vtype: c_int, order: c_int) {
-        create_bsr(d, brows, bcols, bnnz, rb, cb, offsets, ind, vals, ot, it, base, vtype, order)
+    if count > 1 {
+        return Err(fail("cuSPARSE: batches of BSR matrices are not supported", cusparseError_t::NOT_SUPPORTED));
     }
-    // one matrix only: a batch of more answers NOT_SUPPORTED
-    fn cusparseBsrSetStridedBatch(d: cusparseSpMatDescr_t, count: c_int, _offsets_stride: i64, _cols_stride: i64,
-                                  _vals_stride: i64) {
-        let m = d.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
-        if m.format != Format::Bsr || count < 1 {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
-        }
-        if count > 1 {
-            return Err(fail("cuSPARSE: batches of BSR matrices are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
-        }
-        Ok(())
-    }
-    fn cusparseCreateBlockedEll(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, bs: i64, ell_cols: i64,
-                                ind: *mut c_void, vals: *mut c_void, it: c_int, base: c_int, vtype: c_int) {
-        create_bell(d, rows, cols, bs, ell_cols, ind, vals, it, base, vtype)
-    }
-    fn cusparseCreateConstBlockedEll(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, bs: i64, ell_cols: i64,
-                                     ind: *const c_void, vals: *const c_void, it: c_int, base: c_int, vtype: c_int) {
-        create_bell(d, rows, cols, bs, ell_cols, ind, vals, it, base, vtype)
-    }
-    fn cusparseBlockedEllGet(d: cusparseSpMatDescr_t, rows: *mut i64, cols: *mut i64, bs: *mut i64,
-                             ell_cols: *mut i64, ind: *mut *mut c_void, vals: *mut *mut c_void, it: *mut c_int,
-                             base: *mut c_int, vt: *mut c_int) {
-        bell_get(d, rows, cols, bs, ell_cols, ind, vals, it, base, vt)
-    }
-    fn cusparseConstBlockedEllGet(d: cusparseConstSpMatDescr_t, rows: *mut i64, cols: *mut i64, bs: *mut i64,
-                                  ell_cols: *mut i64, ind: *mut *mut c_void, vals: *mut *mut c_void, it: *mut c_int,
-                                  base: *mut c_int, vt: *mut c_int) {
-        bell_get(d, rows, cols, bs, ell_cols, ind, vals, it, base, vt)
-    }
-    fn cusparseCreateSlicedEll(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, size: i64, ss: i64,
-                               offsets: *mut c_void, ind: *mut c_void, vals: *mut c_void, ot: c_int, it: c_int,
-                               base: c_int, vtype: c_int) {
-        create_sell(d, rows, cols, nnz, size, ss, offsets, ind, vals, ot, it, base, vtype)
-    }
-    fn cusparseCreateConstSlicedEll(d: *mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, size: i64, ss: i64,
-                                    offsets: *const c_void, ind: *const c_void, vals: *const c_void, ot: c_int,
-                                    it: c_int, base: c_int, vtype: c_int) {
-        create_sell(d, rows, cols, nnz, size, ss, offsets, ind, vals, ot, it, base, vtype)
-    }
+    Ok(())
+}
+
+pub(crate) unsafe fn create_blocked_ell(d: &mut cusparseSpMatDescr_t, rows: i64, cols: i64, bs: i64, ell_cols: i64,
+                                        ind: *mut c_void, vals: *mut c_void, it: cusparseIndexType_t,
+                                        base: cusparseIndexBase_t, vtype: cudaDataType) -> cusparseStatus_t {
+    new_mat(d, bell(rows, cols, bs, ell_cols, ind, vals, it, base, vtype)?)
+}
+
+pub(crate) unsafe fn create_const_blocked_ell(d: &mut cusparseConstSpMatDescr_t, rows: i64, cols: i64, bs: i64,
+                                              ell_cols: i64, ind: *const c_void, vals: *const c_void,
+                                              it: cusparseIndexType_t, base: cusparseIndexBase_t,
+                                              vtype: cudaDataType) -> cusparseStatus_t {
+    new_const_mat(d, bell(rows, cols, bs, ell_cols, ind, vals, it, base, vtype)?)
+}
+
+pub(crate) unsafe fn blocked_ell_get(d: cusparseSpMatDescr_t, rows: *mut i64, cols: *mut i64, bs: *mut i64,
+                                     ell_cols: *mut i64, ind: *mut *mut c_void, vals: *mut *mut c_void,
+                                     it: &mut cusparseIndexType_t, base: &mut cusparseIndexBase_t,
+                                     vt: &mut cudaDataType) -> cusparseStatus_t {
+    bell_get(d, rows, cols, bs, ell_cols, ind, vals, it, base, vt)
+}
+
+pub(crate) unsafe fn const_blocked_ell_get(d: cusparseConstSpMatDescr_t, rows: *mut i64, cols: *mut i64, bs: *mut i64,
+                                           ell_cols: *mut i64, ind: *mut *const c_void, vals: *mut *const c_void,
+                                           it: &mut cusparseIndexType_t, base: &mut cusparseIndexBase_t,
+                                           vt: &mut cudaDataType) -> cusparseStatus_t {
+    bell_get(d, rows, cols, bs, ell_cols, ind.cast(), vals.cast(), it, base, vt)
+}
+
+pub(crate) unsafe fn create_sliced_ell(d: &mut cusparseSpMatDescr_t, rows: i64, cols: i64, nnz: i64, size: i64, ss: i64,
+                                       offsets: *mut c_void, ind: *mut c_void, vals: *mut c_void,
+                                       ot: cusparseIndexType_t, it: cusparseIndexType_t, base: cusparseIndexBase_t,
+                                       vtype: cudaDataType) -> cusparseStatus_t {
+    new_mat(d, sell(rows, cols, nnz, size, ss, offsets, ind, vals, ot, it, base, vtype)?)
+}
+
+pub(crate) unsafe fn create_const_sliced_ell(d: &mut cusparseConstSpMatDescr_t, rows: i64, cols: i64, nnz: i64,
+                                             size: i64, ss: i64, offsets: *const c_void, ind: *const c_void,
+                                             vals: *const c_void, ot: cusparseIndexType_t, it: cusparseIndexType_t,
+                                             base: cusparseIndexBase_t, vtype: cudaDataType) -> cusparseStatus_t {
+    new_const_mat(d, sell(rows, cols, nnz, size, ss, offsets, ind, vals, ot, it, base, vtype)?)
 }

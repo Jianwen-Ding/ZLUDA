@@ -151,16 +151,10 @@ extern "C"
 // objc_msgSend / objc_msgSend_stret / objc_msgSend_fpret trampolines
 // ---------------------------------------------------------------------------
 #if defined(__x86_64__)
+// The trampolines keep every argument register (and %rax, the vector register count of a variadic call) across
+// zluda_shim_lookup, then jump to the method it returns.
 __asm__(R"(
-    .text
-    .globl objc_msgSend
-    .globl objc_msgSend_fpret
-    .type objc_msgSend, @function
-    .type objc_msgSend_fpret, @function
-objc_msgSend:
-objc_msgSend_fpret:
-    testq %rdi, %rdi
-    jz 1f
+    .macro SAVE_ARGS
     subq $0xc8, %rsp
     movq %rdi, 0x00(%rsp)
     movq %rsi, 0x08(%rsp)
@@ -177,7 +171,8 @@ objc_msgSend_fpret:
     movdqu %xmm5, 0x88(%rsp)
     movdqu %xmm6, 0x98(%rsp)
     movdqu %xmm7, 0xa8(%rsp)
-    call zluda_shim_lookup
+    .endm
+    .macro RESTORE_ARGS_AND_JUMP
     movq %rax, %r11
     movq 0x00(%rsp), %rdi
     movq 0x08(%rsp), %rsi
@@ -196,6 +191,20 @@ objc_msgSend_fpret:
     movdqu 0xa8(%rsp), %xmm7
     addq $0xc8, %rsp
     jmp *%r11
+    .endm
+
+    .text
+    .globl objc_msgSend
+    .globl objc_msgSend_fpret
+    .type objc_msgSend, @function
+    .type objc_msgSend_fpret, @function
+objc_msgSend:
+objc_msgSend_fpret:
+    testq %rdi, %rdi
+    jz 1f
+    SAVE_ARGS
+    call zluda_shim_lookup
+    RESTORE_ARGS_AND_JUMP
 1:
     xorl %eax, %eax
     xorl %edx, %edx
@@ -209,43 +218,11 @@ objc_msgSend_fpret:
 objc_msgSend_stret:
     testq %rsi, %rsi
     jz 2f
-    subq $0xc8, %rsp
-    movq %rdi, 0x00(%rsp)
-    movq %rsi, 0x08(%rsp)
-    movq %rdx, 0x10(%rsp)
-    movq %rcx, 0x18(%rsp)
-    movq %r8,  0x20(%rsp)
-    movq %r9,  0x28(%rsp)
-    movq %rax, 0x30(%rsp)
-    movdqu %xmm0, 0x38(%rsp)
-    movdqu %xmm1, 0x48(%rsp)
-    movdqu %xmm2, 0x58(%rsp)
-    movdqu %xmm3, 0x68(%rsp)
-    movdqu %xmm4, 0x78(%rsp)
-    movdqu %xmm5, 0x88(%rsp)
-    movdqu %xmm6, 0x98(%rsp)
-    movdqu %xmm7, 0xa8(%rsp)
+    SAVE_ARGS
     movq %rsi, %rdi
     movq %rdx, %rsi
     call zluda_shim_lookup
-    movq %rax, %r11
-    movq 0x00(%rsp), %rdi
-    movq 0x08(%rsp), %rsi
-    movq 0x10(%rsp), %rdx
-    movq 0x18(%rsp), %rcx
-    movq 0x20(%rsp), %r8
-    movq 0x28(%rsp), %r9
-    movq 0x30(%rsp), %rax
-    movdqu 0x38(%rsp), %xmm0
-    movdqu 0x48(%rsp), %xmm1
-    movdqu 0x58(%rsp), %xmm2
-    movdqu 0x68(%rsp), %xmm3
-    movdqu 0x78(%rsp), %xmm4
-    movdqu 0x88(%rsp), %xmm5
-    movdqu 0x98(%rsp), %xmm6
-    movdqu 0xa8(%rsp), %xmm7
-    addq $0xc8, %rsp
-    jmp *%r11
+    RESTORE_ARGS_AND_JUMP
 2:
     movq %rdi, %rax
     ret

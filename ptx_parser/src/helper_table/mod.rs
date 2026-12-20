@@ -60,48 +60,33 @@ impl<'i> Call<'i> {
         self.slots[1] = Some(op);
         self
     }
-    pub fn src(mut self, op: Op<'i>, t: ScalarType) -> Self {
+    fn push_src(mut self, op: Op<'i>, t: ast::Type, space: StateSpace) -> Self {
         let i = self.next_src;
-        if i >= 8 {
+        if i >= self.slots.len() {
             self.overflow = true;
             return self;
         }
-        self.data = self.data.with(i, t);
+        self.data = self.data.with_type(i, t, space);
         self.slots[i] = Some(op);
         self.next_src += 1;
         self
     }
-    pub fn src_space(mut self, op: Op<'i>, t: ScalarType, space: StateSpace) -> Self {
-        let i = self.next_src;
-        if i >= 8 {
-            self.overflow = true;
-            return self;
-        }
-        self.data = self.data.with_type(i, ast::Type::Scalar(t), space);
-        self.slots[i] = Some(op);
-        self.next_src += 1;
-        self
+    pub fn src(self, op: Op<'i>, t: ScalarType) -> Self {
+        self.push_src(op, ast::Type::Scalar(t), StateSpace::Reg)
+    }
+    pub fn src_space(self, op: Op<'i>, t: ScalarType, space: StateSpace) -> Self {
+        self.push_src(op, ast::Type::Scalar(t), space)
     }
     /// a vector source (`{a, b}`), padded with zeros to `n` elements
-    pub fn src_vec(mut self, op: Op<'i>, n: u8, t: ScalarType) -> Self {
-        let i = self.next_src;
-        if i >= 8 {
-            self.overflow = true;
-            return self;
-        }
+    pub fn src_vec(self, op: Op<'i>, n: u8, t: ScalarType) -> Self {
         let op = match op {
             ast::ParsedOperand::VecPack(mut v) => {
-                while v.len() < n as usize {
-                    v.push(Some(ast::RegOrImmediate::Imm(ast::ImmediateValue::U64(0))));
-                }
+                v.resize(v.len().max(n as usize), Some(ast::RegOrImmediate::Imm(ast::ImmediateValue::U64(0))));
                 ast::ParsedOperand::VecPack(v)
             }
             other => other,
         };
-        self.data = self.data.with_type(i, ast::Type::Vector(n, t), StateSpace::Reg);
-        self.slots[i] = Some(op);
-        self.next_src += 1;
-        self
+        self.push_src(op, ast::Type::Vector(n, t), StateSpace::Reg)
     }
     pub fn imm(self, v: u64) -> Self {
         self.src(imm(v), ScalarType::U32)

@@ -686,11 +686,7 @@ entry! {
     }
     fn cusolverSpGetStream(h: cusolverSpHandle_t, s: *mut *mut c_void) {
         let h = h.as_ref().ok_or(CUSOLVER_STATUS_NOT_INITIALIZED)?;
-        if s.is_null() {
-            return Err(CUSOLVER_STATUS_INVALID_VALUE);
-        }
-        *s = h.stream;
-        Ok(())
+        crate::out(s, h.stream, CUSOLVER_STATUS_INVALID_VALUE)
     }
     fn cusolverSpXcsrissymHost(h: cusolverSpHandle_t, m: c_int, nnz: c_int, d: Descr, rp: *const c_int, ep: *const c_int,
                                ci: *const c_int, out: *mut c_int) {

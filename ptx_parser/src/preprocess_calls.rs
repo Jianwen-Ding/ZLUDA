@@ -166,8 +166,6 @@ struct Func {
     end: usize,
     /// body range (inside the braces), None for a declaration
     body: Option<(usize, usize)>,
-    weak: bool,
-    ext: bool,
 }
 
 fn find_word(t: &str, w: &str, from: usize) -> Option<usize> {
@@ -209,9 +207,6 @@ fn functions(t: &str) -> Vec<Func> {
         while start > 0 && !matches!(b[start - 1], b';' | b'}' | b'\n') {
             start -= 1;
         }
-        let pre = &t[start..p];
-        let weak = pre.split_whitespace().any(|w| w == ".weak");
-        let ext = pre.split_whitespace().any(|w| w == ".extern");
         let kw = if entry { ".entry".len() } else { ".func".len() };
         let hstart = p + kw;
         // header ends at '{' or ';' at depth 0
@@ -252,7 +247,7 @@ fn functions(t: &str) -> Vec<Func> {
             (i + 1, None)
         };
         if let Some((name, sig, formals)) = parsed {
-            out.push(Func { name, sig, formals, entry, start, end, body, weak, ext });
+            out.push(Func { name, sig, formals, entry, start, end, body });
         }
         from = end.min(b.len());
     }

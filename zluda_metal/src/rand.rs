@@ -60,13 +60,6 @@ fn scrambled(ty: c_int) -> bool {
 
 type R = Result<(), curandStatus_t>;
 
-fn status(r: R) -> curandStatus_t {
-    match r {
-        Ok(()) => CURAND_STATUS_SUCCESS,
-        Err(e) => e,
-    }
-}
-
 fn fail(msg: impl std::fmt::Display, st: curandStatus_t) -> curandStatus_t {
     if std::env::var_os("ZLUDA_RAND_TRACE").is_some() || st == CURAND_STATUS_LAUNCH_FAILURE {
         eprintln!("[zluda rand] {msg}");
@@ -100,10 +93,8 @@ fn launch(name: &str, threads: u64, args: &[Arg]) -> R {
         return Err(CURAND_STATUS_LAUNCH_FAILURE);
     }
     let grid = threads.div_ceil(BLOCK as u64).clamp(1, 1 << 16) as u32;
-    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [BLOCK, 1, 1], args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CURAND_STATUS_LAUNCH_FAILURE)),
-    }
+    crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [BLOCK, 1, 1], args, 0))
+        .map_err(|crate::cuda::CUerror(e)| fail(format!("{name}: launch failed ({e})"), CURAND_STATUS_LAUNCH_FAILURE))
 }
 
 fn u32v(v: u32) -> Arg<'static> {
@@ -676,16 +667,7 @@ unsafe fn create(g: *mut curandGenerator_t, kind: c_int, host: bool) -> R {
 // ================================================================================================= entry points
 
 macro_rules! entry {
-    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "system" fn $name($($a: $t),*) -> curandStatus_t {
-            // the work already queued on the context's streams comes first (stream order); refused during a capture
-            if !crate::cuda::library_sync(stringify!($name)) {
-                return CURAND_STATUS_LAUNCH_FAILURE;
-            }
-            status((|| -> R { $body })())
-        }
-    )*};
+    ($($f:tt)*) => { library_entries!(curandStatus_t, CURAND_STATUS_SUCCESS, CURAND_STATUS_LAUNCH_FAILURE; $($f)*); };
 }
 
 entry! {
@@ -778,25 +760,13 @@ entry! {
         Ok(())
     }
     fn curandGetScrambleConstants32(c: *mut *const u32) {
-        if c.is_null() {
-            return Err(CURAND_STATUS_OUT_OF_RANGE);
-        }
-        *c = tables().2.as_ptr();
-        Ok(())
+        crate::out(c, tables().2.as_ptr(), CURAND_STATUS_OUT_OF_RANGE)
     }
     fn curandGetScrambleConstants64(c: *mut *const u64) {
-        if c.is_null() {
-            return Err(CURAND_STATUS_OUT_OF_RANGE);
-        }
-        *c = tables().3.as_ptr();
-        Ok(())
+        crate::out(c, tables().3.as_ptr(), CURAND_STATUS_OUT_OF_RANGE)
     }
     fn curandGetVersion(v: *mut c_int) {
-        if v.is_null() {
-            return Err(CURAND_STATUS_OUT_OF_RANGE);
-        }
-        *v = 10304;
-        Ok(())
+        crate::out(v, 10304, CURAND_STATUS_OUT_OF_RANGE)
     }
     fn curandGetProperty(kind: c_int, v: *mut c_int) {
         if v.is_null() {

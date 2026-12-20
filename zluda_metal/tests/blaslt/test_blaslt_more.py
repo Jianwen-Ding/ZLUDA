@@ -20,7 +20,7 @@ c_void_p, c_int, c_int64, c_uint64, c_size_t, c_uint32 = (ctypes.c_void_p, ctype
                                                           ctypes.c_uint64, ctypes.c_size_t, ctypes.c_uint32)
 INVALID, NOT_SUPPORTED = 7, 15
 R32F, R64F = tx.R32F, tx.R64F
-OPAQUE = {"desc": 256, "layout": 112, "pref": 96, "transform": 64, "emulation": 64}
+OPAQUE = {"desc": 256, "layout": 64, "pref": 64, "transform": 64, "emulation": 64}  # cuda_types' cublasLt*Opaque_t
 CASES = []
 
 
@@ -143,7 +143,7 @@ def matmul_in_place(s):
     st = storage("desc")
     assert l.cublasLtMatmulDescInit_internal(st, 8, tx.COMPUTE_32F, R32F) == INVALID
     assert l.cublasLtMatmulDescInit_internal(None, 256, tx.COMPUTE_32F, R32F) == INVALID
-    assert l.cublasLtMatrixLayoutInit_internal(storage("layout"), 112, 999, 2, 2, 2) == NOT_SUPPORTED
+    assert l.cublasLtMatrixLayoutInit_internal(storage("layout"), 64, 999, 2, 2, 2) == NOT_SUPPORTED
     assert l.cublasLtMatrixLayoutInit_internal(storage("layout"), 16, R32F, 2, 2, 2) == INVALID
     assert l.cublasLtMatmulPreferenceInit_internal(storage("pref"), 16) == INVALID
     desc = storage("desc")

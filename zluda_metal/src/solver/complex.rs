@@ -313,14 +313,14 @@ unsafe fn batch_piv(piv: *const c_int, i: usize, n: c_int) -> R<Option<Vec<i32>>
     Ok(Some(p))
 }
 
-unsafe fn cgetrf_batched<T: CElem>(h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int, piv: *mut c_int,
+unsafe fn cx_getrf_batched<T: CElem>(h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int, piv: *mut c_int,
                                    inf: *mut c_int, batch: c_int) -> R {
     let mut ih = internal(h)?;
     if n < 0 || lda < n.max(1) || inf.is_null() {
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
     for (i, &m) in ptrs(a, batch)?.iter().enumerate() {
-        let (p, r) = getrf::<T>(&mut *ih, n, n, m as u64, lda, !piv.is_null())?;
+        let (p, r) = getrf::<T>(ih.as_handle(), n, n, m as u64, lda, !piv.is_null())?;
         if !piv.is_null() {
             write_slice(piv.add(i * n as usize) as u64, &p).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
         }
@@ -329,7 +329,7 @@ unsafe fn cgetrf_batched<T: CElem>(h: cublasHandle_t, n: c_int, a: *const *mut c
     Ok(())
 }
 
-unsafe fn cgetrs_batched<T: CElem>(h: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int, a: *const *mut c_void,
+unsafe fn cx_getrs_batched<T: CElem>(h: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int, a: *const *mut c_void,
                                    lda: c_int, piv: *const c_int, b: *const *mut c_void, ldb: c_int, inf: *mut c_int,
                                    batch: c_int) -> R {
     let mut ih = internal(h)?;
@@ -358,13 +358,13 @@ unsafe fn cgetrs_batched<T: CElem>(h: cublasHandle_t, trans: c_int, n: c_int, nr
     let (am, bs) = (ptrs(a, batch)?, ptrs(b, batch)?);
     for i in 0..batch as usize {
         let p = batch_piv(piv, i, n)?;
-        getrs::<T>(&mut *ih, trans, n, nrhs, am[i] as u64, lda, p.as_deref(), bs[i] as u64, ldb)?;
+        getrs::<T>(ih.as_handle(), trans, n, nrhs, am[i] as u64, lda, p.as_deref(), bs[i] as u64, ldb)?;
     }
     Ok(())
 }
 
 /// C = inv(A) from getrf's factors: the identity solved by getrs; info[i] = j for U(j, j) = 0
-unsafe fn cgetri_batched<T: CElem>(h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int, piv: *const c_int,
+unsafe fn cx_getri_batched<T: CElem>(h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int, piv: *const c_int,
                                    c: *const *mut c_void, ldc: c_int, inf: *mut c_int, batch: c_int) -> R {
     let mut ih = internal(h)?;
     if n < 0 || lda < n.max(1) || ldc < n.max(1) || inf.is_null() {
@@ -386,13 +386,13 @@ unsafe fn cgetri_batched<T: CElem>(h: cublasHandle_t, n: c_int, a: *const *mut c
         }
         identity::<T>(cm[i] as u64, ldc, n)?;
         let p = batch_piv(piv, i, n)?;
-        getrs::<T>(&mut *ih, OP_N, n, n, am[i] as u64, lda, p.as_deref(), cm[i] as u64, ldc)?;
+        getrs::<T>(ih.as_handle(), OP_N, n, n, am[i] as u64, lda, p.as_deref(), cm[i] as u64, ldc)?;
     }
     Ok(())
 }
 
 /// Ainv = inv(A) (A kept): A copied, factored with pivoting, then the identity solved in Ainv
-unsafe fn cmatinv_batched<T: CElem>(h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
+unsafe fn cx_matinv_batched<T: CElem>(h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
                                     ainv: *const *mut c_void, ldi: c_int, inf: *mut c_int, batch: c_int) -> R {
     let mut ih = internal(h)?;
     // cuBLAS's matinvBatched is for n <= 32
@@ -406,29 +406,62 @@ unsafe fn cmatinv_batched<T: CElem>(h: cublasHandle_t, n: c_int, a: *const *mut 
             let col: Vec<T> = read_slice(ca::<T>(am[i] as u64, lda, 0, j), 2 * n as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
             write_slice(ca::<T>(lu.0, n, 0, j), &col).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
         }
-        let (p, r) = getrf::<T>(&mut *ih, n, n, lu.0, n.max(1), true)?;
+        let (p, r) = getrf::<T>(ih.as_handle(), n, n, lu.0, n.max(1), true)?;
         wr(inf.add(i), r)?;
         if r != 0 {
             continue;
         }
         identity::<T>(im[i] as u64, ldi, n)?;
-        getrs::<T>(&mut *ih, OP_N, n, n, lu.0, n.max(1), Some(&p), im[i] as u64, ldi)?;
+        getrs::<T>(ih.as_handle(), OP_N, n, n, lu.0, n.max(1), Some(&p), im[i] as u64, ldi)?;
     }
     Ok(())
 }
 
-cublas_sd! {
-    cublasCgetrfBatched cublasZgetrfBatched (h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
-        piv: *mut c_int, inf: *mut c_int, batch: c_int) => cgetrf_batched(h, n, a, lda, piv, inf, batch);
-    cublasCgetrsBatched cublasZgetrsBatched (h: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int,
-        a: *const *mut c_void, lda: c_int, piv: *const c_int, b: *const *mut c_void, ldb: c_int, inf: *mut c_int,
-        batch: c_int) => cgetrs_batched(h, trans, n, nrhs, a, lda, piv, b, ldb, inf, batch);
-    cublasCgetriBatched cublasZgetriBatched (h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
-        piv: *const c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, batch: c_int)
-        => cgetri_batched(h, n, a, lda, piv, c, ldc, inf, batch);
-    cublasCmatinvBatched cublasZmatinvBatched (h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
-        ainv: *const *mut c_void, ldi: c_int, inf: *mut c_int, batch: c_int)
-        => cmatinv_batched(h, n, a, lda, ainv, ldi, inf, batch);
+pub(crate) unsafe fn cgetrf_batched(h: cublasHandle_t, n: c_int, a: *const *mut cuComplex, lda: c_int, piv: *mut c_int,
+                                    inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_getrf_batched::<f32>(h, n, a as _, lda, piv, inf, batch))
+}
+
+pub(crate) unsafe fn zgetrf_batched(h: cublasHandle_t, n: c_int, a: *const *mut cuDoubleComplex, lda: c_int,
+                                    piv: *mut c_int, inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_getrf_batched::<f64>(h, n, a as _, lda, piv, inf, batch))
+}
+
+pub(crate) unsafe fn cgetrs_batched(h: cublasHandle_t, trans: cublasOperation_t, n: c_int, nrhs: c_int,
+                                    a: *const *const cuComplex, lda: c_int, piv: *const c_int, b: *const *mut cuComplex,
+                                    ldb: c_int, inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_getrs_batched::<f32>(h, trans.0 as c_int, n, nrhs, a as _, lda, piv, b as _, ldb, inf, batch))
+}
+
+pub(crate) unsafe fn zgetrs_batched(h: cublasHandle_t, trans: cublasOperation_t, n: c_int, nrhs: c_int,
+                                    a: *const *const cuDoubleComplex, lda: c_int, piv: *const c_int,
+                                    b: *const *mut cuDoubleComplex, ldb: c_int, inf: *mut c_int,
+                                    batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_getrs_batched::<f64>(h, trans.0 as c_int, n, nrhs, a as _, lda, piv, b as _, ldb, inf, batch))
+}
+
+pub(crate) unsafe fn cgetri_batched(h: cublasHandle_t, n: c_int, a: *const *const cuComplex, lda: c_int,
+                                    piv: *const c_int, c: *const *mut cuComplex, ldc: c_int, inf: *mut c_int,
+                                    batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_getri_batched::<f32>(h, n, a as _, lda, piv, c as _, ldc, inf, batch))
+}
+
+pub(crate) unsafe fn zgetri_batched(h: cublasHandle_t, n: c_int, a: *const *const cuDoubleComplex, lda: c_int,
+                                    piv: *const c_int, c: *const *mut cuDoubleComplex, ldc: c_int, inf: *mut c_int,
+                                    batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_getri_batched::<f64>(h, n, a as _, lda, piv, c as _, ldc, inf, batch))
+}
+
+pub(crate) unsafe fn cmatinv_batched(h: cublasHandle_t, n: c_int, a: *const *const cuComplex, lda: c_int,
+                                     ainv: *const *mut cuComplex, ldi: c_int, inf: *mut c_int,
+                                     batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_matinv_batched::<f32>(h, n, a as _, lda, ainv as _, ldi, inf, batch))
+}
+
+pub(crate) unsafe fn zmatinv_batched(h: cublasHandle_t, n: c_int, a: *const *const cuDoubleComplex, lda: c_int,
+                                     ainv: *const *mut cuDoubleComplex, ldi: c_int, inf: *mut c_int,
+                                     batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_matinv_batched::<f64>(h, n, a as _, lda, ainv as _, ldi, inf, batch))
 }
 
 // ------------------------------------------------------------------------------------------- QR (complex)

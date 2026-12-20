@@ -33,29 +33,36 @@ Everything is built and tested with clang.
 
 ## The CUDA driver API
 
-`src/cuda.rs` (modules, functions, launches) and `src/cuda/` implement the driver API from the documented
-semantics of the CUDA Driver API reference (every declaration is our own). `tests/driver/test_driver.py` checks
+The driver API is declared as upstream ZLUDA's `zluda` crate declares it: `cuda_macros::cuda_function_declarations!`
+exports every function of `cuda_types` from `src/lib.rs`, the implemented ones call
+`crate::cuda::<module>::<name>` (`cuda_macros::cuda_normalize_fn!`, e.g. `cuMemcpyHtoD_v2` is
+`memory::copy_hto_d_v2`), with their arguments converted by `zluda_common::FromCuda` (a NULL
+output pointer is `CUDA_ERROR_INVALID_VALUE` there), and the rest return `CUDA_ERROR_NOT_SUPPORTED`. Results are
+`cuda_types`' `CUresult` (`Result<(), CUerror>`). zluda_metal uses `cuda_types` and `zluda_common` without their
+`hip` feature, so nothing of ROCm is linked. The implementations follow the documented semantics of the CUDA Driver
+API reference. `src/cuda.rs` holds the modules, functions and launches shared by the entry points.
+`tests/driver/test_driver.py` checks
 each behavior below (about 500 checks, each group in its own process, AGX backend), with the documented behavior it
 asserts next to each check.
 
 | Area | Supported |
 | --- | --- |
-| Initialization (`cuda.rs`, `errors.rs`) | `cuInit` (flags must be 0), `CUDA_ERROR_NOT_INITIALIZED` before it from every call but `cuDriverGetVersion` / `cuGetErrorName` / `cuGetErrorString` / `cuGetProcAddress`, `CUDA_ERROR_DEINITIALIZED` from calls made after the driver's exit handler; every `CUresult` has its name and a description |
+| Initialization (`driver.rs`, `errors.rs`) | `cuInit` (flags must be 0), `CUDA_ERROR_NOT_INITIALIZED` before it from every call but `cuDriverGetVersion` / `cuGetErrorName` / `cuGetErrorString` / `cuGetProcAddress`, `CUDA_ERROR_DEINITIALIZED` from calls made after the driver's exit handler; every `CUresult` has its name and a description |
 | Devices (`device.rs`) | one device; `cuDeviceGetAttribute` answers every `CUdevice_attribute` (limits of the simulated M2 Max: 38 multiprocessors, 3072 threads / 64 KiB shared memory / 53248 registers each, 48 KiB shared per block, 64 KiB opt-in; `CUDA_ERROR_INVALID_VALUE` for values outside the enumeration), name, UUID, PCI bus id (and back), properties, peer queries (no peer) |
 | Contexts (`context.rs`) | a real per-thread context stack (`cuCtxCreate` v2 / v3 / v4, `Push` / `Pop` / `SetCurrent` / `GetCurrent`, `cuCtxDestroy` pops it if current, other threads then get `CUDA_ERROR_CONTEXT_IS_DESTROYED`); no implicit context (`CUDA_ERROR_INVALID_CONTEXT`); flags, id, API version, limits (`cuCtxSetLimit` / `GetLimit` for every `CUlimit`: the device runtime's, `src/device_rt.rs`), cache and shared memory configuration, stream priority range (0 .. -5); the primary context is reference counted (`Retain` / `Release` / `GetState` / `SetFlags`; released to 0 or `cuDevicePrimaryCtxReset` it frees its resources, a reset one stays retained); peer access returns the documented errors for a single device |
 | Resources | allocations, modules, streams and events belong to their context: destroying it (or releasing / resetting the primary context) frees them; handles are validated (`CUDA_ERROR_INVALID_HANDLE` for stale or bogus ones) |
-| Memory (`memory.rs`) | `cuMemAlloc` (0 bytes: `CUDA_ERROR_INVALID_VALUE`), `cuMemGetInfo` tracks what is allocated, `cuMemAllocPitch` (512-byte pitch), 1D / 2D / 3D copies and their async forms (`cuMemcpy2D`, `cuMemcpy3D`, unified `cuMemcpy`, peer copies), `cuMemsetD8/16/32`, `cuMemsetD2D8/16/32` and async forms, bounds checked; pinned (`cuMemAllocHost`, `cuMemHostAlloc`), registered (`cuMemHostRegister`, with the documented overlap errors) and managed (`cuMemAllocManaged`, `cuMemPrefetchAsync`, `cuMemAdvise`) memory is mapped for the device at its host address (zero copy: a kernel writes the host's buffer); `cuMemHostGetDevicePointer`, `cuMemHostGetFlags`; `cuPointerGetAttribute(s)` (every attribute; unknown pointers per the documented `cuPointerGetAttributes` defaults), `cuPointerSetAttribute` (SYNC_MEMOPS); the stream ordered allocator (`cuMemAllocAsync`, `cuMemFreeAsync` in stream order, the default memory pool and its attributes) |
-| Streams and events (`stream.rs`) | streams run their work in order: in the calling thread when idle, otherwise on the stream's worker thread, so `cuLaunchHostFunc` / `cuStreamAddCallback` run asynchronously and `cuStreamQuery` / `cuEventQuery` return `CUDA_ERROR_NOT_READY` while work waits behind them; the legacy default stream synchronizes with blocking streams, non-blocking ones are independent; `cuStreamWaitEvent` orders streams; priorities (clamped), flags, ids, context; `cuEventElapsedTime` measures the simulated GPU time (the AGX Performance Simulator's prediction of each kernel; kernels are timed once a timing event exists; `ZLUDA_EVENT_TIMING=wall` for host time) and returns the documented `INVALID_HANDLE` / `NOT_READY` errors |
-| Modules and functions (`cuda.rs`) | `cuModuleLoad(Data(Ex))`, `cuModuleGetFunctionCount`, `cuModuleEnumerateFunctions`, `cuModuleGetLoadingMode`; `cuFuncGetAttribute` for every attribute (registers and stack from the AGX code, PTX target version), `cuFuncSetAttribute` (dynamic shared memory opt-in, carveout, cluster hints; read-only ones rejected), `cuFuncGetName` / `GetModule` / `GetParamInfo` / `IsLoaded` |
+| Memory (`memory.rs`, `pointer.rs`) | `cuMemAlloc` (0 bytes: `CUDA_ERROR_INVALID_VALUE`), `cuMemGetInfo` tracks what is allocated, `cuMemAllocPitch` (512-byte pitch), 1D / 2D / 3D copies and their async forms (`cuMemcpy2D`, `cuMemcpy3D`, unified `cuMemcpy`, peer copies), `cuMemsetD8/16/32`, `cuMemsetD2D8/16/32` and async forms, bounds checked; pinned (`cuMemAllocHost`, `cuMemHostAlloc`), registered (`cuMemHostRegister`, with the documented overlap errors) and managed (`cuMemAllocManaged`, `cuMemPrefetchAsync`, `cuMemAdvise`) memory is mapped for the device at its host address (zero copy: a kernel writes the host's buffer); `cuMemHostGetDevicePointer`, `cuMemHostGetFlags`; `cuPointerGetAttribute(s)` (every attribute; unknown pointers per the documented `cuPointerGetAttributes` defaults), `cuPointerSetAttribute` (SYNC_MEMOPS); the stream ordered allocator (`cuMemAllocAsync`, `cuMemFreeAsync` in stream order, the default memory pool and its attributes) |
+| Streams and events (`stream.rs`, `event.rs`) | streams run their work in order: in the calling thread when idle, otherwise on the stream's worker thread, so `cuLaunchHostFunc` / `cuStreamAddCallback` run asynchronously and `cuStreamQuery` / `cuEventQuery` return `CUDA_ERROR_NOT_READY` while work waits behind them; the legacy default stream synchronizes with blocking streams, non-blocking ones are independent; `cuStreamWaitEvent` orders streams; priorities (clamped), flags, ids, context; `cuEventElapsedTime` measures the simulated GPU time (the AGX Performance Simulator's prediction of each kernel; kernels are timed once a timing event exists; `ZLUDA_EVENT_TIMING=wall` for host time) and returns the documented `INVALID_HANDLE` / `NOT_READY` errors |
+| Modules and functions (`module.rs`, `function.rs`, `cuda.rs`) | `cuModuleLoad(Data(Ex))`, `cuModuleGetFunctionCount`, `cuModuleEnumerateFunctions`, `cuModuleGetLoadingMode`; `cuFuncGetAttribute` for every attribute (registers and stack from the AGX code, PTX target version), `cuFuncSetAttribute` (dynamic shared memory opt-in, carveout, cluster hints; read-only ones rejected), `cuFuncGetName` / `GetModule` / `GetParamInfo` / `IsLoaded` |
 | Launches | grid, block and shared memory limits checked as CUDA does (the dynamic shared memory against the function's `MAX_DYNAMIC_SHARED_SIZE_BYTES`, registers against the core); the kernel's launch directives enforced (a block other than `.reqntid`'s or above `.maxntid`'s product fails, an `.explicitcluster` kernel needs cluster dimensions, a `.blocksareclusters` grid counts clusters); `cuLaunchCooperativeKernel` and `cuLaunchKernelEx`'s cooperative attribute (the grid must be co-resident by the occupancy model, and one block while the functional model runs blocks one after another, see the device runtime below: `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`), `cuLaunchKernelEx` with launch attributes; a launch whose shared memory (static and dynamic) exceeds the GPU's threadgroup memory (32 KiB on Apple GPUs, 64 KiB in the AGX model) runs the kernel recompiled with its shared memory in per-CTA device memory (barriers then order device memory; slower, cached per dynamic size; `ZLUDA_NO_SHARED_SPILL=1` reports `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` instead) |
-| Occupancy (`occupancy.rs`) | `cuOccupancyMaxActiveBlocksPerMultiprocessor(WithFlags)`, `cuOccupancyMaxPotentialBlockSize(WithFlags)` (with the block-size-to-shared-memory callback), `cuOccupancyAvailableDynamicSMemPerBlock`, from the simulator's occupancy model (registers, threads, shared memory) |
-| Library API (`library.rs`) | CUDA 12's context-independent `cuLibraryLoadData` / `LoadFromFile` / `Unload` / `GetKernel` / `GetModule` / `GetGlobal` / `GetKernelCount` / `EnumerateKernels`, `cuKernelGetFunction` / `GetAttribute` / `SetAttribute` / `GetName` / `GetLibrary` / `GetParamInfo`; a `CUkernel` launches directly; `cuLink*` with one PTX input |
+| Occupancy (`driver.rs`, `occupancy.rs`) | `cuOccupancyMaxActiveBlocksPerMultiprocessor(WithFlags)`, `cuOccupancyMaxPotentialBlockSize(WithFlags)` (with the block-size-to-shared-memory callback), `cuOccupancyAvailableDynamicSMemPerBlock`, from the simulator's occupancy model (registers, threads, shared memory) |
+| Library API (`library.rs`, `kernel.rs`, `link.rs`) | CUDA 12's context-independent `cuLibraryLoadData` / `LoadFromFile` / `Unload` / `GetKernel` / `GetModule` / `GetGlobal` / `GetKernelCount` / `EnumerateKernels`, `cuKernelGetFunction` / `GetAttribute` / `SetAttribute` / `GetName` / `GetLibrary` / `GetParamInfo`; a `CUkernel` launches directly; `cuLink*` with one PTX input |
+| Arrays, textures and surfaces (`array.rs`, `tex.rs`, `surf.rs`, `texture.rs`) | CUDA arrays (1D / 2D / 3D, layered, cubemap) and mipmapped arrays, copies to and from them, texture objects over arrays, mipmapped arrays and linear / pitched memory, surface objects over arrays; sampled in software on the device (`ptx/lib/metal_impl/texture.inc`) |
 | Graphs (`graph.rs`) | explicit graphs (kernel, memcpy, memset, host, empty, event record / wait nodes, dependencies, node and edge queries, clone), stream capture (`cuStreamBeginCapture` in the three modes, fork / join through events, `cuStreamIsCapturing`, `cuStreamGetCaptureInfo` v1-v3, the documented invalidation errors: synchronizing a capturing stream, unsafe calls in global mode, implicit legacy-stream dependencies, unjoined forks, isolation), `cuGraphInstantiate*`, `cuGraphLaunch` (nodes in a topological order on the stream) |
-| Entry points (`proc_address.rs`) | `cuGetProcAddress(_v2)` finds every exported `cu*` function, choosing among `_v2` / `_v3` / ... by the requested CUDA version, with the documented symbol status |
+| Entry points (`driver.rs`) | `cuGetProcAddress(_v2)` finds every exported `cu*` function through upstream's generated table (`zluda_bindgen/src/process_table.rs`), choosing among `_v2` / `_v3` / ... by the requested CUDA version, with the documented symbol status |
 
-Not implemented: CUDA arrays, textures and surfaces (`CU_MEMORYTYPE_ARRAY` copies return `CUDA_ERROR_NOT_SUPPORTED`),
-the virtual memory management API (`cuMemCreate`, `cuMemMap`, ...), IPC, external memory / semaphores, graphics
-interop, stream memory operations (`cuStreamWaitValue*`), launch-time thread block clusters, grid-wide
+Not implemented: the virtual memory management API (`cuMemCreate`, `cuMemMap`, ...), IPC, external memory /
+semaphores, graphics interop, launch-time thread block clusters, grid-wide
 synchronization inside a cooperative kernel (the functional model runs blocks one after another), graph updates
 (`cuGraphExec*SetParams`, `cuGraphExecUpdate`) and child graph nodes, linking several PTX inputs, and the CUDA
 runtime's private export tables (`cuGetExportTable`). Managed and mapped host memory need the AGX backend.
@@ -98,7 +105,8 @@ arithmetic and pointers stored in memory work unchanged.
 
 ## Building and testing (Linux, clang only)
 
-Requirements: Rust, clang/LLVM 18 with development files (`llvm-18-dev`), and a
+Requirements: Rust, clang/LLVM 18 with development files (`llvm-18-dev`),
+the `ptx` crate's git-lfs files (`git lfs pull`, as upstream ZLUDA requires), and a
 metal-cpp checkout (`METAL_CPP_DIR`, defaults to `../ext/metal-cpp` or a
 sibling `../../metal-cpp`). `.cargo/config.toml` points
 `ZLUDA_SYSTEM_LLVM_CONFIG` at `llvm-config-18`, which makes `llvm_zluda` link
@@ -133,14 +141,16 @@ ZLUDA_SYSTEM_LLVM_CONFIG=llvm-config-18 LIBRARY_PATH=/tmp/hipstub LD_LIBRARY_PAT
 The parser and pass tests then pass. The `_cuda` and `_amdgpu` tests need a
 GPU. The `_llvm` tests compare with LLVM IR printed by the ROCm LLVM on Windows
 (attribute syntax, and an `llvm.amdgcn.s.dcache.inv` call ZLUDA emits on Windows
-only), so they cannot match a Linux build. Of their 193 files, 148 match once
-numbering, attribute lines and that call are left out. The other 45 differ
-where this branch lowers an instruction differently: the exact helpers of
-`ptx_parser/src/helper_table` (half and directed-rounding arithmetic, `cvt`,
-the approximate functions, `bar.red`, video instructions, `bmsk`), `rem` by zero
-and of `INT_MIN` by -1, the `sub.cc` borrow, and `ld.global.nc` as an
-invariant load. Upstream's whole-module tests used three NVIDIA-compiled
-vectorAdd modules; `CLAUDE.md` rules such PTX out, so `vector_add_hand.ptx` and
+only), so they cannot match a Linux build. Compared with upstream's own output on
+the same LLVM (identifiers renumbered), every test generates the same IR except
+two deliberate fixes: integer `div` / `rem` by a register divisor guard against
+zero and `INT_MIN / -1` (LLVM leaves both undefined), and `ld.global.nc` is an invariant
+load. The helper lowering of `ptx_parser/src/helper_table` (half and
+directed-rounding arithmetic, `cvt`, the approximate functions, textures,
+`bar.red`, video instructions, ...) runs only through
+`ptx_parser::parse_module_checked_with_helpers`, which zluda_metal calls;
+`parse_module_checked` parses as upstream does, for the AMD route.
+Upstream's whole-module tests used three NVIDIA-compiled vectorAdd modules; `CLAUDE.md` rules such PTX out, so `vector_add_hand.ptx` and
 `debug_module_hand.ptx` (a `.target sm_80, debug` module with a local stack
 frame, a `.param` call block, `.file` / `.loc` with `inlined_at` and the DWARF
 `.section` forms of ISA 11.6.2) take their place, written by hand.
@@ -225,6 +235,10 @@ passes `-agx-uniform-constants -agx-launch-divisors` (wide constants and launch-
 registers). Constants may sit anywhere in u0-u255: the simulator once dropped bit 8 of a compare-and-select's
 uniform source (u128 and up read u0-u127; cuRAND's Sobol f64 normals were off by up to 6%), fixed in
 AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
+Every cuBLAS entry point is declared by `cuda_macros::cublas_function_declarations!` (`cuda_types::cublas`'s
+types; `cublasGetVersion` / `cublasGetProperty` report 12.4.0, the libcublas.so.12 this stands in for); the ones not
+implemented (`SetEnvironmentMode`, `Uint8gemmBias`) answer `CUBLAS_STATUS_NOT_SUPPORTED`. cublasXt and the
+fixed-point emulation settings, which `cuda_types::cublas` does not declare, are exported alongside.
 
 * handle, stream, pointer mode (host and device scalars), math mode, atomics mode, SM count target, workspace,
   `GetProperty`, `GetCudartVersion`; `Set/GetVector`, `Set/GetMatrix` and their `Async` forms (synchronous)
@@ -279,7 +293,9 @@ Twiddles are computed in f64 on the host, once per plan. `tests/fft/test_fft.py`
 (205 cases); `tests/fft/test_fft_api.py`, from the dreamy-clarke line, the plan API's argument and handle rules
 (a handle is made once: a second `cufftMakePlan*` answers `CUFFT_INVALID_PLAN`, and a `cufftSetAutoAllocation`
 or `cufftSetStream` made before the plan is kept). `tests/fft/test_fft_xt_more.py` checks the Xt descriptor API (round trips against numpy.fft) and the
-other Xt entry points' statuses.
+other Xt entry points' statuses. Every cuFFT entry point is declared by `cuda_macros::cufft_function_declarations!`
+(`cuda_types::cufft`'s types; `cufftGetVersion` / `cufftGetProperty` report 11.2, the libcufft.so.11 of CUDA 12); the others
+(`cufftMakePlanGuru64`, `cufftXtMakePlanGuru64`, `cufftEnterCS`, `cufftLeaveCS`) answer `CUFFT_NOT_SUPPORTED`.
 
 * `cufftCreate Destroy Plan1d Plan2d Plan3d PlanMany MakePlan1d MakePlan2d MakePlan3d MakePlanMany MakePlanMany64
   Estimate* GetSize* SetWorkArea SetAutoAllocation SetStream GetVersion GetProperty`
@@ -313,6 +329,10 @@ arrays for CSR with 32-bit indices and op N, otherwise a CSR structure of op(A) 
 counting sort; the values are reached through its permutation). Each row is summed in order: deterministic
 results. `tests/sparse/test_sparse.py` checks it against numpy (410 cases), `tests/sparse/test_sparse_api.py` (18
 cases, from the dreamy-clarke line) the complex types, sparse vectors and conversions against scipy.
+Every cuSPARSE entry point is declared by `cuda_macros::cusparse_function_declarations!` (`cuda_types::cusparse`'s
+types; `cusparseGetVersion` / `cusparseGetProperty` report 12.5.0, the libcusparse.so.12 this stands in for); the
+ones not implemented (`SpMMOp`, `SpMMOp_createPlan`, `SpMMOp_destroyPlan`) answer `CUSPARSE_STATUS_NOT_SUPPORTED`.
+The H prune family and SpGEAM, which `cuda_types::cusparse` does not declare, are exported alongside.
 
 * handle, stream, pointer mode, version, `GetProperty`, error names; the legacy matrix descriptor (`Create/
   DestroyMatDescr`, `SetMatType/FillMode/DiagType/IndexBase`)
@@ -420,6 +440,10 @@ in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorit
 `tests/blaslt/test_blaslt.py` checks it against numpy (311 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
 the dreamy-clarke line) types, transposes and orders again, `tests/blaslt/test_blaslt_more.py` (5 cases) the helper
 API of `src/blaslt/more.rs`.
+Every cuBLASLt entry point is declared by `cuda_macros::cublaslt_function_declarations!` (`cuda_types::cublaslt`'s
+types; `cublasLtGetVersion` / `cublasLtGetProperty` report 12.4.0, the libcublasLt.so.12 this stands in for), and
+all of them are implemented. The `*ForStream` variants, the `*Init` functions without a size, the grouped layouts and
+the emulation descriptor, which `cuda_types::cublaslt` does not declare, are exported alongside.
 
 * `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
   scale type, pointer mode, transposes, epilogue, bias pointer and batch stride), `MatrixLayoutCreate/Destroy/Set/
@@ -711,7 +735,9 @@ factors' fill: reorder first with the reorderings above and `Xcsrperm`, as with 
 
 Exported from this library for a `libnvidia-ml.so.1` link, written from the documented NVML API: init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,
 memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists
-(empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`. `tests/nvml/test_nvml.py`.
+(empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`. Every NVML entry point
+is declared by `cuda_macros::nvml_function_declarations!` (`cuda_types::nvml`'s types); the others answer
+`NVML_ERROR_NOT_SUPPORTED`. `tests/nvml/test_nvml.py`.
 
 ### cuDNN (`src/dnn.rs`)
 
@@ -719,7 +745,12 @@ cuDNN's legacy descriptor API (through a `libcudnn.so.9` link; signatures and en
 bindings), on cuBLAS's GEMMs and its own kernels (MLIR, `dnn/gen_kernels.py` on `mlir/mlirgen.py`, `dnn/build.sh`,
 checked-in `dnn/zluda_dnn.agx.o`). Float, double and half tensors (half computed in float), any strides (up to 8
 dimensions for the pointwise ops and reductions), broadcasting where cuDNN allows it, and `alpha` / `beta` blending throughout (the output is not read
-when `beta` is 0):
+when `beta` is 0). Every cuDNN 9 entry point is declared by `cuda_macros::cudnn9_function_declarations!`
+(`cuda_types::cudnn9`'s types; `cudnnGetVersion` / `cudnnGetProperty` report 9.10.0, the libcudnn.so.9 this stands in
+for); the ones not implemented (CTC loss, multi-head attention, fused ops, sequence data, spatial transformers,
+tensor transforms, the normalization API and others) answer `CUDNN_STATUS_NOT_SUPPORTED`. cuDNN 8's sub-library
+version checks, `cudnnSubquadraticOpsVersionCheck` and `cudnnGetExecutionPlanWorkspaceSize`, which `cuda_types::cudnn9`
+does not declare, are exported alongside:
 
 * Convolution forward, backward data, backward filter and backward bias, 1 to 3 spatial dimensions, with padding, strides,
   dilation, groups, convolution or cross-correlation, NCHW / NHWC or any strides: im2col into column chunks of at

@@ -71,15 +71,15 @@ fn f64_to_f16(x: f64) -> u16 {
     sign | r as u16
 }
 
-unsafe fn rp(pt: PT, p: u64, n: usize) -> Result<Vec<f64>, cusparseStatus_t> {
+unsafe fn rp(pt: PT, p: u64, n: usize) -> Result<Vec<f64>, cusparseError_t> {
     if n == 0 {
         return Ok(vec![]);
     }
     let w = pt.size();
     if !valid(p, (n * w) as u64) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    let b = agx::host_pointer(p).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?.0 as *const u8;
+    let b = agx::host_pointer(p).ok_or(cusparseError_t::INVALID_VALUE)?.0 as *const u8;
     Ok((0..n)
         .map(|k| {
             let q = b.add(k * w);
@@ -98,9 +98,9 @@ unsafe fn wp(pt: PT, p: u64, v: &[f64]) -> R {
     }
     let w = pt.size();
     if !valid(p, (v.len() * w) as u64) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    let b = agx::host_pointer(p).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?.0;
+    let b = agx::host_pointer(p).ok_or(cusparseError_t::INVALID_VALUE)?.0;
     for (k, &x) in v.iter().enumerate() {
         let q = b.add(k * w);
         match pt {
@@ -113,9 +113,9 @@ unsafe fn wp(pt: PT, p: u64, v: &[f64]) -> R {
 }
 
 /// the threshold: host or device memory by the pointer mode, of the value type
-unsafe fn threshold(h: &Handle, pt: PT, p: *const c_void) -> Result<f64, cusparseStatus_t> {
+unsafe fn threshold(h: &Handle, pt: PT, p: *const c_void) -> Result<f64, cusparseError_t> {
     if p.is_null() {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     if h.pointer_mode == POINTER_MODE_DEVICE {
         Ok(rp(pt, p as u64, 1)?[0])
@@ -130,9 +130,9 @@ unsafe fn threshold(h: &Handle, pt: PT, p: *const c_void) -> Result<f64, cuspars
 
 /// the threshold of a percentage, as cuSPARSE documents it: the magnitudes ascending, the one at
 /// ceil(count percentage / 100) - 1 (clamped to the range)
-fn pct_threshold(mut mags: Vec<f64>, pct: f32) -> Result<f64, cusparseStatus_t> {
+fn pct_threshold(mut mags: Vec<f64>, pct: f32) -> Result<f64, cusparseError_t> {
     if !(0.0..=100.0).contains(&pct) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     if mags.is_empty() {
         return Ok(0.0);
@@ -145,20 +145,20 @@ fn pct_threshold(mut mags: Vec<f64>, pct: f32) -> Result<f64, cusparseStatus_t> 
 /// the source of a prune: a dense m x n matrix or a CSR matrix
 enum Src {
     Dense { a: u64, lda: c_int },
-    Csr { nnz: c_int, descr: *const MatDescr, val: u64, rp: u64, ci: u64 },
+    Csr { nnz: c_int, descr: cusparseMatDescr_t, val: u64, rp: u64, ci: u64 },
 }
 
 /// rows of (column, value) kept: |value| > t (t from the threshold, or from the percentage)
 unsafe fn pruned(pt: PT, m: c_int, n: c_int, src: &Src, t: Option<f64>, pct: Option<f32>)
-                 -> Result<Vec<Vec<(i32, f64)>>, cusparseStatus_t> {
+                 -> Result<Vec<Vec<(i32, f64)>>, cusparseError_t> {
     if m < 0 || n < 0 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (mu, nu) = (m as usize, n as usize);
     let rows: Vec<Vec<(i32, f64)>> = match *src {
         Src::Dense { a, lda } => {
             if lda < m.max(1) {
-                return Err(CUSPARSE_STATUS_INVALID_VALUE);
+                return Err(cusparseError_t::INVALID_VALUE);
             }
             let ld = lda as usize;
             let v = if mu * nu == 0 { vec![] } else { rp(pt, a, ld * (nu - 1) + mu)? };
@@ -174,14 +174,14 @@ unsafe fn pruned(pt: PT, m: c_int, n: c_int, src: &Src, t: Option<f64>, pct: Opt
     let t = match (t, pct) {
         (Some(t), _) => t,
         (None, Some(p)) => pct_threshold(rows.iter().flatten().map(|e| e.1.abs()).collect(), p)?,
-        _ => return Err(CUSPARSE_STATUS_INVALID_VALUE),
+        _ => return Err(cusparseError_t::INVALID_VALUE),
     };
     Ok(rows.into_iter().map(|r| r.into_iter().filter(|e| e.1.abs() > t).collect()).collect())
 }
 
 /// the Nnz step (row offsets and total) or the whole prune (values and columns too)
 unsafe fn prune(h: cusparseHandle_t, pt: PT, m: c_int, n: c_int, src: Src, thr: *const c_void, pct: Option<f32>,
-                dc: *const MatDescr, vc: u64, rpc: u64, cic: u64, total: *mut c_int) -> R {
+                dc: cusparseMatDescr_t, vc: u64, rpc: u64, cic: u64, total: *mut c_int) -> R {
     let hd = handle(h)?;
     let t = if pct.is_none() { Some(threshold(hd, pt, thr)?) } else { None };
     let bc = base_of(dc)?;
@@ -192,7 +192,7 @@ unsafe fn prune(h: cusparseHandle_t, pt: PT, m: c_int, n: c_int, src: Src, thr: 
     }
     wi(rpc, &off)?;
     if total.is_null() && cic == 0 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     if !total.is_null() {
         return out_int(hd, total, off.last().unwrap() - bc);
@@ -205,7 +205,6 @@ unsafe fn prune(h: cusparseHandle_t, pt: PT, m: c_int, n: c_int, src: Src, thr: 
 
 /// pruneInfo_t (nothing kept)
 pub struct PruneInfo;
-pub type pruneInfo_t = *mut PruneInfo;
 
 // -------------------------------------------------------------------------------------------- csru2csr
 
@@ -213,12 +212,11 @@ pub type pruneInfo_t = *mut PruneInfo;
 pub struct Csru2csrInfo {
     perm: Vec<usize>,
 }
-pub type csru2csrInfo_t = *mut Csru2csrInfo;
 
-unsafe fn csru2csr(h: cusparseHandle_t, vt: VT, m: c_int, _n: c_int, nnz: c_int, descr: *const MatDescr, val: u64,
+unsafe fn csru2csr(h: cusparseHandle_t, vt: VT, m: c_int, _n: c_int, nnz: c_int, descr: cusparseMatDescr_t, val: u64,
                    rpa: u64, ci: u64, info: csru2csrInfo_t) -> R {
     handle(h)?;
-    let inf = info.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    let inf = d(info)?;
     let base = base_of(descr)?;
     let (ptr, ind) = csr(rpa, ci, m, nnz, base)?;
     let v = rv(vt, val, nnz as usize)?;
@@ -233,14 +231,14 @@ unsafe fn csru2csr(h: cusparseHandle_t, vt: VT, m: c_int, _n: c_int, nnz: c_int,
 }
 
 /// csr2csru: the columns and values back in the order csru2csr found them
-unsafe fn csr2csru(h: cusparseHandle_t, vt: VT, m: c_int, _n: c_int, nnz: c_int, descr: *const MatDescr, val: u64,
+unsafe fn csr2csru(h: cusparseHandle_t, vt: VT, m: c_int, _n: c_int, nnz: c_int, descr: cusparseMatDescr_t, val: u64,
                    rpa: u64, ci: u64, info: csru2csrInfo_t) -> R {
     handle(h)?;
-    let inf = info.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    let inf = d(info)?;
     let base = base_of(descr)?;
     let (_, ind) = csr(rpa, ci, m, nnz, base)?;
     if inf.perm.len() != nnz as usize {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let v = rv(vt, val, nnz as usize)?;
     let (mut oi, mut ov) = (vec![0i32; ind.len()], vec![Cx::ZERO; v.len()]);
@@ -256,20 +254,25 @@ unsafe fn csr2csru(h: cusparseHandle_t, vt: VT, m: c_int, _n: c_int, nnz: c_int,
 
 /// cusparseColorInfo_t (nothing kept)
 pub struct ColorInfo;
-pub type cusparseColorInfo_t = *mut ColorInfo;
+
+opaque! {
+    pruneInfo => PruneInfo,
+    csru2csrInfo => Csru2csrInfo,
+    cusparseColorInfo => ColorInfo,
+}
 
 /// a greedy coloring of the rows (rows i and j adjacent when A(i, j) or A(j, i) is stored): every row colored,
 /// colors from 0, rows in order; reordering (when given) the rows grouped by color, with the base
-unsafe fn csrcolor(h: cusparseHandle_t, vt: VT, m: c_int, nnz: c_int, descr: *const MatDescr, rpa: u64, ci: u64,
+unsafe fn csrcolor(h: cusparseHandle_t, vt: VT, m: c_int, nnz: c_int, descr: cusparseMatDescr_t, rpa: u64, ci: u64,
                    frac: *const c_void, ncolors: *mut c_int, coloring: u64, reordering: u64) -> R {
     let hd = handle(h)?;
     let base = base_of(descr)?;
     if frac.is_null() || coloring == 0 {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let f = scalar_v(hd, frac, if vt.double() { VT::D } else { VT::S })?.0;
     if !(0.0..=1.0).contains(&f) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (ptr, ind) = csr(rpa, ci, m, nnz, base)?;
     let mu = m as usize;
@@ -308,7 +311,7 @@ unsafe fn csrcolor(h: cusparseHandle_t, vt: VT, m: c_int, nnz: c_int, descr: *co
 // -------------------------------------------------------------------------------------------------- Rot
 
 /// x := c x + s y(ind), y(ind) := c y(ind) - s x (the old x)
-unsafe fn rot(h: cusparseHandle_t, c: *const c_void, s: *const c_void, x: cusparseSpVecDescr_t,
+unsafe fn givens(h: cusparseHandle_t, c: *const c_void, s: *const c_void, x: cusparseSpVecDescr_t,
               y: cusparseDnVecDescr_t) -> R {
     let hd = handle(h)?;
     let (x, y) = (d(x)?, d(y)?);
@@ -322,9 +325,9 @@ unsafe fn rot(h: cusparseHandle_t, c: *const c_void, s: *const c_void, x: cuspar
     let mut xv = rv(vt, x.vals, x.nnz as usize)?;
     let mut yv = rv(vt, y.values, y.size as usize)?;
     for (k, &i) in ind.iter().enumerate() {
-        let i = (i - x.base as i64) as usize;
+        let i = (i - x.base.0 as i64) as usize;
         if i >= yv.len() {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
         let (xo, yo) = (xv[k], yv[i]);
         xv[k] = cv.mul(xo).add(sv.mul(yo));
@@ -336,109 +339,110 @@ unsafe fn rot(h: cusparseHandle_t, c: *const c_void, s: *const c_void, x: cuspar
 
 // ------------------------------------------------------------------------------------------------ entries
 
-entry! {
-    fn cusparseCreatePruneInfo(p: *mut pruneInfo_t) {
-        out(p, Box::into_raw(Box::new(PruneInfo)))
-    }
-    fn cusparseDestroyPruneInfo(p: pruneInfo_t) {
-        if !p.is_null() {
-            drop(Box::from_raw(p));
-        }
-        Ok(())
-    }
-    fn cusparseCreateCsru2csrInfo(p: *mut csru2csrInfo_t) {
-        out(p, Box::into_raw(Box::new(Csru2csrInfo { perm: Vec::new() })))
-    }
-    fn cusparseDestroyCsru2csrInfo(p: csru2csrInfo_t) {
-        if !p.is_null() {
-            drop(Box::from_raw(p));
-        }
-        Ok(())
-    }
-    fn cusparseCreateColorInfo(p: *mut cusparseColorInfo_t) {
-        out(p, Box::into_raw(Box::new(ColorInfo)))
-    }
-    fn cusparseDestroyColorInfo(p: cusparseColorInfo_t) {
-        if !p.is_null() {
-            drop(Box::from_raw(p));
-        }
-        Ok(())
-    }
-    fn cusparseRot(h: cusparseHandle_t, c: *const c_void, s: *const c_void, x: cusparseSpVecDescr_t,
-                   y: cusparseDnVecDescr_t) {
-        rot(h, c, s, x, y)
-    }
+pub(crate) unsafe fn create_prune_info(p: &mut pruneInfo_t) -> cusparseStatus_t {
+    *p = wrap(PruneInfo);
+    Ok(())
 }
 
-/// the prune entries of one value type
+pub(crate) unsafe fn destroy_prune_info(p: pruneInfo_t) -> cusparseStatus_t {
+    free(p);
+    Ok(())
+}
+
+pub(crate) unsafe fn create_csru2csr_info(p: &mut csru2csrInfo_t) -> cusparseStatus_t {
+    *p = wrap(Csru2csrInfo { perm: Vec::new() });
+    Ok(())
+}
+
+pub(crate) unsafe fn destroy_csru2csr_info(p: csru2csrInfo_t) -> cusparseStatus_t {
+    free(p);
+    Ok(())
+}
+
+pub(crate) unsafe fn create_color_info(p: &mut cusparseColorInfo_t) -> cusparseStatus_t {
+    *p = wrap(ColorInfo);
+    Ok(())
+}
+
+pub(crate) unsafe fn destroy_color_info(p: cusparseColorInfo_t) -> cusparseStatus_t {
+    free(p);
+    Ok(())
+}
+
+pub(crate) unsafe fn rot(h: cusparseHandle_t, c: *const c_void, s: *const c_void, x: cusparseSpVecDescr_t,
+                         y: cusparseDnVecDescr_t) -> cusparseStatus_t {
+    givens(h, c, s, x, y)
+}
+
+/// the prune entries of one value type ($v, as cuda_types declares them), through $wrap (implementations or undeclared)
 macro_rules! prune_entries {
-    ($pt:expr => $d2b:ident $d2nnz:ident $d2:ident $c2b:ident $c2nnz:ident $c2:ident
+    ($wrap:ident, $v:ty, $pt:expr => $d2b:ident $d2nnz:ident $d2:ident $c2b:ident $c2nnz:ident $c2:ident
                  $pd2b:ident $pd2nnz:ident $pd2:ident $pc2b:ident $pc2nnz:ident $pc2:ident) => {
-        entry! {
-            fn $d2b(h: cusparseHandle_t, _m: c_int, _n: c_int, _a: *const c_void, _lda: c_int, _t: *const c_void,
-                    _dc: *const MatDescr, _vc: *const c_void, _rpc: *const c_int, _cic: *const c_int,
+        $wrap! {
+            fn $d2b(h: cusparseHandle_t, _m: c_int, _n: c_int, _a: *const $v, _lda: c_int, _t: *const $v,
+                    _dc: cusparseMatDescr_t, _vc: *const $v, _rpc: *const c_int, _cic: *const c_int,
                     size: *mut usize) {
                 buf_size(h, size)
             }
-            fn $d2nnz(h: cusparseHandle_t, m: c_int, n: c_int, a: *const c_void, lda: c_int, t: *const c_void,
-                      dc: *const MatDescr, rpc: *mut c_int, total: *mut c_int, _buf: *mut c_void) {
-                prune(h, $pt, m, n, Src::Dense { a: a as u64, lda }, t, None, dc, 0, rpc as u64, 0, total)
+            fn $d2nnz(h: cusparseHandle_t, m: c_int, n: c_int, a: *const $v, lda: c_int, t: *const $v,
+                      dc: cusparseMatDescr_t, rpc: *mut c_int, total: *mut c_int, _buf: *mut c_void) {
+                prune(h, $pt, m, n, Src::Dense { a: a as u64, lda }, t.cast(), None, dc, 0, rpc as u64, 0, total)
             }
-            fn $d2(h: cusparseHandle_t, m: c_int, n: c_int, a: *const c_void, lda: c_int, t: *const c_void,
-                   dc: *const MatDescr, vc: *mut c_void, rpc: *mut c_int, cic: *mut c_int, _buf: *mut c_void) {
-                prune(h, $pt, m, n, Src::Dense { a: a as u64, lda }, t, None, dc, vc as u64, rpc as u64, cic as u64,
-                      std::ptr::null_mut())
+            fn $d2(h: cusparseHandle_t, m: c_int, n: c_int, a: *const $v, lda: c_int, t: *const $v,
+                   dc: cusparseMatDescr_t, vc: *mut $v, rpc: *const c_int, cic: *mut c_int, _buf: *mut c_void) {
+                prune(h, $pt, m, n, Src::Dense { a: a as u64, lda }, t.cast(), None, dc, vc as u64, rpc as u64,
+                      cic as u64, std::ptr::null_mut())
             }
-            fn $c2b(h: cusparseHandle_t, _m: c_int, _n: c_int, _nnz: c_int, _da: *const MatDescr,
-                    _va: *const c_void, _rpa: *const c_int, _cia: *const c_int, _t: *const c_void,
-                    _dc: *const MatDescr, _vc: *const c_void, _rpc: *const c_int, _cic: *const c_int,
+            fn $c2b(h: cusparseHandle_t, _m: c_int, _n: c_int, _nnz: c_int, _da: cusparseMatDescr_t,
+                    _va: *const $v, _rpa: *const c_int, _cia: *const c_int, _t: *const $v,
+                    _dc: cusparseMatDescr_t, _vc: *const $v, _rpc: *const c_int, _cic: *const c_int,
                     size: *mut usize) {
                 buf_size(h, size)
             }
-            fn $c2nnz(h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: *const MatDescr, va: *const c_void,
-                      rpa: *const c_int, cia: *const c_int, t: *const c_void, dc: *const MatDescr, rpc: *mut c_int,
+            fn $c2nnz(h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: cusparseMatDescr_t, va: *const $v,
+                      rpa: *const c_int, cia: *const c_int, t: *const $v, dc: cusparseMatDescr_t, rpc: *mut c_int,
                       total: *mut c_int, _buf: *mut c_void) {
                 let src = Src::Csr { nnz, descr: da, val: va as u64, rp: rpa as u64, ci: cia as u64 };
-                prune(h, $pt, m, n, src, t, None, dc, 0, rpc as u64, 0, total)
+                prune(h, $pt, m, n, src, t.cast(), None, dc, 0, rpc as u64, 0, total)
             }
-            fn $c2(h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: *const MatDescr, va: *const c_void,
-                   rpa: *const c_int, cia: *const c_int, t: *const c_void, dc: *const MatDescr, vc: *mut c_void,
-                   rpc: *mut c_int, cic: *mut c_int, _buf: *mut c_void) {
+            fn $c2(h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: cusparseMatDescr_t, va: *const $v,
+                   rpa: *const c_int, cia: *const c_int, t: *const $v, dc: cusparseMatDescr_t, vc: *mut $v,
+                   rpc: *const c_int, cic: *mut c_int, _buf: *mut c_void) {
                 let src = Src::Csr { nnz, descr: da, val: va as u64, rp: rpa as u64, ci: cia as u64 };
-                prune(h, $pt, m, n, src, t, None, dc, vc as u64, rpc as u64, cic as u64, std::ptr::null_mut())
+                prune(h, $pt, m, n, src, t.cast(), None, dc, vc as u64, rpc as u64, cic as u64, std::ptr::null_mut())
             }
-            fn $pd2b(h: cusparseHandle_t, _m: c_int, _n: c_int, _a: *const c_void, _lda: c_int, _p: f32,
-                     _dc: *const MatDescr, _vc: *const c_void, _rpc: *const c_int, _cic: *const c_int,
+            fn $pd2b(h: cusparseHandle_t, _m: c_int, _n: c_int, _a: *const $v, _lda: c_int, _p: f32,
+                     _dc: cusparseMatDescr_t, _vc: *const $v, _rpc: *const c_int, _cic: *const c_int,
                      _info: pruneInfo_t, size: *mut usize) {
                 buf_size(h, size)
             }
-            fn $pd2nnz(h: cusparseHandle_t, m: c_int, n: c_int, a: *const c_void, lda: c_int, p: f32,
-                       dc: *const MatDescr, rpc: *mut c_int, total: *mut c_int, _info: pruneInfo_t,
+            fn $pd2nnz(h: cusparseHandle_t, m: c_int, n: c_int, a: *const $v, lda: c_int, p: f32,
+                       dc: cusparseMatDescr_t, rpc: *mut c_int, total: *mut c_int, _info: pruneInfo_t,
                        _buf: *mut c_void) {
                 prune(h, $pt, m, n, Src::Dense { a: a as u64, lda }, std::ptr::null(), Some(p), dc, 0, rpc as u64, 0,
                       total)
             }
-            fn $pd2(h: cusparseHandle_t, m: c_int, n: c_int, a: *const c_void, lda: c_int, p: f32,
-                    dc: *const MatDescr, vc: *mut c_void, rpc: *mut c_int, cic: *mut c_int, _info: pruneInfo_t,
+            fn $pd2(h: cusparseHandle_t, m: c_int, n: c_int, a: *const $v, lda: c_int, p: f32,
+                    dc: cusparseMatDescr_t, vc: *mut $v, rpc: *const c_int, cic: *mut c_int, _info: pruneInfo_t,
                     _buf: *mut c_void) {
                 prune(h, $pt, m, n, Src::Dense { a: a as u64, lda }, std::ptr::null(), Some(p), dc, vc as u64,
                       rpc as u64, cic as u64, std::ptr::null_mut())
             }
-            fn $pc2b(h: cusparseHandle_t, _m: c_int, _n: c_int, _nnz: c_int, _da: *const MatDescr,
-                     _va: *const c_void, _rpa: *const c_int, _cia: *const c_int, _p: f32, _dc: *const MatDescr,
-                     _vc: *const c_void, _rpc: *const c_int, _cic: *const c_int, _info: pruneInfo_t,
+            fn $pc2b(h: cusparseHandle_t, _m: c_int, _n: c_int, _nnz: c_int, _da: cusparseMatDescr_t,
+                     _va: *const $v, _rpa: *const c_int, _cia: *const c_int, _p: f32, _dc: cusparseMatDescr_t,
+                     _vc: *const $v, _rpc: *const c_int, _cic: *const c_int, _info: pruneInfo_t,
                      size: *mut usize) {
                 buf_size(h, size)
             }
-            fn $pc2nnz(h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: *const MatDescr,
-                       va: *const c_void, rpa: *const c_int, cia: *const c_int, p: f32, dc: *const MatDescr,
+            fn $pc2nnz(h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: cusparseMatDescr_t,
+                       va: *const $v, rpa: *const c_int, cia: *const c_int, p: f32, dc: cusparseMatDescr_t,
                        rpc: *mut c_int, total: *mut c_int, _info: pruneInfo_t, _buf: *mut c_void) {
                 let src = Src::Csr { nnz, descr: da, val: va as u64, rp: rpa as u64, ci: cia as u64 };
                 prune(h, $pt, m, n, src, std::ptr::null(), Some(p), dc, 0, rpc as u64, 0, total)
             }
-            fn $pc2(h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: *const MatDescr, va: *const c_void,
-                    rpa: *const c_int, cia: *const c_int, p: f32, dc: *const MatDescr, vc: *mut c_void,
-                    rpc: *mut c_int, cic: *mut c_int, _info: pruneInfo_t, _buf: *mut c_void) {
+            fn $pc2(h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: cusparseMatDescr_t, va: *const $v,
+                    rpa: *const c_int, cia: *const c_int, p: f32, dc: cusparseMatDescr_t, vc: *mut $v,
+                    rpc: *const c_int, cic: *mut c_int, _info: pruneInfo_t, _buf: *mut c_void) {
                 let src = Src::Csr { nnz, descr: da, val: va as u64, rp: rpa as u64, ci: cia as u64 };
                 prune(h, $pt, m, n, src, std::ptr::null(), Some(p), dc, vc as u64, rpc as u64, cic as u64,
                       std::ptr::null_mut())
@@ -447,57 +451,78 @@ macro_rules! prune_entries {
     };
 }
 
-prune_entries!(PT::H => cusparseHpruneDense2csr_bufferSizeExt cusparseHpruneDense2csrNnz cusparseHpruneDense2csr
+prune_entries!(undeclared, __half, PT::H =>
+    cusparseHpruneDense2csr_bufferSizeExt cusparseHpruneDense2csrNnz cusparseHpruneDense2csr
     cusparseHpruneCsr2csr_bufferSizeExt cusparseHpruneCsr2csrNnz cusparseHpruneCsr2csr
     cusparseHpruneDense2csrByPercentage_bufferSizeExt cusparseHpruneDense2csrNnzByPercentage
     cusparseHpruneDense2csrByPercentage cusparseHpruneCsr2csrByPercentage_bufferSizeExt
     cusparseHpruneCsr2csrNnzByPercentage cusparseHpruneCsr2csrByPercentage);
-prune_entries!(PT::S => cusparseSpruneDense2csr_bufferSizeExt cusparseSpruneDense2csrNnz cusparseSpruneDense2csr
-    cusparseSpruneCsr2csr_bufferSizeExt cusparseSpruneCsr2csrNnz cusparseSpruneCsr2csr
-    cusparseSpruneDense2csrByPercentage_bufferSizeExt cusparseSpruneDense2csrNnzByPercentage
-    cusparseSpruneDense2csrByPercentage cusparseSpruneCsr2csrByPercentage_bufferSizeExt
-    cusparseSpruneCsr2csrNnzByPercentage cusparseSpruneCsr2csrByPercentage);
-prune_entries!(PT::D => cusparseDpruneDense2csr_bufferSizeExt cusparseDpruneDense2csrNnz cusparseDpruneDense2csr
-    cusparseDpruneCsr2csr_bufferSizeExt cusparseDpruneCsr2csrNnz cusparseDpruneCsr2csr
-    cusparseDpruneDense2csrByPercentage_bufferSizeExt cusparseDpruneDense2csrNnzByPercentage
-    cusparseDpruneDense2csrByPercentage cusparseDpruneCsr2csrByPercentage_bufferSizeExt
-    cusparseDpruneCsr2csrNnzByPercentage cusparseDpruneCsr2csrByPercentage);
+prune_entries!(implementations, f32, PT::S =>
+    sprune_dense2csr_buffer_size_ext sprune_dense2csr_nnz sprune_dense2csr sprune_csr2csr_buffer_size_ext
+    sprune_csr2csr_nnz sprune_csr2csr sprune_dense2csr_by_percentage_buffer_size_ext
+    sprune_dense2csr_nnz_by_percentage sprune_dense2csr_by_percentage sprune_csr2csr_by_percentage_buffer_size_ext
+    sprune_csr2csr_nnz_by_percentage sprune_csr2csr_by_percentage);
+prune_entries!(implementations, f64, PT::D =>
+    dprune_dense2csr_buffer_size_ext dprune_dense2csr_nnz dprune_dense2csr dprune_csr2csr_buffer_size_ext
+    dprune_csr2csr_nnz dprune_csr2csr dprune_dense2csr_by_percentage_buffer_size_ext
+    dprune_dense2csr_nnz_by_percentage dprune_dense2csr_by_percentage dprune_csr2csr_by_percentage_buffer_size_ext
+    dprune_csr2csr_nnz_by_percentage dprune_csr2csr_by_percentage);
 
 sdcz_l! {
-    cusparseScsru2csr_bufferSizeExt cusparseDcsru2csr_bufferSizeExt cusparseCcsru2csr_bufferSizeExt
-    cusparseZcsru2csr_bufferSizeExt
-        (h: cusparseHandle_t, _m: c_int, _n: c_int, _nnz: c_int, _v: *const c_void, _rp: *const c_int,
-         _ci: *const c_int, _info: csru2csrInfo_t, size: *mut usize) => buf_size(h, size);
-    cusparseScsru2csr cusparseDcsru2csr cusparseCcsru2csr cusparseZcsru2csr
-        (h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: *const MatDescr, v: *mut c_void, rp: *const c_int,
+    scsru2csr_buffer_size_ext dcsru2csr_buffer_size_ext ccsru2csr_buffer_size_ext zcsru2csr_buffer_size_ext
+        (h: cusparseHandle_t, _m: c_int, _n: c_int, _nnz: c_int, _v: *mut T, _rp: *const c_int, _ci: *mut c_int,
+         _info: csru2csrInfo_t, size: *mut usize) => buf_size(h, size);
+    scsru2csr dcsru2csr ccsru2csr zcsru2csr
+        (h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: cusparseMatDescr_t, v: *mut T, rp: *const c_int,
          ci: *mut c_int, info: csru2csrInfo_t, _buf: *mut c_void)
         => csru2csr(h, V, m, n, nnz, da, v as u64, rp as u64, ci as u64, info);
-    cusparseScsr2csru cusparseDcsr2csru cusparseCcsr2csru cusparseZcsr2csru
-        (h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: *const MatDescr, v: *mut c_void, rp: *const c_int,
+    scsr2csru dcsr2csru ccsr2csru zcsr2csru
+        (h: cusparseHandle_t, m: c_int, n: c_int, nnz: c_int, da: cusparseMatDescr_t, v: *mut T, rp: *const c_int,
          ci: *mut c_int, info: csru2csrInfo_t, _buf: *mut c_void)
         => csr2csru(h, V, m, n, nnz, da, v as u64, rp as u64, ci as u64, info);
-    cusparseScsrcolor cusparseDcsrcolor cusparseCcsrcolor cusparseZcsrcolor
-        (h: cusparseHandle_t, m: c_int, nnz: c_int, da: *const MatDescr, _v: *const c_void, rp: *const c_int,
-         ci: *const c_int, frac: *const c_void, ncolors: *mut c_int, coloring: *mut c_int, reordering: *mut c_int,
-         _info: cusparseColorInfo_t)
-        => csrcolor(h, V, m, nnz, da, rp as u64, ci as u64, frac, ncolors, coloring as u64, reordering as u64);
 }
 
-/// the logger's functions: nothing is logged
-macro_rules! logger {
-    ($($name:ident($($t:ty),*);)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "system" fn $name($(_: $t),*) -> cusparseStatus_t {
-            CUSPARSE_STATUS_SUCCESS
+/// csrcolor of each value type (V the values, F the fraction to color)
+macro_rules! csrcolor_entries {
+    ($($name:ident $v:ty, $f:ty => $vt:expr;)*) => {$(
+        pub(crate) unsafe fn $name(h: cusparseHandle_t, m: c_int, nnz: c_int, da: cusparseMatDescr_t, _v: *const $v,
+                                   rp: *const c_int, ci: *const c_int, frac: *const $f, ncolors: *mut c_int,
+                                   coloring: *mut c_int, reordering: *mut c_int,
+                                   _info: cusparseColorInfo_t) -> cusparseStatus_t {
+            csrcolor(h, $vt, m, nnz, da, rp as u64, ci as u64, frac.cast(), ncolors, coloring as u64, reordering as u64)
         }
     )*};
 }
 
-logger! {
-    cusparseLoggerSetCallback(*mut c_void);
-    cusparseLoggerSetFile(*mut c_void);
-    cusparseLoggerOpenFile(*const c_char);
-    cusparseLoggerSetLevel(c_int);
-    cusparseLoggerSetMask(c_int);
-    cusparseLoggerForceDisable();
+csrcolor_entries! {
+    scsrcolor f32, f32 => VT::S;
+    dcsrcolor f64, f64 => VT::D;
+    ccsrcolor cuComplex, f32 => VT::C;
+    zcsrcolor cuDoubleComplex, f64 => VT::Z;
+}
+
+// the logger: nothing is logged
+
+pub(crate) unsafe fn logger_set_callback(_callback: cusparseLoggerCallback_t) -> cusparseStatus_t {
+    Ok(())
+}
+
+pub(crate) unsafe fn logger_set_file(_file: *mut cuda_types::FILE) -> cusparseStatus_t {
+    Ok(())
+}
+
+pub(crate) unsafe fn logger_open_file(_file: *const c_char) -> cusparseStatus_t {
+    Ok(())
+}
+
+pub(crate) unsafe fn logger_set_level(_level: c_int) -> cusparseStatus_t {
+    Ok(())
+}
+
+pub(crate) unsafe fn logger_set_mask(_mask: c_int) -> cusparseStatus_t {
+    Ok(())
+}
+
+pub(crate) unsafe fn logger_force_disable() -> cusparseStatus_t {
+    Ok(())
 }

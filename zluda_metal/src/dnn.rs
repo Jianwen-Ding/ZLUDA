@@ -21,41 +21,157 @@
 
 use crate::agx::Arg;
 use crate::mlirlib::{f32a, f64a, i32a, ptr, DevLib, Fault, Tmp};
-use std::ffi::{c_char, c_double, c_float, c_int, c_uint, c_void};
+use cuda_types::cudnn9::*;
+use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::sync::Mutex;
 
-pub type cudnnStatus_t = c_int;
-pub const CUDNN_STATUS_SUCCESS: cudnnStatus_t = 0;
-pub const CUDNN_STATUS_NOT_INITIALIZED: cudnnStatus_t = 1001;
-pub const CUDNN_STATUS_BAD_PARAM: cudnnStatus_t = 2000;
-pub const CUDNN_STATUS_BAD_PARAM_NULL_POINTER: cudnnStatus_t = 2002;
-pub const CUDNN_STATUS_NOT_SUPPORTED: cudnnStatus_t = 3000;
-pub const CUDNN_STATUS_INTERNAL_ERROR: cudnnStatus_t = 4000;
-pub const CUDNN_STATUS_ALLOC_FAILED: cudnnStatus_t = 4003;
-pub const CUDNN_STATUS_EXECUTION_FAILED: cudnnStatus_t = 5000;
-
-// cudnnDataType_t
-const DATA_FLOAT: c_int = 0;
-const DATA_DOUBLE: c_int = 1;
-const DATA_HALF: c_int = 2;
-// cudnnTensorFormat_t
-const NCHW: c_int = 0;
-const NHWC: c_int = 1;
-const DIM_MAX: usize = 8;
-
-/// The version reported: 9.10.0 (cuDNN 9's numbering, major 10000 + minor 100 + patch), or ZLUDA_CUDNN_VERSION
-fn version() -> usize {
-    std::env::var("ZLUDA_CUDNN_VERSION").ok().and_then(|s| s.parse().ok()).unwrap_or(91000)
+// Every entry point of cuda_types' cuDNN 9 declarations is exported (as upstream ZLUDA's zluda_dnn9 does); the ones
+// listed below call `crate::dnn::<name>` (cudnn_normalize_fn), the rest return NOT_SUPPORTED.
+macro_rules! unimplemented {
+    ($($abi:literal fn $fn_name:ident( $($arg_id:ident : $arg_type:ty),* ) -> $ret_type:ty;)*) => {
+        $(
+            #[cfg_attr(not(test), no_mangle)]
+            #[allow(improper_ctypes_definitions, unused_variables)]
+            pub unsafe extern $abi fn $fn_name ( $( $arg_id : $arg_type),* ) -> $ret_type {
+                Err(cudnnError_t::NOT_SUPPORTED)
+            }
+        )*
+    };
 }
 
-type R = Result<(), cudnnStatus_t>;
+macro_rules! implemented {
+    ($($abi:literal fn $fn_name:ident( $($arg_id:ident : $arg_type:ty),* ) -> $ret_type:ty;)*) => {
+        $(
+            #[cfg_attr(not(test), no_mangle)]
+            #[allow(improper_ctypes_definitions)]
+            pub unsafe extern $abi fn $fn_name ( $( $arg_id : $arg_type),* ) -> $ret_type {
+                // the work already queued on the context's streams comes first (stream order); refused during a
+                // capture
+                if !crate::cuda::library_sync(stringify!($fn_name)) {
+                    return Err(cudnnError_t::NOT_SUPPORTED);
+                }
+                cuda_macros::cudnn_normalize_fn!( crate::dnn::$fn_name )(
+                    $(zluda_common::FromCuda::<_, cudnnError_t>::from_cuda(&$arg_id)?),*
+                )
+            }
+        )*
+    };
+}
+
+/// the versions, the error strings and the sub-library checks: the arguments as they come, no synchronization
+macro_rules! implemented_unmapped {
+    ($($abi:literal fn $fn_name:ident( $($arg_id:ident : $arg_type:ty),* ) -> $ret_type:ty;)*) => {
+        $(
+            #[cfg_attr(not(test), no_mangle)]
+            #[allow(improper_ctypes_definitions)]
+            pub unsafe extern $abi fn $fn_name ( $( $arg_id : $arg_type),* ) -> $ret_type {
+                cuda_macros::cudnn_normalize_fn!( crate::dnn::$fn_name ) ( $( $arg_id ),* )
+            }
+        )*
+    };
+}
+
+cuda_macros::cudnn9_function_declarations!(
+    unimplemented,
+    implemented_unmapped
+        <= [
+            cudnnAdvVersionCheck, cudnnCnnVersionCheck, cudnnGetCudartVersion, cudnnGetErrorString,
+            cudnnGetLastErrorString, cudnnGetMaxDeviceVersion, cudnnGetVersion, cudnnGraphVersionCheck,
+            cudnnOpsVersionCheck,
+        ],
+    implemented
+        <= [
+            cudnnActivationBackward, cudnnActivationForward, cudnnAddTensor, cudnnBackendCreateDescriptor,
+            cudnnBackendDestroyDescriptor, cudnnBackendExecute, cudnnBackendFinalize, cudnnBackendGetAttribute,
+            cudnnBackendInitialize, cudnnBackendPopulateCudaGraph, cudnnBackendSetAttribute,
+            cudnnBackendUpdateCudaGraph, cudnnBatchNormalizationBackward, cudnnBatchNormalizationBackwardEx,
+            cudnnBatchNormalizationForwardInference, cudnnBatchNormalizationForwardTraining,
+            cudnnBatchNormalizationForwardTrainingEx, cudnnBuildRNNDynamic, cudnnConvolutionBackwardBias,
+            cudnnConvolutionBackwardData, cudnnConvolutionBackwardFilter, cudnnConvolutionBiasActivationForward,
+            cudnnConvolutionForward, cudnnCreate, cudnnCreateActivationDescriptor, cudnnCreateConvolutionDescriptor,
+            cudnnCreateDropoutDescriptor, cudnnCreateFilterDescriptor, cudnnCreateLRNDescriptor,
+            cudnnCreateOpTensorDescriptor, cudnnCreatePoolingDescriptor, cudnnCreateRNNDataDescriptor,
+            cudnnCreateRNNDescriptor, cudnnCreateReduceTensorDescriptor, cudnnCreateTensorDescriptor,
+            cudnnDeriveBNTensorDescriptor, cudnnDestroy, cudnnDestroyActivationDescriptor,
+            cudnnDestroyConvolutionDescriptor, cudnnDestroyDropoutDescriptor, cudnnDestroyFilterDescriptor,
+            cudnnDestroyLRNDescriptor, cudnnDestroyOpTensorDescriptor, cudnnDestroyPoolingDescriptor,
+            cudnnDestroyRNNDataDescriptor, cudnnDestroyRNNDescriptor, cudnnDestroyReduceTensorDescriptor,
+            cudnnDestroyTensorDescriptor, cudnnDropoutBackward, cudnnDropoutForward, cudnnDropoutGetReserveSpaceSize,
+            cudnnDropoutGetStatesSize, cudnnFindConvolutionBackwardDataAlgorithm,
+            cudnnFindConvolutionBackwardDataAlgorithmEx, cudnnFindConvolutionBackwardFilterAlgorithm,
+            cudnnFindConvolutionBackwardFilterAlgorithmEx, cudnnFindConvolutionForwardAlgorithm,
+            cudnnFindConvolutionForwardAlgorithmEx, cudnnGetActivationDescriptor, cudnnGetActivationDescriptorSwishBeta,
+            cudnnGetBatchNormalizationBackwardExWorkspaceSize, cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize,
+            cudnnGetBatchNormalizationTrainingExReserveSpaceSize, cudnnGetCallback, cudnnGetConvolution2dDescriptor,
+            cudnnGetConvolution2dForwardOutputDim, cudnnGetConvolutionBackwardDataAlgorithmMaxCount,
+            cudnnGetConvolutionBackwardDataAlgorithm_v7, cudnnGetConvolutionBackwardDataWorkspaceSize,
+            cudnnGetConvolutionBackwardFilterAlgorithmMaxCount, cudnnGetConvolutionBackwardFilterAlgorithm_v7,
+            cudnnGetConvolutionBackwardFilterWorkspaceSize, cudnnGetConvolutionForwardAlgorithmMaxCount,
+            cudnnGetConvolutionForwardAlgorithm_v7, cudnnGetConvolutionForwardWorkspaceSize,
+            cudnnGetConvolutionGroupCount, cudnnGetConvolutionMathType, cudnnGetConvolutionNdDescriptor,
+            cudnnGetConvolutionNdForwardOutputDim, cudnnGetConvolutionReorderType, cudnnGetDropoutDescriptor,
+            cudnnGetFilter4dDescriptor, cudnnGetFilterNdDescriptor, cudnnGetFilterSizeInBytes, cudnnGetLRNDescriptor,
+            cudnnGetOpTensorDescriptor, cudnnGetPooling2dDescriptor, cudnnGetPooling2dForwardOutputDim,
+            cudnnGetPoolingNdDescriptor, cudnnGetPoolingNdForwardOutputDim, cudnnGetProperty, cudnnGetRNNDataDescriptor,
+            cudnnGetRNNDescriptor_v8, cudnnGetRNNTempSpaceSizes, cudnnGetRNNWeightParams, cudnnGetRNNWeightSpaceSize,
+            cudnnGetReduceTensorDescriptor, cudnnGetReductionIndicesSize, cudnnGetReductionWorkspaceSize,
+            cudnnGetStream, cudnnGetTensor4dDescriptor, cudnnGetTensorNdDescriptor, cudnnGetTensorSizeInBytes,
+            cudnnLRNCrossChannelBackward, cudnnLRNCrossChannelForward, cudnnOpTensor, cudnnPoolingBackward,
+            cudnnPoolingForward, cudnnQueryRuntimeError, cudnnRNNBackwardData_v8, cudnnRNNBackwardWeights_v8,
+            cudnnRNNForward, cudnnRNNGetClip_v8, cudnnRNNGetClip_v9, cudnnRNNSetClip_v8, cudnnRNNSetClip_v9,
+            cudnnReduceTensor, cudnnRestoreDropoutDescriptor, cudnnScaleTensor, cudnnSetActivationDescriptor,
+            cudnnSetActivationDescriptorSwishBeta, cudnnSetCallback, cudnnSetConvolution2dDescriptor,
+            cudnnSetConvolutionGroupCount, cudnnSetConvolutionMathType, cudnnSetConvolutionNdDescriptor,
+            cudnnSetConvolutionReorderType, cudnnSetDropoutDescriptor, cudnnSetFilter4dDescriptor,
+            cudnnSetFilterNdDescriptor, cudnnSetLRNDescriptor, cudnnSetOpTensorDescriptor, cudnnSetPooling2dDescriptor,
+            cudnnSetPoolingNdDescriptor, cudnnSetRNNDataDescriptor, cudnnSetRNNDescriptor_v8,
+            cudnnSetReduceTensorDescriptor, cudnnSetStream, cudnnSetTensor, cudnnSetTensor4dDescriptor,
+            cudnnSetTensor4dDescriptorEx, cudnnSetTensorNdDescriptor, cudnnSetTensorNdDescriptorEx,
+            cudnnSoftmaxBackward, cudnnSoftmaxForward, cudnnTransformTensor,
+        ]
+);
+
+/// Entry points cuda_types does not declare (cudnnGetExecutionPlanWorkspaceSize), exported as the declared ones
+macro_rules! undeclared {
+    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "system" fn $name($($a: $t),*) -> cudnnStatus_t {
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return Err(cudnnError_t::NOT_SUPPORTED);
+            }
+            $body
+        }
+    )*};
+}
+
+const DATA_FLOAT: cudnnDataType_t = cudnnDataType_t::CUDNN_DATA_FLOAT;
+const DATA_DOUBLE: cudnnDataType_t = cudnnDataType_t::CUDNN_DATA_DOUBLE;
+const DATA_HALF: cudnnDataType_t = cudnnDataType_t::CUDNN_DATA_HALF;
+const NCHW: cudnnTensorFormat_t = cudnnTensorFormat_t::CUDNN_TENSOR_NCHW;
+const NHWC: cudnnTensorFormat_t = cudnnTensorFormat_t::CUDNN_TENSOR_NHWC;
+const DIM_MAX: usize = 8;
+
+/// The cuDNN release this library stands in for (libcudnn.so.9): 9.10.0 in cuDNN 9's numbering (major 10000 +
+/// minor 100 + patch), reported by cudnnGetVersion and cudnnGetProperty
+const VERSION: usize = 91000;
+/// The CUDA runtime version cudnnGetCudartVersion reports
+const CUDART_VERSION: usize = 12080;
+/// The newest compute capability served (cudnnGetMaxDeviceVersion): that of the device ZLUDA reports
+const MAX_DEVICE_VERSION: usize = 900;
+
+/// The version reported: VERSION, or ZLUDA_CUDNN_VERSION
+fn version() -> usize {
+    std::env::var("ZLUDA_CUDNN_VERSION").ok().and_then(|s| s.parse().ok()).unwrap_or(VERSION)
+}
+
+type R = cudnnStatus_t;
 
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
 
-fn fail(msg: impl std::fmt::Display, st: cudnnStatus_t) -> cudnnStatus_t {
+fn fail(msg: impl std::fmt::Display, st: cudnnError_t) -> cudnnError_t {
     let m = msg.to_string();
     if std::env::var_os("ZLUDA_DNN_TRACE").is_some() || std::env::var_os("ZLUDA_LIB_TRACE").is_some()
-        || st == CUDNN_STATUS_EXECUTION_FAILED
+        || st == cudnnError_t::EXECUTION_FAILED
     {
         eprintln!("[zluda dnn] {m}");
     }
@@ -67,8 +183,8 @@ static LIB: DevLib = DevLib::new("cuDNN", include_bytes!(concat!(env!("OUT_DIR")
 
 fn launch(name: &str, grid: [u32; 3], block: [u32; 3], args: &[Arg]) -> R {
     LIB.launch(name, grid, block, args).map_err(|e| match e {
-        Fault::Sticky => CUDNN_STATUS_EXECUTION_FAILED,
-        Fault::Launch(s) => fail(s, CUDNN_STATUS_EXECUTION_FAILED),
+        Fault::Sticky => cudnnError_t::EXECUTION_FAILED,
+        Fault::Launch(s) => fail(s, cudnnError_t::EXECUTION_FAILED),
     })
 }
 
@@ -80,19 +196,19 @@ fn launch1(name: &str, n: u64, args: &[Arg]) -> R {
     launch(name, [crate::mlirlib::grid1(n, 256), 1, 1], [256, 1, 1], args)
 }
 
-fn tmp(bytes: u64) -> Result<Tmp, cudnnStatus_t> {
-    Tmp::new(bytes).map_err(|e| fail(format!("cannot allocate {bytes} bytes: {e}"), CUDNN_STATUS_ALLOC_FAILED))
+fn tmp(bytes: u64) -> Result<Tmp, cudnnError_t> {
+    Tmp::new(bytes).map_err(|e| fail(format!("cannot allocate {bytes} bytes: {e}"), cudnnError_t::ALLOC_FAILED))
 }
 
-fn table(v: &[i32]) -> Result<Tmp, cudnnStatus_t> {
+fn table(v: &[i32]) -> Result<Tmp, cudnnError_t> {
     // padded: a kernel may read the outermost stride of an operand with no dims, just past the end
     let mut v = v.to_vec();
     v.extend_from_slice(&[0; 4]);
-    Tmp::with(&v).map_err(|e| fail(format!("cannot allocate a table: {e}"), CUDNN_STATUS_ALLOC_FAILED))
+    Tmp::with(&v).map_err(|e| fail(format!("cannot allocate a table: {e}"), cudnnError_t::ALLOC_FAILED))
 }
 
-fn i32n(v: u64) -> Result<i32, cudnnStatus_t> {
-    i32::try_from(v).map_err(|_| fail(format!("{v} elements: beyond 2^31 is not supported"), CUDNN_STATUS_NOT_SUPPORTED))
+fn i32n(v: u64) -> Result<i32, cudnnError_t> {
+    i32::try_from(v).map_err(|_| fail(format!("{v} elements: beyond 2^31 is not supported"), cudnnError_t::NOT_SUPPORTED))
 }
 
 // ================================================================================================== data types
@@ -105,12 +221,12 @@ enum Ty {
 }
 
 impl Ty {
-    fn of(dt: c_int) -> Result<Ty, cudnnStatus_t> {
+    fn of(dt: cudnnDataType_t) -> Result<Ty, cudnnError_t> {
         match dt {
             DATA_FLOAT => Ok(Ty::F32),
             DATA_DOUBLE => Ok(Ty::F64),
             DATA_HALF => Ok(Ty::F16),
-            _ => Err(fail(format!("data type {dt} is not supported (float, double and half are)"), CUDNN_STATUS_NOT_SUPPORTED)),
+            _ => Err(fail(format!("data type {} is not supported (float, double and half are)", dt.0), cudnnError_t::NOT_SUPPORTED)),
         }
     }
     fn size(self) -> u64 {
@@ -153,9 +269,9 @@ impl Ty {
 }
 
 /// A host scaling factor (alpha, beta): double for double data, else float
-unsafe fn scal(t: Ty, p: *const c_void) -> Result<f64, cudnnStatus_t> {
+unsafe fn scal(t: Ty, p: *const c_void) -> Result<f64, cudnnError_t> {
     if p.is_null() {
-        return Err(CUDNN_STATUS_BAD_PARAM);
+        return Err(cudnnError_t::BAD_PARAM);
     }
     Ok(if t.wide() { *(p as *const f64) } else { *(p as *const f32) as f64 })
 }
@@ -174,12 +290,12 @@ fn half_to_f64(h: u16) -> f64 {
 // ================================================================================================= descriptors
 
 pub struct Handle {
-    stream: *mut c_void,
+    stream: cudaStream_t,
 }
 
 #[derive(Clone)]
 pub struct Tensor {
-    dt: c_int,
+    dt: cudnnDataType_t,
     nd: usize,
     dims: [i32; DIM_MAX],
     strides: [i32; DIM_MAX],
@@ -192,9 +308,9 @@ impl Tensor {
     fn strides(&self) -> &[i32] {
         &self.strides[..self.nd]
     }
-    fn ty(&self) -> Result<Ty, cudnnStatus_t> {
+    fn ty(&self) -> Result<Ty, cudnnError_t> {
         if self.nd == 0 {
-            return Err(fail("a tensor descriptor that was not set", CUDNN_STATUS_BAD_PARAM));
+            return Err(fail("a tensor descriptor that was not set", cudnnError_t::BAD_PARAM));
         }
         Ty::of(self.dt)
     }
@@ -210,13 +326,13 @@ impl Tensor {
         (last + 1) * Ty::of(self.dt).map_or(4, |t| t.size())
     }
     /// (n, c, d, h, w) dims and strides of a 3- to 5-dimensional tensor (1 and 0 for the dims it lacks)
-    fn view5(&self) -> Result<([i32; 5], [i32; 5]), cudnnStatus_t> {
+    fn view5(&self) -> Result<([i32; 5], [i32; 5]), cudnnError_t> {
         let (d, s) = (self.dims(), self.strides());
         match self.nd {
             3 => Ok(([d[0], d[1], 1, 1, d[2]], [s[0], s[1], 0, 0, s[2]])),
             4 => Ok(([d[0], d[1], 1, d[2], d[3]], [s[0], s[1], 0, s[2], s[3]])),
             5 => Ok(([d[0], d[1], d[2], d[3], d[4]], [s[0], s[1], s[2], s[3], s[4]])),
-            n => Err(fail(format!("{n}-dimensional tensors are not supported here (3 to 5 are)"), CUDNN_STATUS_NOT_SUPPORTED)),
+            n => Err(fail(format!("{n}-dimensional tensors are not supported here (3 to 5 are)"), cudnnError_t::NOT_SUPPORTED)),
         }
     }
     fn packed(&self) -> bool {
@@ -230,8 +346,6 @@ impl Tensor {
         true
     }
 }
-
-pub type cudnnTensorDescriptor_t = *mut Tensor;
 
 /// Packed strides of dims (outermost first); nhwc: the channel (dim 1) innermost
 fn packed_strides(dims: &[i32], nhwc: bool) -> [i32; DIM_MAX] {
@@ -257,17 +371,17 @@ fn packed_strides(dims: &[i32], nhwc: bool) -> [i32; DIM_MAX] {
     s
 }
 
-unsafe fn tensor<'a>(d: cudnnTensorDescriptor_t) -> Result<&'a mut Tensor, cudnnStatus_t> {
-    d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)
+unsafe fn tensor<'a>(d: cudnnTensorDescriptor_t) -> Result<&'a mut Tensor, cudnnError_t> {
+    desc_mut(d)
 }
 
-unsafe fn set_tensor(d: cudnnTensorDescriptor_t, dt: c_int, dims: &[i32], strides: &[i32]) -> R {
+unsafe fn set_tensor_desc(d: cudnnTensorDescriptor_t, dt: cudnnDataType_t, dims: &[i32], strides: &[i32]) -> R {
     let t = tensor(d)?;
     if dims.is_empty() || dims.len() > DIM_MAX || dims.iter().any(|&x| x <= 0) || strides.iter().any(|&x| x <= 0) {
-        return Err(CUDNN_STATUS_BAD_PARAM);
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    if !(0..=23).contains(&dt) {
-        return Err(CUDNN_STATUS_BAD_PARAM);
+    if dt.0 > 23 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
     t.dt = dt;
     t.nd = dims.len();
@@ -279,21 +393,21 @@ unsafe fn set_tensor(d: cudnnTensorDescriptor_t, dt: c_int, dims: &[i32], stride
 }
 
 pub struct Filter {
-    dt: c_int,
-    format: c_int,
+    dt: cudnnDataType_t,
+    format: cudnnTensorFormat_t,
     nd: usize,
     dims: [i32; DIM_MAX],
 }
 
 impl Filter {
     /// (K, C, T, R, S) of a 3- to 5-dimensional filter
-    fn view5(&self) -> Result<[i32; 5], cudnnStatus_t> {
+    fn view5(&self) -> Result<[i32; 5], cudnnError_t> {
         let d = &self.dims;
         match self.nd {
             3 => Ok([d[0], d[1], 1, 1, d[2]]),
             4 => Ok([d[0], d[1], 1, d[2], d[3]]),
             5 => Ok([d[0], d[1], d[2], d[3], d[4]]),
-            n => Err(fail(format!("{n}-dimensional filters are not supported"), CUDNN_STATUS_NOT_SUPPORTED)),
+            n => Err(fail(format!("{n}-dimensional filters are not supported"), cudnnError_t::NOT_SUPPORTED)),
         }
     }
     /// strides in the filter's memory of its (K, C, spatial ...) dims
@@ -307,10 +421,8 @@ impl Filter {
     }
 }
 
-pub type cudnnFilterDescriptor_t = *mut Filter;
-
-unsafe fn filter<'a>(d: cudnnFilterDescriptor_t) -> Result<&'a mut Filter, cudnnStatus_t> {
-    d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)
+unsafe fn filter<'a>(d: cudnnFilterDescriptor_t) -> Result<&'a mut Filter, cudnnError_t> {
+    desc_mut(d)
 }
 
 pub struct Conv {
@@ -318,17 +430,15 @@ pub struct Conv {
     pad: [i32; 3],
     stride: [i32; 3],
     dil: [i32; 3],
-    mode: c_int,
-    dt: c_int,
+    mode: cudnnConvolutionMode_t,
+    dt: cudnnDataType_t,
     groups: i32,
-    math: c_int,
-    reorder: c_int,
+    math: cudnnMathType_t,
+    reorder: cudnnReorderType_t,
 }
 
-pub type cudnnConvolutionDescriptor_t = *mut Conv;
-
-unsafe fn conv<'a>(d: cudnnConvolutionDescriptor_t) -> Result<&'a mut Conv, cudnnStatus_t> {
-    d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)
+unsafe fn conv<'a>(d: cudnnConvolutionDescriptor_t) -> Result<&'a mut Conv, cudnnError_t> {
+    desc_mut(d)
 }
 
 impl Conv {
@@ -346,38 +456,34 @@ impl Conv {
 }
 
 pub struct Activation {
-    mode: c_int,
-    nan: c_int,
+    mode: cudnnActivationMode_t,
+    nan: cudnnNanPropagation_t,
     coef: f64,
     swish_beta: f64,
 }
-pub type cudnnActivationDescriptor_t = *mut Activation;
 
 pub struct Pooling {
-    mode: c_int,
-    nan: c_int,
+    mode: cudnnPoolingMode_t,
+    nan: cudnnNanPropagation_t,
     nsp: usize,
     win: [i32; 3],
     pad: [i32; 3],
     stride: [i32; 3],
 }
-pub type cudnnPoolingDescriptor_t = *mut Pooling;
 
 pub struct OpTensorD {
-    op: c_int,
-    dt: c_int,
-    nan: c_int,
+    op: cudnnOpTensorOp_t,
+    dt: cudnnDataType_t,
+    nan: cudnnNanPropagation_t,
 }
-pub type cudnnOpTensorDescriptor_t = *mut OpTensorD;
 
 pub struct ReduceD {
-    op: c_int,
-    dt: c_int,
-    nan: c_int,
-    indices: c_int,
-    itype: c_int,
+    op: cudnnReduceTensorOp_t,
+    dt: cudnnDataType_t,
+    nan: cudnnNanPropagation_t,
+    indices: cudnnReduceTensorIndices_t,
+    itype: cudnnIndicesType_t,
 }
-pub type cudnnReduceTensorDescriptor_t = *mut ReduceD;
 
 pub struct Dropout {
     p: f32,
@@ -385,7 +491,6 @@ pub struct Dropout {
     seed: u64,
     calls: u32,
 }
-pub type cudnnDropoutDescriptor_t = *mut Dropout;
 
 pub struct Lrn {
     n: u32,
@@ -393,7 +498,6 @@ pub struct Lrn {
     beta: f64,
     k: f64,
 }
-pub type cudnnLRNDescriptor_t = *mut Lrn;
 
 // ===================================================================================== elementwise and reductions
 
@@ -430,9 +534,9 @@ fn simplify(dims: &[i32], strides: &[Vec<i32>]) -> (Vec<i32>, Vec<Vec<i32>>) {
 }
 
 /// The strides of `t` on the dims of `out` (same rank): its own where they match, 0 where `t` has 1 (broadcast)
-fn bcast(t: &Tensor, out: &Tensor) -> Result<Vec<i32>, cudnnStatus_t> {
+fn bcast(t: &Tensor, out: &Tensor) -> Result<Vec<i32>, cudnnError_t> {
     if t.nd != out.nd {
-        return Err(fail(format!("tensors of {} and {} dims", t.nd, out.nd), CUDNN_STATUS_BAD_PARAM));
+        return Err(fail(format!("tensors of {} and {} dims", t.nd, out.nd), cudnnError_t::BAD_PARAM));
     }
     (0..out.nd)
         .map(|j| {
@@ -441,7 +545,7 @@ fn bcast(t: &Tensor, out: &Tensor) -> Result<Vec<i32>, cudnnStatus_t> {
             } else if t.dims[j] == 1 {
                 Ok(0)
             } else {
-                Err(fail(format!("dims {:?} and {:?} do not broadcast", t.dims(), out.dims()), CUDNN_STATUS_BAD_PARAM))
+                Err(fail(format!("dims {:?} and {:?} do not broadcast", t.dims(), out.dims()), cudnnError_t::BAD_PARAM))
             }
         })
         .collect()
@@ -556,10 +660,10 @@ unsafe fn reduce(t: Ty, ot: Ty, r: &Red, a: u64, b: u64, mean: u64, out: u64, id
 
 /// c = alpha reduce(a) + beta c over the dims where c has 1 (cudnnReduceTensorOp_t op); idx: the min / max's
 /// index (32-bit)
-unsafe fn reduce_tensor(op: c_int, at: &Tensor, a: u64, ct: &Tensor, c: u64, idx: Option<u64>, alpha: f64, beta: f64) -> R {
+unsafe fn reduce_dims(op: cudnnReduceTensorOp_t, at: &Tensor, a: u64, ct: &Tensor, c: u64, idx: Option<u64>, alpha: f64, beta: f64) -> R {
     let t = ct.ty()?;
     if at.ty()? != t || at.nd != ct.nd {
-        return Err(fail("ReduceTensor: A and C differ in type or rank", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("ReduceTensor: A and C differ in type or rank", cudnnError_t::BAD_PARAM));
     }
     let (mut kd, mut ka, mut ko, mut red, mut ra) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for j in 0..at.nd {
@@ -571,19 +675,20 @@ unsafe fn reduce_tensor(op: c_int, at: &Tensor, a: u64, ct: &Tensor, c: u64, idx
             red.push(at.dims[j]);
             ra.push(at.strides[j]);
         } else {
-            return Err(fail("ReduceTensor: C's dims are neither A's nor 1", CUDNN_STATUS_BAD_PARAM));
+            return Err(fail("ReduceTensor: C's dims are neither A's nor 1", cudnnError_t::BAD_PARAM));
         }
     }
-    // (pre, op, post) of cudnnReduceTensorOp_t
+    // (pre, op, post)
     let (pre, rop, post) = match op {
-        0 => (0, 0, 0),
-        1 => (0, 1, 0),
-        2 => (0, 2, 0),
-        3 => (0, 3, 0),
-        4 => (3, 3, 0),
-        5 => (0, 0, 1),
-        6 => (3, 0, 0),
-        7 => (4, 0, 2),
+        cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_ADD => (0, 0, 0),
+        cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_MUL => (0, 1, 0),
+        cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_MIN => (0, 2, 0),
+        cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_MAX => (0, 3, 0),
+        cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_AMAX => (3, 3, 0),
+        cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_AVG => (0, 0, 1),
+        cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_NORM1 => (3, 0, 0),
+        cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_NORM2 => (4, 0, 2),
+        // MUL_NO_ZEROS
         _ => (0, 4, 0),
     };
     let rb = vec![0; ra.len()];
@@ -593,87 +698,59 @@ unsafe fn reduce_tensor(op: c_int, at: &Tensor, a: u64, ct: &Tensor, c: u64, idx
 
 // ========================================================================================================= entries
 
-macro_rules! entry {
-    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "system" fn $name($($a: $t),*) -> cudnnStatus_t {
-            // the work already queued on the context's streams comes first (stream order); refused during a capture
-            if !crate::cuda::library_sync(stringify!($name)) {
-                return CUDNN_STATUS_NOT_SUPPORTED;
-            }
-            match (|| -> R { $body })() {
-                Ok(()) => CUDNN_STATUS_SUCCESS,
-                Err(e) => e,
-            }
-        }
-    )*};
-}
-
-/// Writes v through p (BAD_PARAM for null)
-unsafe fn out<T>(p: *mut T, v: T) -> R {
-    if p.is_null() {
-        return Err(CUDNN_STATUS_BAD_PARAM);
-    }
-    *p = v;
+/// A new descriptor of zluda_metal's type T behind cuda_types' opaque handle type
+unsafe fn new_desc<T, D>(p: &mut *mut D, v: T) -> R {
+    *p = Box::into_raw(Box::new(v)).cast();
     Ok(())
 }
 
-unsafe fn create<T>(p: *mut *mut T, v: T) -> R {
-    if p.is_null() {
-        return Err(CUDNN_STATUS_BAD_PARAM);
-    }
-    *p = Box::into_raw(Box::new(v));
-    Ok(())
-}
-
-unsafe fn destroy<T>(p: *mut T) -> R {
+unsafe fn drop_desc<T, D>(p: *mut D) -> R {
     if !p.is_null() {
-        drop(Box::from_raw(p));
+        drop(Box::from_raw(p.cast::<T>()));
     }
     Ok(())
 }
 
-unsafe fn handle<'a>(h: *mut Handle) -> Result<&'a mut Handle, cudnnStatus_t> {
-    h.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)
+/// The descriptor of zluda_metal's type T a handle points to (BAD_PARAM for null)
+unsafe fn desc_mut<'a, T, D>(p: *mut D) -> Result<&'a mut T, cudnnError_t> {
+    p.cast::<T>().as_mut().ok_or(cudnnError_t::BAD_PARAM)
 }
 
-#[no_mangle]
-pub extern "system" fn cudnnGetVersion() -> usize {
+unsafe fn handle<'a>(h: cudnnHandle_t) -> Result<&'a mut Handle, cudnnError_t> {
+    desc_mut(h)
+}
+
+pub(crate) fn get_version() -> usize {
     version()
 }
 
-#[no_mangle]
-pub extern "system" fn cudnnGetMaxDeviceVersion() -> usize {
-    // the newest compute capability served: that of the device ZLUDA reports
-    900
+pub(crate) fn get_max_device_version() -> usize {
+    MAX_DEVICE_VERSION
 }
 
-#[no_mangle]
-pub extern "system" fn cudnnGetCudartVersion() -> usize {
-    12080
+pub(crate) fn get_cudart_version() -> usize {
+    CUDART_VERSION
 }
 
-#[no_mangle]
-pub extern "system" fn cudnnGetErrorString(st: cudnnStatus_t) -> *const c_char {
+pub(crate) fn get_error_string(st: cudnnStatus_t) -> *const c_char {
     let s: &'static [u8] = match st {
-        0 => b"CUDNN_STATUS_SUCCESS\0",
-        1001 => b"CUDNN_STATUS_NOT_INITIALIZED\0",
-        1002 => b"CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH\0",
-        2000 => b"CUDNN_STATUS_BAD_PARAM\0",
-        2001 => b"CUDNN_STATUS_INVALID_VALUE\0",
-        2002 => b"CUDNN_STATUS_BAD_PARAM_NULL_POINTER\0",
-        3000 => b"CUDNN_STATUS_NOT_SUPPORTED\0",
-        3007 => b"CUDNN_STATUS_ARCH_MISMATCH\0",
-        4000 => b"CUDNN_STATUS_INTERNAL_ERROR\0",
-        4003 => b"CUDNN_STATUS_ALLOC_FAILED\0",
-        5000 => b"CUDNN_STATUS_EXECUTION_FAILED\0",
+        Ok(()) => b"CUDNN_STATUS_SUCCESS\0",
+        Err(cudnnError_t::NOT_INITIALIZED) => b"CUDNN_STATUS_NOT_INITIALIZED\0",
+        Err(cudnnError_t::SUBLIBRARY_VERSION_MISMATCH) => b"CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH\0",
+        Err(cudnnError_t::BAD_PARAM) => b"CUDNN_STATUS_BAD_PARAM\0",
+        Err(cudnnError_t::INVALID_VALUE) => b"CUDNN_STATUS_INVALID_VALUE\0",
+        Err(cudnnError_t::BAD_PARAM_NULL_POINTER) => b"CUDNN_STATUS_BAD_PARAM_NULL_POINTER\0",
+        Err(cudnnError_t::NOT_SUPPORTED) => b"CUDNN_STATUS_NOT_SUPPORTED\0",
+        Err(cudnnError_t::ARCH_MISMATCH) => b"CUDNN_STATUS_ARCH_MISMATCH\0",
+        Err(cudnnError_t::INTERNAL_ERROR) => b"CUDNN_STATUS_INTERNAL_ERROR\0",
+        Err(cudnnError_t::ALLOC_FAILED) => b"CUDNN_STATUS_ALLOC_FAILED\0",
+        Err(cudnnError_t::EXECUTION_FAILED) => b"CUDNN_STATUS_EXECUTION_FAILED\0",
         _ => b"CUDNN_STATUS_UNKNOWN\0",
     };
     s.as_ptr() as *const c_char
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cudnnGetLastErrorString(message: *mut c_char, max: usize) {
+pub(crate) unsafe fn get_last_error_string(message: *mut c_char, max: usize) {
     if message.is_null() || max == 0 {
         return;
     }
@@ -685,317 +762,391 @@ pub unsafe extern "system" fn cudnnGetLastErrorString(message: *mut c_char, max:
     m.clear();
 }
 
-type Callback = Option<unsafe extern "system" fn(c_int, *mut c_void, *const c_void, *const c_char)>;
-static CALLBACK: Mutex<(u32, usize, usize)> = Mutex::new((0, 0, 0));
+static CALLBACK: Mutex<(u32, usize, cudnnCallback_t)> = Mutex::new((0, 0, None));
+
+// the sub-library checks of cuDNN 9 (and, below, of cuDNN 8 and the ones cuda_types does not declare): one library
+// here
+pub(crate) fn ops_version_check() -> R {
+    Ok(())
+}
+
+pub(crate) fn cnn_version_check() -> R {
+    Ok(())
+}
+
+pub(crate) fn adv_version_check() -> R {
+    Ok(())
+}
+
+pub(crate) fn graph_version_check() -> R {
+    Ok(())
+}
 
 macro_rules! version_checks {
     ($($n:ident)*) => {$(
         #[no_mangle]
         pub extern "system" fn $n() -> cudnnStatus_t {
-            CUDNN_STATUS_SUCCESS
+            Ok(())
         }
     )*};
 }
-// the sub-library checks of cuDNN 9 and 8: one library here
-version_checks!(cudnnOpsVersionCheck cudnnCnnVersionCheck cudnnAdvVersionCheck cudnnGraphVersionCheck
-                cudnnSubquadraticOpsVersionCheck cudnnOpsInferVersionCheck cudnnOpsTrainVersionCheck
+version_checks!(cudnnSubquadraticOpsVersionCheck cudnnOpsInferVersionCheck cudnnOpsTrainVersionCheck
                 cudnnCnnInferVersionCheck cudnnCnnTrainVersionCheck cudnnAdvInferVersionCheck cudnnAdvTrainVersionCheck);
 
-entry! {
-    fn cudnnGetProperty(ty: c_int, value: *mut c_int) {
-        let v = version();
-        out(value, match ty {
-            0 => (v / 10000) as c_int,
-            1 => (v / 100 % 100) as c_int,
-            2 => (v % 100) as c_int,
-            _ => return Err(CUDNN_STATUS_BAD_PARAM),
-        })
-    }
-    fn cudnnCreate(h: *mut *mut Handle) {
-        if h.is_null() {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        LIB.load().map_err(|e| fail(e, CUDNN_STATUS_NOT_INITIALIZED))?;
-        create(h, Handle { stream: std::ptr::null_mut() })
-    }
-    fn cudnnDestroy(h: *mut Handle) {
-        destroy(h)
-    }
-    fn cudnnSetStream(h: *mut Handle, s: *mut c_void) {
-        handle(h)?.stream = s;
-        Ok(())
-    }
-    fn cudnnGetStream(h: *mut Handle, s: *mut *mut c_void) {
-        out(s, handle(h)?.stream)
-    }
-    fn cudnnQueryRuntimeError(h: *mut Handle, rstatus: *mut cudnnStatus_t, _mode: c_int, _tag: *mut c_void) {
-        handle(h)?;
-        out(rstatus, CUDNN_STATUS_SUCCESS)
-    }
-    fn cudnnSetCallback(mask: c_uint, udata: *mut c_void, fptr: Callback) {
-        *CALLBACK.lock().unwrap() = (mask, udata as usize, fptr.map_or(0, |f| f as usize));
-        Ok(())
-    }
-    fn cudnnGetCallback(mask: *mut c_uint, udata: *mut *mut c_void, fptr: *mut usize) {
-        let c = *CALLBACK.lock().unwrap();
-        if !mask.is_null() {
-            *mask = c.0;
-        }
-        if !udata.is_null() {
-            *udata = c.1 as *mut c_void;
-        }
-        if !fptr.is_null() {
-            *fptr = c.2;
-        }
-        Ok(())
-    }
+pub(crate) unsafe fn get_property(ty: libraryPropertyType, value: &mut c_int) -> R {
+    let v = version();
+    *value = match ty {
+        libraryPropertyType::MAJOR_VERSION => (v / 10000) as c_int,
+        libraryPropertyType::MINOR_VERSION => (v / 100 % 100) as c_int,
+        libraryPropertyType::PATCH_LEVEL => (v % 100) as c_int,
+        _ => return Err(cudnnError_t::BAD_PARAM),
+    };
+    Ok(())
+}
 
-    // ------------------------------------------------------------------------------------------ tensor descriptors
-    fn cudnnCreateTensorDescriptor(d: *mut cudnnTensorDescriptor_t) {
-        create(d, Tensor { dt: DATA_FLOAT, nd: 0, dims: [1; DIM_MAX], strides: [1; DIM_MAX] })
-    }
-    fn cudnnDestroyTensorDescriptor(d: cudnnTensorDescriptor_t) {
-        destroy(d)
-    }
-    fn cudnnSetTensor4dDescriptor(d: cudnnTensorDescriptor_t, format: c_int, dt: c_int, n: c_int, c: c_int, h: c_int, w: c_int) {
-        if format != NCHW && format != NHWC {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let dims = [n, c, h, w];
-        let s = packed_strides(&dims, format == NHWC);
-        set_tensor(d, dt, &dims, &s[..4])
-    }
-    fn cudnnSetTensor4dDescriptorEx(d: cudnnTensorDescriptor_t, dt: c_int, n: c_int, c: c_int, h: c_int, w: c_int, ns: c_int, cs: c_int, hs: c_int, ws: c_int) {
-        set_tensor(d, dt, &[n, c, h, w], &[ns, cs, hs, ws])
-    }
-    fn cudnnSetTensorNdDescriptor(d: cudnnTensorDescriptor_t, dt: c_int, nd: c_int, dims: *const c_int, strides: *const c_int) {
-        if nd <= 0 || nd as usize > DIM_MAX || dims.is_null() || strides.is_null() {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        set_tensor(d, dt, std::slice::from_raw_parts(dims, nd as usize), std::slice::from_raw_parts(strides, nd as usize))
-    }
-    fn cudnnSetTensorNdDescriptorEx(d: cudnnTensorDescriptor_t, format: c_int, dt: c_int, nd: c_int, dims: *const c_int) {
-        if nd < 3 || nd as usize > DIM_MAX || dims.is_null() || (format != NCHW && format != NHWC) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let dims = std::slice::from_raw_parts(dims, nd as usize);
-        let s = packed_strides(dims, format == NHWC);
-        set_tensor(d, dt, dims, &s[..nd as usize])
-    }
-    fn cudnnGetTensor4dDescriptor(d: cudnnTensorDescriptor_t, dt: *mut c_int, n: *mut c_int, c: *mut c_int, h: *mut c_int, w: *mut c_int, ns: *mut c_int, cs: *mut c_int, hs: *mut c_int, ws: *mut c_int) {
-        let t = tensor(d)?;
-        if t.nd != 4 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        out(dt, t.dt)?;
-        for (p, v) in [(n, t.dims[0]), (c, t.dims[1]), (h, t.dims[2]), (w, t.dims[3]), (ns, t.strides[0]),
-                       (cs, t.strides[1]), (hs, t.strides[2]), (ws, t.strides[3])] {
-            out(p, v)?;
-        }
-        Ok(())
-    }
-    fn cudnnGetTensorNdDescriptor(d: cudnnTensorDescriptor_t, req: c_int, dt: *mut c_int, nd: *mut c_int, dims: *mut c_int, strides: *mut c_int) {
-        let t = tensor(d)?;
-        out(dt, t.dt)?;
-        out(nd, t.nd as c_int)?;
-        for j in 0..(req.max(0) as usize).min(t.nd) {
-            if !dims.is_null() {
-                *dims.add(j) = t.dims[j];
-            }
-            if !strides.is_null() {
-                *strides.add(j) = t.strides[j];
-            }
-        }
-        Ok(())
-    }
-    fn cudnnGetTensorSizeInBytes(d: cudnnTensorDescriptor_t, size: *mut usize) {
-        let t = tensor(d)?;
-        out(size, t.bytes() as usize)
-    }
+pub(crate) unsafe fn create(h: &mut cudnnHandle_t) -> R {
+    LIB.load().map_err(|e| fail(e, cudnnError_t::NOT_INITIALIZED))?;
+    new_desc(h, Handle { stream: cuda_types::cuda::CUstream(std::ptr::null_mut()) })
+}
 
-    // ------------------------------------------------------------------------------------------ filter descriptors
-    fn cudnnCreateFilterDescriptor(d: *mut cudnnFilterDescriptor_t) {
-        create(d, Filter { dt: DATA_FLOAT, format: NCHW, nd: 0, dims: [1; DIM_MAX] })
-    }
-    fn cudnnDestroyFilterDescriptor(d: cudnnFilterDescriptor_t) {
-        destroy(d)
-    }
-    fn cudnnSetFilter4dDescriptor(d: cudnnFilterDescriptor_t, dt: c_int, format: c_int, k: c_int, c: c_int, h: c_int, w: c_int) {
-        let f = filter(d)?;
-        if [k, c, h, w].iter().any(|&x| x <= 0) || (format != NCHW && format != NHWC) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        *f = Filter { dt, format, nd: 4, dims: [k, c, h, w, 1, 1, 1, 1] };
-        Ok(())
-    }
-    fn cudnnSetFilterNdDescriptor(d: cudnnFilterDescriptor_t, dt: c_int, format: c_int, nd: c_int, dims: *const c_int) {
-        let f = filter(d)?;
-        if nd < 3 || nd as usize > DIM_MAX || dims.is_null() || (format != NCHW && format != NHWC) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let dims = std::slice::from_raw_parts(dims, nd as usize);
-        if dims.iter().any(|&x| x <= 0) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let mut dd = [1; DIM_MAX];
-        dd[..dims.len()].copy_from_slice(dims);
-        *f = Filter { dt, format, nd: nd as usize, dims: dd };
-        Ok(())
-    }
-    fn cudnnGetFilter4dDescriptor(d: cudnnFilterDescriptor_t, dt: *mut c_int, format: *mut c_int, k: *mut c_int, c: *mut c_int, h: *mut c_int, w: *mut c_int) {
-        let f = filter(d)?;
-        if f.nd != 4 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        out(dt, f.dt)?;
-        out(format, f.format)?;
-        for (p, v) in [(k, f.dims[0]), (c, f.dims[1]), (h, f.dims[2]), (w, f.dims[3])] {
-            out(p, v)?;
-        }
-        Ok(())
-    }
-    fn cudnnGetFilterNdDescriptor(d: cudnnFilterDescriptor_t, req: c_int, dt: *mut c_int, format: *mut c_int, nd: *mut c_int, dims: *mut c_int) {
-        let f = filter(d)?;
-        out(dt, f.dt)?;
-        out(format, f.format)?;
-        out(nd, f.nd as c_int)?;
-        for j in 0..(req.max(0) as usize).min(f.nd) {
-            if !dims.is_null() {
-                *dims.add(j) = f.dims[j];
-            }
-        }
-        Ok(())
-    }
-    fn cudnnGetFilterSizeInBytes(d: cudnnFilterDescriptor_t, size: *mut usize) {
-        let f = filter(d)?;
-        let n: u64 = f.dims[..f.nd].iter().map(|&x| x as u64).product();
-        out(size, (n * Ty::of(f.dt).map_or(4, |t| t.size())) as usize)
-    }
+pub(crate) unsafe fn destroy(h: cudnnHandle_t) -> R {
+    drop_desc::<Handle, _>(h)
+}
 
-    // ------------------------------------------------------------------------------------- convolution descriptors
-    fn cudnnCreateConvolutionDescriptor(d: *mut cudnnConvolutionDescriptor_t) {
-        create(d, Conv { nsp: 2, pad: [0; 3], stride: [1; 3], dil: [1; 3], mode: 1, dt: DATA_FLOAT, groups: 1, math: 0, reorder: 0 })
+pub(crate) unsafe fn set_stream(h: cudnnHandle_t, s: cudaStream_t) -> R {
+    handle(h)?.stream = s;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_stream(h: cudnnHandle_t, s: &mut cudaStream_t) -> R {
+    *s = handle(h)?.stream;
+    Ok(())
+}
+
+pub(crate) unsafe fn query_runtime_error(h: cudnnHandle_t, rstatus: &mut cudnnStatus_t, _mode: cudnnErrQueryMode_t,
+                                         _tag: *mut cudnnRuntimeTag_t) -> R {
+    handle(h)?;
+    *rstatus = Ok(());
+    Ok(())
+}
+
+pub(crate) unsafe fn set_callback(mask: c_uint, udata: *mut c_void, fptr: cudnnCallback_t) -> R {
+    *CALLBACK.lock().unwrap() = (mask, udata as usize, fptr);
+    Ok(())
+}
+
+pub(crate) unsafe fn get_callback(mask: Option<&mut c_uint>, udata: Option<&mut *mut c_void>,
+                                  fptr: Option<&mut cudnnCallback_t>) -> R {
+    let c = *CALLBACK.lock().unwrap();
+    if let Some(mask) = mask {
+        *mask = c.0;
     }
-    fn cudnnDestroyConvolutionDescriptor(d: cudnnConvolutionDescriptor_t) {
-        destroy(d)
+    if let Some(udata) = udata {
+        *udata = c.1 as *mut c_void;
     }
-    fn cudnnSetConvolution2dDescriptor(d: cudnnConvolutionDescriptor_t, ph: c_int, pw: c_int, u: c_int, v: c_int, dh: c_int, dw: c_int, mode: c_int, dt: c_int) {
-        let c = conv(d)?;
-        if ph < 0 || pw < 0 || u <= 0 || v <= 0 || dh <= 0 || dw <= 0 || !(0..=1).contains(&mode) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        c.nsp = 2;
-        c.pad = [ph, pw, 0];
-        c.stride = [u, v, 1];
-        c.dil = [dh, dw, 1];
-        c.mode = mode;
-        c.dt = dt;
-        Ok(())
+    if let Some(fptr) = fptr {
+        *fptr = c.2;
     }
-    fn cudnnSetConvolutionNdDescriptor(d: cudnnConvolutionDescriptor_t, len: c_int, pad: *const c_int, stride: *const c_int, dil: *const c_int, mode: c_int, dt: c_int) {
-        let c = conv(d)?;
-        if !(1..=3).contains(&len) || pad.is_null() || stride.is_null() || dil.is_null() || !(0..=1).contains(&mode) {
-            return Err(fail(format!("convolution of {len} spatial dims"), CUDNN_STATUS_BAD_PARAM));
-        }
-        let n = len as usize;
-        let (p, s, dl) = (std::slice::from_raw_parts(pad, n), std::slice::from_raw_parts(stride, n), std::slice::from_raw_parts(dil, n));
-        if p.iter().any(|&x| x < 0) || s.iter().any(|&x| x <= 0) || dl.iter().any(|&x| x <= 0) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        c.nsp = n;
-        c.pad = [0; 3];
-        c.stride = [1; 3];
-        c.dil = [1; 3];
-        c.pad[..n].copy_from_slice(p);
-        c.stride[..n].copy_from_slice(s);
-        c.dil[..n].copy_from_slice(dl);
-        c.mode = mode;
-        c.dt = dt;
-        Ok(())
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------ tensor descriptors
+pub(crate) unsafe fn create_tensor_descriptor(d: &mut cudnnTensorDescriptor_t) -> R {
+    new_desc(d, Tensor { dt: DATA_FLOAT, nd: 0, dims: [1; DIM_MAX], strides: [1; DIM_MAX] })
+}
+
+pub(crate) unsafe fn destroy_tensor_descriptor(d: cudnnTensorDescriptor_t) -> R {
+    drop_desc::<Tensor, _>(d)
+}
+
+pub(crate) unsafe fn set_tensor4d_descriptor(d: cudnnTensorDescriptor_t, format: cudnnTensorFormat_t,
+                                             dt: cudnnDataType_t, n: c_int, c: c_int, h: c_int, w: c_int) -> R {
+    if format != NCHW && format != NHWC {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetConvolution2dDescriptor(d: cudnnConvolutionDescriptor_t, ph: *mut c_int, pw: *mut c_int, u: *mut c_int, v: *mut c_int, dh: *mut c_int, dw: *mut c_int, mode: *mut c_int, dt: *mut c_int) {
-        let c = conv(d)?;
-        if c.nsp != 2 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        for (p, x) in [(ph, c.pad[0]), (pw, c.pad[1]), (u, c.stride[0]), (v, c.stride[1]), (dh, c.dil[0]), (dw, c.dil[1]),
-                       (mode, c.mode), (dt, c.dt)] {
-            out(p, x)?;
-        }
-        Ok(())
+    let dims = [n, c, h, w];
+    let s = packed_strides(&dims, format == NHWC);
+    set_tensor_desc(d, dt, &dims, &s[..4])
+}
+
+pub(crate) unsafe fn set_tensor4d_descriptor_ex(d: cudnnTensorDescriptor_t, dt: cudnnDataType_t, n: c_int, c: c_int,
+                                                h: c_int, w: c_int, ns: c_int, cs: c_int, hs: c_int, ws: c_int) -> R {
+    set_tensor_desc(d, dt, &[n, c, h, w], &[ns, cs, hs, ws])
+}
+
+pub(crate) unsafe fn set_tensor_nd_descriptor(d: cudnnTensorDescriptor_t, dt: cudnnDataType_t, nd: c_int,
+                                              dims: *const c_int, strides: *const c_int) -> R {
+    if nd <= 0 || nd as usize > DIM_MAX || dims.is_null() || strides.is_null() {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetConvolutionNdDescriptor(d: cudnnConvolutionDescriptor_t, req: c_int, len: *mut c_int, pad: *mut c_int, stride: *mut c_int, dil: *mut c_int, mode: *mut c_int, dt: *mut c_int) {
-        let c = conv(d)?;
-        out(len, c.nsp as c_int)?;
-        for j in 0..(req.max(0) as usize).min(c.nsp) {
-            for (p, v) in [(pad, c.pad[j]), (stride, c.stride[j]), (dil, c.dil[j])] {
-                if !p.is_null() {
-                    *p.add(j) = v;
-                }
+    set_tensor_desc(d, dt, std::slice::from_raw_parts(dims, nd as usize), std::slice::from_raw_parts(strides, nd as usize))
+}
+
+pub(crate) unsafe fn set_tensor_nd_descriptor_ex(d: cudnnTensorDescriptor_t, format: cudnnTensorFormat_t,
+                                                 dt: cudnnDataType_t, nd: c_int, dims: *const c_int) -> R {
+    if nd < 3 || nd as usize > DIM_MAX || dims.is_null() || (format != NCHW && format != NHWC) {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    let dims = std::slice::from_raw_parts(dims, nd as usize);
+    let s = packed_strides(dims, format == NHWC);
+    set_tensor_desc(d, dt, dims, &s[..nd as usize])
+}
+
+pub(crate) unsafe fn get_tensor4d_descriptor(d: cudnnTensorDescriptor_t, dt: &mut cudnnDataType_t, n: &mut c_int,
+                                             c: &mut c_int, h: &mut c_int, w: &mut c_int, ns: &mut c_int,
+                                             cs: &mut c_int, hs: &mut c_int, ws: &mut c_int) -> R {
+    let t = tensor(d)?;
+    if t.nd != 4 {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    *dt = t.dt;
+    (*n, *c, *h, *w) = (t.dims[0], t.dims[1], t.dims[2], t.dims[3]);
+    (*ns, *cs, *hs, *ws) = (t.strides[0], t.strides[1], t.strides[2], t.strides[3]);
+    Ok(())
+}
+
+pub(crate) unsafe fn get_tensor_nd_descriptor(d: cudnnTensorDescriptor_t, req: c_int, dt: &mut cudnnDataType_t,
+                                              nd: &mut c_int, dims: *mut c_int, strides: *mut c_int) -> R {
+    let t = tensor(d)?;
+    *dt = t.dt;
+    *nd = t.nd as c_int;
+    for j in 0..(req.max(0) as usize).min(t.nd) {
+        if !dims.is_null() {
+            *dims.add(j) = t.dims[j];
+        }
+        if !strides.is_null() {
+            *strides.add(j) = t.strides[j];
+        }
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn get_tensor_size_in_bytes(d: cudnnTensorDescriptor_t, size: &mut usize) -> R {
+    *size = tensor(d)?.bytes() as usize;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------ filter descriptors
+pub(crate) unsafe fn create_filter_descriptor(d: &mut cudnnFilterDescriptor_t) -> R {
+    new_desc(d, Filter { dt: DATA_FLOAT, format: NCHW, nd: 0, dims: [1; DIM_MAX] })
+}
+
+pub(crate) unsafe fn destroy_filter_descriptor(d: cudnnFilterDescriptor_t) -> R {
+    drop_desc::<Filter, _>(d)
+}
+
+pub(crate) unsafe fn set_filter4d_descriptor(d: cudnnFilterDescriptor_t, dt: cudnnDataType_t,
+                                             format: cudnnTensorFormat_t, k: c_int, c: c_int, h: c_int, w: c_int) -> R {
+    let f = filter(d)?;
+    if [k, c, h, w].iter().any(|&x| x <= 0) || (format != NCHW && format != NHWC) {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    *f = Filter { dt, format, nd: 4, dims: [k, c, h, w, 1, 1, 1, 1] };
+    Ok(())
+}
+
+pub(crate) unsafe fn set_filter_nd_descriptor(d: cudnnFilterDescriptor_t, dt: cudnnDataType_t,
+                                              format: cudnnTensorFormat_t, nd: c_int, dims: *const c_int) -> R {
+    let f = filter(d)?;
+    if nd < 3 || nd as usize > DIM_MAX || dims.is_null() || (format != NCHW && format != NHWC) {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    let dims = std::slice::from_raw_parts(dims, nd as usize);
+    if dims.iter().any(|&x| x <= 0) {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    let mut dd = [1; DIM_MAX];
+    dd[..dims.len()].copy_from_slice(dims);
+    *f = Filter { dt, format, nd: nd as usize, dims: dd };
+    Ok(())
+}
+
+pub(crate) unsafe fn get_filter4d_descriptor(d: cudnnFilterDescriptor_t, dt: &mut cudnnDataType_t,
+                                             format: &mut cudnnTensorFormat_t, k: &mut c_int, c: &mut c_int,
+                                             h: &mut c_int, w: &mut c_int) -> R {
+    let f = filter(d)?;
+    if f.nd != 4 {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    (*dt, *format) = (f.dt, f.format);
+    (*k, *c, *h, *w) = (f.dims[0], f.dims[1], f.dims[2], f.dims[3]);
+    Ok(())
+}
+
+pub(crate) unsafe fn get_filter_nd_descriptor(d: cudnnFilterDescriptor_t, req: c_int, dt: &mut cudnnDataType_t,
+                                              format: &mut cudnnTensorFormat_t, nd: &mut c_int,
+                                              dims: *mut c_int) -> R {
+    let f = filter(d)?;
+    (*dt, *format, *nd) = (f.dt, f.format, f.nd as c_int);
+    for j in 0..(req.max(0) as usize).min(f.nd) {
+        if !dims.is_null() {
+            *dims.add(j) = f.dims[j];
+        }
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn get_filter_size_in_bytes(d: cudnnFilterDescriptor_t, size: &mut usize) -> R {
+    let f = filter(d)?;
+    let n: u64 = f.dims[..f.nd].iter().map(|&x| x as u64).product();
+    *size = (n * Ty::of(f.dt).map_or(4, |t| t.size())) as usize;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------- convolution descriptors
+fn conv_mode(mode: cudnnConvolutionMode_t) -> bool {
+    matches!(mode, cudnnConvolutionMode_t::CUDNN_CONVOLUTION | cudnnConvolutionMode_t::CUDNN_CROSS_CORRELATION)
+}
+
+pub(crate) unsafe fn create_convolution_descriptor(d: &mut cudnnConvolutionDescriptor_t) -> R {
+    new_desc(d, Conv { nsp: 2, pad: [0; 3], stride: [1; 3], dil: [1; 3],
+                       mode: cudnnConvolutionMode_t::CUDNN_CROSS_CORRELATION, dt: DATA_FLOAT, groups: 1,
+                       math: cudnnMathType_t::CUDNN_DEFAULT_MATH, reorder: cudnnReorderType_t::CUDNN_DEFAULT_REORDER })
+}
+
+pub(crate) unsafe fn destroy_convolution_descriptor(d: cudnnConvolutionDescriptor_t) -> R {
+    drop_desc::<Conv, _>(d)
+}
+
+pub(crate) unsafe fn set_convolution2d_descriptor(d: cudnnConvolutionDescriptor_t, ph: c_int, pw: c_int, u: c_int,
+                                                  v: c_int, dh: c_int, dw: c_int, mode: cudnnConvolutionMode_t,
+                                                  dt: cudnnDataType_t) -> R {
+    let c = conv(d)?;
+    if ph < 0 || pw < 0 || u <= 0 || v <= 0 || dh <= 0 || dw <= 0 || !conv_mode(mode) {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    c.nsp = 2;
+    c.pad = [ph, pw, 0];
+    c.stride = [u, v, 1];
+    c.dil = [dh, dw, 1];
+    c.mode = mode;
+    c.dt = dt;
+    Ok(())
+}
+
+pub(crate) unsafe fn set_convolution_nd_descriptor(d: cudnnConvolutionDescriptor_t, len: c_int, pad: *const c_int,
+                                                   stride: *const c_int, dil: *const c_int,
+                                                   mode: cudnnConvolutionMode_t, dt: cudnnDataType_t) -> R {
+    let c = conv(d)?;
+    if !(1..=3).contains(&len) || pad.is_null() || stride.is_null() || dil.is_null() || !conv_mode(mode) {
+        return Err(fail(format!("convolution of {len} spatial dims"), cudnnError_t::BAD_PARAM));
+    }
+    let n = len as usize;
+    let (p, s, dl) = (std::slice::from_raw_parts(pad, n), std::slice::from_raw_parts(stride, n), std::slice::from_raw_parts(dil, n));
+    if p.iter().any(|&x| x < 0) || s.iter().any(|&x| x <= 0) || dl.iter().any(|&x| x <= 0) {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    c.nsp = n;
+    c.pad = [0; 3];
+    c.stride = [1; 3];
+    c.dil = [1; 3];
+    c.pad[..n].copy_from_slice(p);
+    c.stride[..n].copy_from_slice(s);
+    c.dil[..n].copy_from_slice(dl);
+    c.mode = mode;
+    c.dt = dt;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution2d_descriptor(d: cudnnConvolutionDescriptor_t, ph: &mut c_int, pw: &mut c_int,
+                                                  u: &mut c_int, v: &mut c_int, dh: &mut c_int, dw: &mut c_int,
+                                                  mode: &mut cudnnConvolutionMode_t, dt: &mut cudnnDataType_t) -> R {
+    let c = conv(d)?;
+    if c.nsp != 2 {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    (*ph, *pw, *u, *v, *dh, *dw) = (c.pad[0], c.pad[1], c.stride[0], c.stride[1], c.dil[0], c.dil[1]);
+    (*mode, *dt) = (c.mode, c.dt);
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution_nd_descriptor(d: cudnnConvolutionDescriptor_t, req: c_int, len: &mut c_int,
+                                                   pad: *mut c_int, stride: *mut c_int, dil: *mut c_int,
+                                                   mode: &mut cudnnConvolutionMode_t, dt: &mut cudnnDataType_t) -> R {
+    let c = conv(d)?;
+    *len = c.nsp as c_int;
+    for j in 0..(req.max(0) as usize).min(c.nsp) {
+        for (p, v) in [(pad, c.pad[j]), (stride, c.stride[j]), (dil, c.dil[j])] {
+            if !p.is_null() {
+                *p.add(j) = v;
             }
         }
-        out(mode, c.mode)?;
-        out(dt, c.dt)
     }
-    fn cudnnSetConvolutionGroupCount(d: cudnnConvolutionDescriptor_t, g: c_int) {
-        if g <= 0 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        conv(d)?.groups = g;
-        Ok(())
+    (*mode, *dt) = (c.mode, c.dt);
+    Ok(())
+}
+
+pub(crate) unsafe fn set_convolution_group_count(d: cudnnConvolutionDescriptor_t, g: c_int) -> R {
+    if g <= 0 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetConvolutionGroupCount(d: cudnnConvolutionDescriptor_t, g: *mut c_int) {
-        out(g, conv(d)?.groups)
+    conv(d)?.groups = g;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution_group_count(d: cudnnConvolutionDescriptor_t, g: &mut c_int) -> R {
+    *g = conv(d)?.groups;
+    Ok(())
+}
+
+pub(crate) unsafe fn set_convolution_math_type(d: cudnnConvolutionDescriptor_t, m: cudnnMathType_t) -> R {
+    conv(d)?.math = m;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution_math_type(d: cudnnConvolutionDescriptor_t, m: &mut cudnnMathType_t) -> R {
+    *m = conv(d)?.math;
+    Ok(())
+}
+
+pub(crate) unsafe fn set_convolution_reorder_type(d: cudnnConvolutionDescriptor_t, r: cudnnReorderType_t) -> R {
+    conv(d)?.reorder = r;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution_reorder_type(d: cudnnConvolutionDescriptor_t, r: &mut cudnnReorderType_t) -> R {
+    *r = conv(d)?.reorder;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution2d_forward_output_dim(cd: cudnnConvolutionDescriptor_t,
+                                                          xd: cudnnTensorDescriptor_t, wd: cudnnFilterDescriptor_t,
+                                                          n: &mut c_int, c: &mut c_int, h: &mut c_int,
+                                                          w: &mut c_int) -> R {
+    let o = out_dims(conv(cd)?, tensor(xd)?, filter(wd)?)?;
+    if o.len() != 4 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnSetConvolutionMathType(d: cudnnConvolutionDescriptor_t, m: c_int) {
-        conv(d)?.math = m;
-        Ok(())
+    (*n, *c, *h, *w) = (o[0], o[1], o[2], o[3]);
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution_nd_forward_output_dim(cd: cudnnConvolutionDescriptor_t,
+                                                           xd: cudnnTensorDescriptor_t, wd: cudnnFilterDescriptor_t,
+                                                           nd: c_int, o: *mut c_int) -> R {
+    let dims = out_dims(conv(cd)?, tensor(xd)?, filter(wd)?)?;
+    if nd as usize != dims.len() || o.is_null() {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetConvolutionMathType(d: cudnnConvolutionDescriptor_t, m: *mut c_int) {
-        out(m, conv(d)?.math)
-    }
-    fn cudnnSetConvolutionReorderType(d: cudnnConvolutionDescriptor_t, r: c_int) {
-        conv(d)?.reorder = r;
-        Ok(())
-    }
-    fn cudnnGetConvolutionReorderType(d: cudnnConvolutionDescriptor_t, r: *mut c_int) {
-        out(r, conv(d)?.reorder)
-    }
-    fn cudnnGetConvolution2dForwardOutputDim(cd: cudnnConvolutionDescriptor_t, xd: cudnnTensorDescriptor_t, wd: cudnnFilterDescriptor_t, n: *mut c_int, c: *mut c_int, h: *mut c_int, w: *mut c_int) {
-        let o = out_dims(conv(cd)?, tensor(xd)?, filter(wd)?)?;
-        if o.len() != 4 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        for (p, v) in [(n, o[0]), (c, o[1]), (h, o[2]), (w, o[3])] {
-            out(p, v)?;
-        }
-        Ok(())
-    }
-    fn cudnnGetConvolutionNdForwardOutputDim(cd: cudnnConvolutionDescriptor_t, xd: cudnnTensorDescriptor_t, wd: cudnnFilterDescriptor_t, nd: c_int, o: *mut c_int) {
-        let dims = out_dims(conv(cd)?, tensor(xd)?, filter(wd)?)?;
-        if nd as usize != dims.len() || o.is_null() {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        std::ptr::copy_nonoverlapping(dims.as_ptr(), o, dims.len());
-        Ok(())
-    }
+    std::ptr::copy_nonoverlapping(dims.as_ptr(), o, dims.len());
+    Ok(())
 }
 
 /// The output dims of a convolution of x by w
-fn out_dims(c: &Conv, x: &Tensor, w: &Filter) -> Result<Vec<i32>, cudnnStatus_t> {
+fn out_dims(c: &Conv, x: &Tensor, w: &Filter) -> Result<Vec<i32>, cudnnError_t> {
     if x.nd != w.nd || x.nd != c.nsp + 2 {
         return Err(fail(format!("convolution of a {}-dim tensor by a {}-dim filter with {} spatial dims", x.nd, w.nd, c.nsp),
-                        CUDNN_STATUS_BAD_PARAM));
+                        cudnnError_t::BAD_PARAM));
     }
     if x.dims[1] != w.dims[1] * c.groups {
-        return Err(fail(format!("{} input channels, filter of {} x {} groups", x.dims[1], w.dims[1], c.groups), CUDNN_STATUS_BAD_PARAM));
+        return Err(fail(format!("{} input channels, filter of {} x {} groups", x.dims[1], w.dims[1], c.groups), cudnnError_t::BAD_PARAM));
     }
     let mut o = vec![x.dims[0], w.dims[0]];
     for j in 0..c.nsp {
         let ext = (w.dims[2 + j] - 1) * c.dil[j] + 1;
         let v = (x.dims[2 + j] + 2 * c.pad[j] - ext) / c.stride[j] + 1;
         if v <= 0 {
-            return Err(fail("the filter is larger than the padded input", CUDNN_STATUS_BAD_PARAM));
+            return Err(fail("the filter is larger than the padded input", cudnnError_t::BAD_PARAM));
         }
         o.push(v);
     }
@@ -1078,37 +1229,37 @@ impl Geo {
     }
 }
 
-unsafe fn geometry(x: &Tensor, w: &Filter, c: &Conv, y: &Tensor) -> Result<Geo, cudnnStatus_t> {
+unsafe fn geometry(x: &Tensor, w: &Filter, c: &Conv, y: &Tensor) -> Result<Geo, cudnnError_t> {
     let t = x.ty()?;
     if Ty::of(w.dt)? != t || y.ty()? != t {
-        return Err(fail("convolution: x, w and y of different types", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("convolution: x, w and y of different types", cudnnError_t::BAD_PARAM));
     }
     let od = out_dims(c, x, w)?;
     if od != y.dims() {
-        return Err(fail(format!("convolution: y dims {:?}, expected {:?}", y.dims(), od), CUDNN_STATUS_BAD_PARAM));
+        return Err(fail(format!("convolution: y dims {:?}, expected {:?}", y.dims(), od), cudnnError_t::BAD_PARAM));
     }
     let (xd, _) = x.view5()?;
     let wd = w.view5()?;
     let (yd, _) = y.view5()?;
     let (pad, stride, dil) = c.view3();
     if wd[0] % c.groups != 0 {
-        return Err(fail("convolution: output channels not a multiple of the groups", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("convolution: output channels not a multiple of the groups", cudnnError_t::BAD_PARAM));
     }
     let geo = Geo {
         t, n: xd[0], c: xd[1], k: wd[0], g: c.groups, cg: wd[1], kg: wd[0] / c.groups, dhw: [xd[2], xd[3], xd[4]],
-        trs: [wd[2], wd[3], wd[4]], o: [yd[2], yd[3], yd[4]], pad, stride, dil, flip: c.mode == 0,
+        trs: [wd[2], wd[3], wd[4]], o: [yd[2], yd[3], yd[4]], pad, stride, dil, flip: c.mode == cudnnConvolutionMode_t::CUDNN_CONVOLUTION,
     };
     i32n(geo.crs() * geo.pq() * geo.chunk() as u64)?;
     i32n(x.count().max(y.count()))?;
     Ok(geo)
 }
 
-fn blas(r: Result<(), c_int>) -> R {
-    r.map_err(|e| fail(format!("GEMM failed (cuBLAS status {e})"), CUDNN_STATUS_EXECUTION_FAILED))
+fn blas(r: crate::blas::R) -> R {
+    r.map_err(|e| fail(format!("GEMM failed (cuBLAS status {})", e.0), cudnnError_t::EXECUTION_FAILED))
 }
 
 /// The filter as packed K x CRS (its own memory when it is NCHW, else a packed copy)
-unsafe fn packed_filter(w: &Filter, wp: u64) -> Result<(u64, Option<Tmp>), cudnnStatus_t> {
+unsafe fn packed_filter(w: &Filter, wp: u64) -> Result<(u64, Option<Tmp>), cudnnError_t> {
     if w.format == NCHW {
         return Ok((wp, None));
     }
@@ -1294,7 +1445,7 @@ unsafe fn conv_backward_filter(alpha: f64, x: &Tensor, xp: u64, dy: &Tensor, dyp
 unsafe fn conv_backward_bias(alpha: f64, dy: &Tensor, dyp: u64, beta: f64, db: &Tensor, dbp: u64) -> R {
     let t = dy.ty()?;
     if db.ty()? != t || db.nd != dy.nd || db.dims[1] != dy.dims[1] || (0..db.nd).any(|j| j != 1 && db.dims[j] != 1) {
-        return Err(fail("BackwardBias: db is not 1 x C x 1 ...", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("BackwardBias: db is not 1 x C x 1 ...", cudnnError_t::BAD_PARAM));
     }
     let mut red = vec![dy.dims[0]];
     let mut ra = vec![dy.strides[0]];
@@ -1307,357 +1458,410 @@ unsafe fn conv_backward_bias(alpha: f64, dy: &Tensor, dyp: u64, beta: f64, db: &
     reduce(t, t, &r, dyp, 0, 0, dbp, None, alpha, beta)
 }
 
-const PERF_BYTES: usize = 48;
+// the algorithm counts
+const FWD_ALGOS: cudnnConvolutionFwdAlgo_t = cudnnConvolutionFwdAlgo_t::CUDNN_CONVOLUTION_FWD_ALGO_COUNT;
+const BWD_DATA_ALGOS: cudnnConvolutionBwdDataAlgo_t = cudnnConvolutionBwdDataAlgo_t::CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT;
+const BWD_FILTER_ALGOS: cudnnConvolutionBwdFilterAlgo_t =
+    cudnnConvolutionBwdFilterAlgo_t::CUDNN_CONVOLUTION_BWD_FILTER_ALGO_COUNT;
 
-/// cudnnConvolution*AlgoPerf_t results: every algorithm runs (the same way), no workspace, deterministic
-unsafe fn perf(count: c_int, req: c_int, ret: *mut c_int, res: *mut c_void, math: c_int) -> R {
-    if req <= 0 || res.is_null() {
-        return Err(CUDNN_STATUS_BAD_PARAM);
-    }
-    let n = count.min(req);
-    for j in 0..n {
-        let p = (res as *mut u8).add(j as usize * PERF_BYTES);
-        std::ptr::write_bytes(p, 0, PERF_BYTES);
-        *(p as *mut c_int) = j;
-        *(p.add(4) as *mut c_int) = CUDNN_STATUS_SUCCESS;
-        *(p.add(8) as *mut c_float) = 0.01 * (j + 1) as f32;
-        *(p.add(16) as *mut usize) = 0;
-        *(p.add(24) as *mut c_int) = 1;
-        *(p.add(28) as *mut c_int) = math;
-    }
-    out(ret, n)
+/// The cudnnConvolution*AlgoPerf_t results of a query: every algorithm runs (the same way), no workspace,
+/// deterministic
+macro_rules! perf_results {
+    ($($name:ident: $perf:ident, $algo:ident, $count:ident;)*) => {$(
+        unsafe fn $name(req: c_int, ret: &mut c_int, res: *mut $perf, math: cudnnMathType_t) -> R {
+            if req <= 0 || res.is_null() {
+                return Err(cudnnError_t::BAD_PARAM);
+            }
+            let n = ($count.0 as c_int).min(req);
+            for j in 0..n {
+                res.add(j as usize).write($perf {
+                    algo: $algo(j as u32), status: Ok(()), time: 0.01 * (j + 1) as f32, memory: 0,
+                    determinism: cudnnDeterminism_t::CUDNN_DETERMINISTIC, mathType: math, reserved: [0; 3],
+                });
+            }
+            *ret = n;
+            Ok(())
+        }
+    )*};
+}
+perf_results! {
+    fwd_perf: cudnnConvolutionFwdAlgoPerf_t, cudnnConvolutionFwdAlgo_t, FWD_ALGOS;
+    bwd_data_perf: cudnnConvolutionBwdDataAlgoPerf_t, cudnnConvolutionBwdDataAlgo_t, BWD_DATA_ALGOS;
+    bwd_filter_perf: cudnnConvolutionBwdFilterAlgoPerf_t, cudnnConvolutionBwdFilterAlgo_t, BWD_FILTER_ALGOS;
 }
 
-// the algorithm counts (cudnnConvolution{Fwd,BwdData,BwdFilter}Algo_t's COUNT)
-const FWD_ALGOS: c_int = 8;
-const BWD_DATA_ALGOS: c_int = 6;
-const BWD_FILTER_ALGOS: c_int = 7;
+pub(crate) unsafe fn get_convolution_forward_algorithm_max_count(h: cudnnHandle_t, count: &mut c_int) -> R {
+    handle(h)?;
+    *count = FWD_ALGOS.0 as c_int;
+    Ok(())
+}
 
-entry! {
-    fn cudnnGetConvolutionForwardAlgorithmMaxCount(h: *mut Handle, count: *mut c_int) {
-        handle(h)?;
-        out(count, FWD_ALGOS)
+pub(crate) unsafe fn get_convolution_backward_data_algorithm_max_count(h: cudnnHandle_t, count: &mut c_int) -> R {
+    handle(h)?;
+    *count = BWD_DATA_ALGOS.0 as c_int;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution_backward_filter_algorithm_max_count(h: cudnnHandle_t, count: &mut c_int) -> R {
+    handle(h)?;
+    *count = BWD_FILTER_ALGOS.0 as c_int;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution_forward_algorithm_v7(h: cudnnHandle_t, xd: cudnnTensorDescriptor_t, wd: cudnnFilterDescriptor_t, cd: cudnnConvolutionDescriptor_t, yd: cudnnTensorDescriptor_t, req: c_int, ret: &mut c_int, res: *mut cudnnConvolutionFwdAlgoPerf_t) -> R {
+    handle(h)?;
+    geometry(tensor(xd)?, filter(wd)?, conv(cd)?, tensor(yd)?)?;
+    fwd_perf(req, ret, res, conv(cd)?.math)
+}
+
+pub(crate) unsafe fn find_convolution_forward_algorithm(h: cudnnHandle_t, xd: cudnnTensorDescriptor_t, wd: cudnnFilterDescriptor_t, cd: cudnnConvolutionDescriptor_t, yd: cudnnTensorDescriptor_t, req: c_int, ret: &mut c_int, res: *mut cudnnConvolutionFwdAlgoPerf_t) -> R {
+    handle(h)?;
+    geometry(tensor(xd)?, filter(wd)?, conv(cd)?, tensor(yd)?)?;
+    fwd_perf(req, ret, res, conv(cd)?.math)
+}
+
+pub(crate) unsafe fn find_convolution_forward_algorithm_ex(h: cudnnHandle_t, xd: cudnnTensorDescriptor_t, _x: *const c_void, wd: cudnnFilterDescriptor_t, _w: *const c_void, cd: cudnnConvolutionDescriptor_t, yd: cudnnTensorDescriptor_t, _y: *mut c_void, req: c_int, ret: &mut c_int, res: *mut cudnnConvolutionFwdAlgoPerf_t, _ws: *mut c_void, _wss: usize) -> R {
+    handle(h)?;
+    geometry(tensor(xd)?, filter(wd)?, conv(cd)?, tensor(yd)?)?;
+    fwd_perf(req, ret, res, conv(cd)?.math)
+}
+
+pub(crate) unsafe fn get_convolution_backward_data_algorithm_v7(h: cudnnHandle_t, wd: cudnnFilterDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dxd: cudnnTensorDescriptor_t, req: c_int, ret: &mut c_int, res: *mut cudnnConvolutionBwdDataAlgoPerf_t) -> R {
+    handle(h)?;
+    geometry(tensor(dxd)?, filter(wd)?, conv(cd)?, tensor(dyd)?)?;
+    bwd_data_perf(req, ret, res, conv(cd)?.math)
+}
+
+pub(crate) unsafe fn find_convolution_backward_data_algorithm(h: cudnnHandle_t, wd: cudnnFilterDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dxd: cudnnTensorDescriptor_t, req: c_int, ret: &mut c_int, res: *mut cudnnConvolutionBwdDataAlgoPerf_t) -> R {
+    handle(h)?;
+    geometry(tensor(dxd)?, filter(wd)?, conv(cd)?, tensor(dyd)?)?;
+    bwd_data_perf(req, ret, res, conv(cd)?.math)
+}
+
+pub(crate) unsafe fn find_convolution_backward_data_algorithm_ex(h: cudnnHandle_t, wd: cudnnFilterDescriptor_t, _w: *const c_void, dyd: cudnnTensorDescriptor_t, _dy: *const c_void, cd: cudnnConvolutionDescriptor_t, dxd: cudnnTensorDescriptor_t, _dx: *mut c_void, req: c_int, ret: &mut c_int, res: *mut cudnnConvolutionBwdDataAlgoPerf_t, _ws: *mut c_void, _wss: usize) -> R {
+    handle(h)?;
+    geometry(tensor(dxd)?, filter(wd)?, conv(cd)?, tensor(dyd)?)?;
+    bwd_data_perf(req, ret, res, conv(cd)?.math)
+}
+
+pub(crate) unsafe fn get_convolution_backward_filter_algorithm_v7(h: cudnnHandle_t, xd: cudnnTensorDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dwd: cudnnFilterDescriptor_t, req: c_int, ret: &mut c_int, res: *mut cudnnConvolutionBwdFilterAlgoPerf_t) -> R {
+    handle(h)?;
+    geometry(tensor(xd)?, filter(dwd)?, conv(cd)?, tensor(dyd)?)?;
+    bwd_filter_perf(req, ret, res, conv(cd)?.math)
+}
+
+pub(crate) unsafe fn find_convolution_backward_filter_algorithm(h: cudnnHandle_t, xd: cudnnTensorDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dwd: cudnnFilterDescriptor_t, req: c_int, ret: &mut c_int, res: *mut cudnnConvolutionBwdFilterAlgoPerf_t) -> R {
+    handle(h)?;
+    geometry(tensor(xd)?, filter(dwd)?, conv(cd)?, tensor(dyd)?)?;
+    bwd_filter_perf(req, ret, res, conv(cd)?.math)
+}
+
+pub(crate) unsafe fn find_convolution_backward_filter_algorithm_ex(h: cudnnHandle_t, xd: cudnnTensorDescriptor_t, _x: *const c_void, dyd: cudnnTensorDescriptor_t, _y: *const c_void, cd: cudnnConvolutionDescriptor_t, dwd: cudnnFilterDescriptor_t, _dw: *mut c_void, req: c_int, ret: &mut c_int, res: *mut cudnnConvolutionBwdFilterAlgoPerf_t, _ws: *mut c_void, _wss: usize) -> R {
+    handle(h)?;
+    geometry(tensor(xd)?, filter(dwd)?, conv(cd)?, tensor(dyd)?)?;
+    bwd_filter_perf(req, ret, res, conv(cd)?.math)
+}
+
+pub(crate) unsafe fn get_convolution_forward_workspace_size(h: cudnnHandle_t, xd: cudnnTensorDescriptor_t, wd: cudnnFilterDescriptor_t, cd: cudnnConvolutionDescriptor_t, yd: cudnnTensorDescriptor_t, _algo: cudnnConvolutionFwdAlgo_t, size: &mut usize) -> R {
+    handle(h)?;
+    geometry(tensor(xd)?, filter(wd)?, conv(cd)?, tensor(yd)?)?;
+    *size = 0;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution_backward_data_workspace_size(h: cudnnHandle_t, wd: cudnnFilterDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dxd: cudnnTensorDescriptor_t, _algo: cudnnConvolutionBwdDataAlgo_t, size: &mut usize) -> R {
+    handle(h)?;
+    geometry(tensor(dxd)?, filter(wd)?, conv(cd)?, tensor(dyd)?)?;
+    *size = 0;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_convolution_backward_filter_workspace_size(h: cudnnHandle_t, xd: cudnnTensorDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dwd: cudnnFilterDescriptor_t, _algo: cudnnConvolutionBwdFilterAlgo_t, size: &mut usize) -> R {
+    handle(h)?;
+    geometry(tensor(xd)?, filter(dwd)?, conv(cd)?, tensor(dyd)?)?;
+    *size = 0;
+    Ok(())
+}
+
+pub(crate) unsafe fn convolution_forward(h: cudnnHandle_t, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, wd: cudnnFilterDescriptor_t, w: *const c_void, cd: cudnnConvolutionDescriptor_t, algo: cudnnConvolutionFwdAlgo_t, _ws: *mut c_void, _wss: usize, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) -> R {
+    handle(h)?;
+    if algo.0 >= FWD_ALGOS.0 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetConvolutionBackwardDataAlgorithmMaxCount(h: *mut Handle, count: *mut c_int) {
-        handle(h)?;
-        out(count, BWD_DATA_ALGOS)
+    let xt = tensor(xd)?;
+    let t = xt.ty()?;
+    conv_forward(scal(t, alpha)?, xt, x as u64, filter(wd)?, w as u64, conv(cd)?, scal(t, beta)?, tensor(yd)?, y as u64)
+}
+
+pub(crate) unsafe fn convolution_backward_data(h: cudnnHandle_t, alpha: *const c_void, wd: cudnnFilterDescriptor_t, w: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, cd: cudnnConvolutionDescriptor_t, algo: cudnnConvolutionBwdDataAlgo_t, _ws: *mut c_void, _wss: usize, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) -> R {
+    handle(h)?;
+    if algo.0 >= BWD_DATA_ALGOS.0 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetConvolutionBackwardFilterAlgorithmMaxCount(h: *mut Handle, count: *mut c_int) {
-        handle(h)?;
-        out(count, BWD_FILTER_ALGOS)
+    let dyt = tensor(dyd)?;
+    let t = dyt.ty()?;
+    conv_backward_data(scal(t, alpha)?, filter(wd)?, w as u64, dyt, dy as u64, conv(cd)?, scal(t, beta)?, tensor(dxd)?, dx as u64)
+}
+
+pub(crate) unsafe fn convolution_backward_filter(h: cudnnHandle_t, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, cd: cudnnConvolutionDescriptor_t, algo: cudnnConvolutionBwdFilterAlgo_t, _ws: *mut c_void, _wss: usize, beta: *const c_void, dwd: cudnnFilterDescriptor_t, dw: *mut c_void) -> R {
+    handle(h)?;
+    if algo.0 >= BWD_FILTER_ALGOS.0 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetConvolutionForwardAlgorithm_v7(h: *mut Handle, xd: cudnnTensorDescriptor_t, wd: cudnnFilterDescriptor_t, cd: cudnnConvolutionDescriptor_t, yd: cudnnTensorDescriptor_t, req: c_int, ret: *mut c_int, res: *mut c_void) {
-        handle(h)?;
-        geometry(tensor(xd)?, filter(wd)?, conv(cd)?, tensor(yd)?)?;
-        perf(FWD_ALGOS, req, ret, res, conv(cd)?.math)
+    let xt = tensor(xd)?;
+    let t = xt.ty()?;
+    conv_backward_filter(scal(t, alpha)?, xt, x as u64, tensor(dyd)?, dy as u64, conv(cd)?, scal(t, beta)?, filter(dwd)?, dw as u64)
+}
+
+pub(crate) unsafe fn convolution_backward_bias(h: cudnnHandle_t, alpha: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, beta: *const c_void, dbd: cudnnTensorDescriptor_t, db: *mut c_void) -> R {
+    handle(h)?;
+    let dyt = tensor(dyd)?;
+    let t = dyt.ty()?;
+    conv_backward_bias(scal(t, alpha)?, dyt, dy as u64, scal(t, beta)?, tensor(dbd)?, db as u64)
+}
+
+pub(crate) unsafe fn convolution_bias_activation_forward(h: cudnnHandle_t, alpha1: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, wd: cudnnFilterDescriptor_t, w: *const c_void, cd: cudnnConvolutionDescriptor_t, algo: cudnnConvolutionFwdAlgo_t, _ws: *mut c_void, _wss: usize, alpha2: *const c_void, zd: cudnnTensorDescriptor_t, z: *const c_void, bd: cudnnTensorDescriptor_t, bias: *const c_void, ad: cudnnActivationDescriptor_t, yd: cudnnTensorDescriptor_t, y: *mut c_void) -> R {
+    handle(h)?;
+    if algo.0 >= FWD_ALGOS.0 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnFindConvolutionForwardAlgorithm(h: *mut Handle, xd: cudnnTensorDescriptor_t, wd: cudnnFilterDescriptor_t, cd: cudnnConvolutionDescriptor_t, yd: cudnnTensorDescriptor_t, req: c_int, ret: *mut c_int, res: *mut c_void) {
-        handle(h)?;
-        geometry(tensor(xd)?, filter(wd)?, conv(cd)?, tensor(yd)?)?;
-        perf(FWD_ALGOS, req, ret, res, conv(cd)?.math)
+    let (xt, yt, zt, bt) = (tensor(xd)?, tensor(yd)?, tensor(zd)?, tensor(bd)?);
+    let act = desc_mut::<Activation, _>(ad)?;
+    let t = xt.ty()?;
+    let (a1, a2) = (scal(t, alpha1)?, scal(t, alpha2)?);
+    // conv into packed temporary, then y = act(tmp + alpha2 z + bias)
+    let ct = tmp(yt.count() * t.size())?;
+    let ps = packed_strides(yt.dims(), false);
+    let mut pt = yt.clone();
+    pt.strides[..pt.nd].copy_from_slice(&ps[..pt.nd]);
+    conv_forward(a1, xt, x as u64, filter(wd)?, w as u64, conv(cd)?, 0.0, &pt, ct.0)?;
+    if a2 != 0.0 {
+        ew(t, &Ew::op(0, 1.0, a2, 0.0), yt.dims(), &ps[..yt.nd], ct.0, &bcast(zt, yt)?, z as u64, &ps[..yt.nd], ct.0)?;
     }
-    fn cudnnFindConvolutionForwardAlgorithmEx(h: *mut Handle, xd: cudnnTensorDescriptor_t, _x: *const c_void, wd: cudnnFilterDescriptor_t, _w: *const c_void, cd: cudnnConvolutionDescriptor_t, yd: cudnnTensorDescriptor_t, _y: *mut c_void, req: c_int, ret: *mut c_int, res: *mut c_void, _ws: *mut c_void, _wss: usize) {
-        handle(h)?;
-        geometry(tensor(xd)?, filter(wd)?, conv(cd)?, tensor(yd)?)?;
-        perf(FWD_ALGOS, req, ret, res, conv(cd)?.math)
-    }
-    fn cudnnGetConvolutionBackwardDataAlgorithm_v7(h: *mut Handle, wd: cudnnFilterDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dxd: cudnnTensorDescriptor_t, req: c_int, ret: *mut c_int, res: *mut c_void) {
-        handle(h)?;
-        geometry(tensor(dxd)?, filter(wd)?, conv(cd)?, tensor(dyd)?)?;
-        perf(BWD_DATA_ALGOS, req, ret, res, conv(cd)?.math)
-    }
-    fn cudnnFindConvolutionBackwardDataAlgorithm(h: *mut Handle, wd: cudnnFilterDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dxd: cudnnTensorDescriptor_t, req: c_int, ret: *mut c_int, res: *mut c_void) {
-        handle(h)?;
-        geometry(tensor(dxd)?, filter(wd)?, conv(cd)?, tensor(dyd)?)?;
-        perf(BWD_DATA_ALGOS, req, ret, res, conv(cd)?.math)
-    }
-    fn cudnnFindConvolutionBackwardDataAlgorithmEx(h: *mut Handle, wd: cudnnFilterDescriptor_t, _w: *const c_void, dyd: cudnnTensorDescriptor_t, _dy: *const c_void, cd: cudnnConvolutionDescriptor_t, dxd: cudnnTensorDescriptor_t, _dx: *mut c_void, req: c_int, ret: *mut c_int, res: *mut c_void, _ws: *mut c_void, _wss: usize) {
-        handle(h)?;
-        geometry(tensor(dxd)?, filter(wd)?, conv(cd)?, tensor(dyd)?)?;
-        perf(BWD_DATA_ALGOS, req, ret, res, conv(cd)?.math)
-    }
-    fn cudnnGetConvolutionBackwardFilterAlgorithm_v7(h: *mut Handle, xd: cudnnTensorDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dwd: cudnnFilterDescriptor_t, req: c_int, ret: *mut c_int, res: *mut c_void) {
-        handle(h)?;
-        geometry(tensor(xd)?, filter(dwd)?, conv(cd)?, tensor(dyd)?)?;
-        perf(BWD_FILTER_ALGOS, req, ret, res, conv(cd)?.math)
-    }
-    fn cudnnFindConvolutionBackwardFilterAlgorithm(h: *mut Handle, xd: cudnnTensorDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dwd: cudnnFilterDescriptor_t, req: c_int, ret: *mut c_int, res: *mut c_void) {
-        handle(h)?;
-        geometry(tensor(xd)?, filter(dwd)?, conv(cd)?, tensor(dyd)?)?;
-        perf(BWD_FILTER_ALGOS, req, ret, res, conv(cd)?.math)
-    }
-    fn cudnnFindConvolutionBackwardFilterAlgorithmEx(h: *mut Handle, xd: cudnnTensorDescriptor_t, _x: *const c_void, dyd: cudnnTensorDescriptor_t, _y: *const c_void, cd: cudnnConvolutionDescriptor_t, dwd: cudnnFilterDescriptor_t, _dw: *mut c_void, req: c_int, ret: *mut c_int, res: *mut c_void, _ws: *mut c_void, _wss: usize) {
-        handle(h)?;
-        geometry(tensor(xd)?, filter(dwd)?, conv(cd)?, tensor(dyd)?)?;
-        perf(BWD_FILTER_ALGOS, req, ret, res, conv(cd)?.math)
-    }
-    fn cudnnGetConvolutionForwardWorkspaceSize(h: *mut Handle, xd: cudnnTensorDescriptor_t, wd: cudnnFilterDescriptor_t, cd: cudnnConvolutionDescriptor_t, yd: cudnnTensorDescriptor_t, _algo: c_int, size: *mut usize) {
-        handle(h)?;
-        geometry(tensor(xd)?, filter(wd)?, conv(cd)?, tensor(yd)?)?;
-        out(size, 0)
-    }
-    fn cudnnGetConvolutionBackwardDataWorkspaceSize(h: *mut Handle, wd: cudnnFilterDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dxd: cudnnTensorDescriptor_t, _algo: c_int, size: *mut usize) {
-        handle(h)?;
-        geometry(tensor(dxd)?, filter(wd)?, conv(cd)?, tensor(dyd)?)?;
-        out(size, 0)
-    }
-    fn cudnnGetConvolutionBackwardFilterWorkspaceSize(h: *mut Handle, xd: cudnnTensorDescriptor_t, dyd: cudnnTensorDescriptor_t, cd: cudnnConvolutionDescriptor_t, dwd: cudnnFilterDescriptor_t, _algo: c_int, size: *mut usize) {
-        handle(h)?;
-        geometry(tensor(xd)?, filter(dwd)?, conv(cd)?, tensor(dyd)?)?;
-        out(size, 0)
-    }
-    fn cudnnConvolutionForward(h: *mut Handle, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, wd: cudnnFilterDescriptor_t, w: *const c_void, cd: cudnnConvolutionDescriptor_t, algo: c_int, _ws: *mut c_void, _wss: usize, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) {
-        handle(h)?;
-        if !(0..FWD_ALGOS).contains(&algo) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let xt = tensor(xd)?;
-        let t = xt.ty()?;
-        conv_forward(scal(t, alpha)?, xt, x as u64, filter(wd)?, w as u64, conv(cd)?, scal(t, beta)?, tensor(yd)?, y as u64)
-    }
-    fn cudnnConvolutionBackwardData(h: *mut Handle, alpha: *const c_void, wd: cudnnFilterDescriptor_t, w: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, cd: cudnnConvolutionDescriptor_t, algo: c_int, _ws: *mut c_void, _wss: usize, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) {
-        handle(h)?;
-        if !(0..BWD_DATA_ALGOS).contains(&algo) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let dyt = tensor(dyd)?;
-        let t = dyt.ty()?;
-        conv_backward_data(scal(t, alpha)?, filter(wd)?, w as u64, dyt, dy as u64, conv(cd)?, scal(t, beta)?, tensor(dxd)?, dx as u64)
-    }
-    fn cudnnConvolutionBackwardFilter(h: *mut Handle, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, cd: cudnnConvolutionDescriptor_t, algo: c_int, _ws: *mut c_void, _wss: usize, beta: *const c_void, dwd: cudnnFilterDescriptor_t, dw: *mut c_void) {
-        handle(h)?;
-        if !(0..BWD_FILTER_ALGOS).contains(&algo) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let xt = tensor(xd)?;
-        let t = xt.ty()?;
-        conv_backward_filter(scal(t, alpha)?, xt, x as u64, tensor(dyd)?, dy as u64, conv(cd)?, scal(t, beta)?, filter(dwd)?, dw as u64)
-    }
-    fn cudnnConvolutionBackwardBias(h: *mut Handle, alpha: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, beta: *const c_void, dbd: cudnnTensorDescriptor_t, db: *mut c_void) {
-        handle(h)?;
-        let dyt = tensor(dyd)?;
-        let t = dyt.ty()?;
-        conv_backward_bias(scal(t, alpha)?, dyt, dy as u64, scal(t, beta)?, tensor(dbd)?, db as u64)
-    }
-    fn cudnnConvolutionBiasActivationForward(h: *mut Handle, alpha1: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, wd: cudnnFilterDescriptor_t, w: *const c_void, cd: cudnnConvolutionDescriptor_t, algo: c_int, _ws: *mut c_void, _wss: usize, alpha2: *const c_void, zd: cudnnTensorDescriptor_t, z: *const c_void, bd: cudnnTensorDescriptor_t, bias: *const c_void, ad: cudnnActivationDescriptor_t, yd: cudnnTensorDescriptor_t, y: *mut c_void) {
-        handle(h)?;
-        if !(0..FWD_ALGOS).contains(&algo) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let (xt, yt, zt, bt) = (tensor(xd)?, tensor(yd)?, tensor(zd)?, tensor(bd)?);
-        let act = ad.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        let t = xt.ty()?;
-        let (a1, a2) = (scal(t, alpha1)?, scal(t, alpha2)?);
-        // conv into packed temporary, then y = act(tmp + alpha2 z + bias)
-        let ct = tmp(yt.count() * t.size())?;
-        let ps = packed_strides(yt.dims(), false);
-        let mut pt = yt.clone();
-        pt.strides[..pt.nd].copy_from_slice(&ps[..pt.nd]);
-        conv_forward(a1, xt, x as u64, filter(wd)?, w as u64, conv(cd)?, 0.0, &pt, ct.0)?;
-        if a2 != 0.0 {
-            ew(t, &Ew::op(0, 1.0, a2, 0.0), yt.dims(), &ps[..yt.nd], ct.0, &bcast(zt, yt)?, z as u64, &ps[..yt.nd], ct.0)?;
-        }
-        let e = Ew { op: 0, act: act.mode, coef: act.coef, coef2: act.swish_beta, al1: 1.0, al2: 1.0, post: 1.0, beta: 0.0 };
-        ew(t, &e, yt.dims(), &ps[..yt.nd], ct.0, &bcast(bt, yt)?, bias as u64, yt.strides(), y as u64)
-    }
+    let e = Ew { op: 0, act: act.mode.0 as i32, coef: act.coef, coef2: act.swish_beta, al1: 1.0, al2: 1.0, post: 1.0, beta: 0.0 };
+    ew(t, &e, yt.dims(), &ps[..yt.nd], ct.0, &bcast(bt, yt)?, bias as u64, yt.strides(), y as u64)
 }
 
 // ===================================================================================== elementwise entry points
 
+/// sqrt and not: one operand
+fn unary(op: cudnnOpTensorOp_t) -> bool {
+    matches!(op, cudnnOpTensorOp_t::CUDNN_OP_TENSOR_SQRT | cudnnOpTensorOp_t::CUDNN_OP_TENSOR_NOT)
+}
+
 /// cudnnOpTensorOp_t codes are the ew kernel's (0 add .. 5 not)
-unsafe fn op_tensor(op: c_int, a1: f64, a: &Tensor, ap: u64, a2: f64, b: &Tensor, bp: u64, beta: f64, c: &Tensor,
+unsafe fn op_tensor_ew(op: cudnnOpTensorOp_t, a1: f64, a: &Tensor, ap: u64, a2: f64, b: &Tensor, bp: u64, beta: f64, c: &Tensor,
                     cp: u64) -> R {
     let t = c.ty()?;
     if a.ty()? != t || b.ty()? != t {
-        return Err(fail("OpTensor: tensors of different types", CUDNN_STATUS_NOT_SUPPORTED));
+        return Err(fail("OpTensor: tensors of different types", cudnnError_t::NOT_SUPPORTED));
     }
-    if !(0..=5).contains(&op) {
-        return Err(CUDNN_STATUS_BAD_PARAM);
+    if op.0 > 5 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
     let sa = bcast(a, c)?;
-    let sb = if op >= 4 { vec![0; c.nd] } else { bcast(b, c)? };
-    ew(t, &Ew::op(op, a1, a2, beta), c.dims(), &sa, ap, &sb, if op >= 4 { ap } else { bp }, c.strides(), cp)
+    let sb = if unary(op) { vec![0; c.nd] } else { bcast(b, c)? };
+    ew(t, &Ew::op(op.0 as i32, a1, a2, beta), c.dims(), &sa, ap, &sb, if unary(op) { ap } else { bp }, c.strides(), cp)
 }
 
-unsafe fn activation(h: *mut Handle, ad: cudnnActivationDescriptor_t) -> Result<&'static Activation, cudnnStatus_t> {
+unsafe fn activation(h: cudnnHandle_t, ad: cudnnActivationDescriptor_t) -> Result<&'static Activation, cudnnError_t> {
     handle(h)?;
-    let a = ad.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-    if !(0..=6).contains(&a.mode) {
-        return Err(CUDNN_STATUS_BAD_PARAM);
+    let a = desc_mut::<Activation, _>(ad)?;
+    if a.mode.0 > 6 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
     Ok(a)
 }
 
 fn same_dims(a: &Tensor, b: &Tensor) -> R {
     if a.dims() != b.dims() {
-        return Err(fail(format!("tensor dims {:?} and {:?} differ", a.dims(), b.dims()), CUDNN_STATUS_BAD_PARAM));
+        return Err(fail(format!("tensor dims {:?} and {:?} differ", a.dims(), b.dims()), cudnnError_t::BAD_PARAM));
     }
     Ok(())
 }
 
-entry! {
-    fn cudnnCreateOpTensorDescriptor(d: *mut cudnnOpTensorDescriptor_t) {
-        create(d, OpTensorD { op: 0, dt: DATA_FLOAT, nan: 0 })
-    }
-    fn cudnnDestroyOpTensorDescriptor(d: cudnnOpTensorDescriptor_t) {
-        destroy(d)
-    }
-    fn cudnnSetOpTensorDescriptor(d: cudnnOpTensorDescriptor_t, op: c_int, dt: c_int, nan: c_int) {
-        let o = d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        if !(0..=5).contains(&op) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        *o = OpTensorD { op, dt, nan };
-        Ok(())
-    }
-    fn cudnnGetOpTensorDescriptor(d: cudnnOpTensorDescriptor_t, op: *mut c_int, dt: *mut c_int, nan: *mut c_int) {
-        let o = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        out(op, o.op)?;
-        out(dt, o.dt)?;
-        out(nan, o.nan)
-    }
-    fn cudnnOpTensor(h: *mut Handle, od: cudnnOpTensorDescriptor_t, alpha1: *const c_void, ad: cudnnTensorDescriptor_t, a: *const c_void, alpha2: *const c_void, bd: cudnnTensorDescriptor_t, b: *const c_void, beta: *const c_void, cd: cudnnTensorDescriptor_t, c: *mut c_void) {
-        handle(h)?;
-        let o = od.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        let ct = tensor(cd)?;
-        let t = ct.ty()?;
-        let at = tensor(ad)?;
-        let bt = if o.op >= 4 { at.clone() } else { tensor(bd)?.clone() };
-        op_tensor(o.op, scal(t, alpha1)?, at, a as u64, if o.op >= 4 { 0.0 } else { scal(t, alpha2)? }, &bt, b as u64, scal(t, beta)?, ct, c as u64)
-    }
-    fn cudnnAddTensor(h: *mut Handle, alpha: *const c_void, ad: cudnnTensorDescriptor_t, a: *const c_void, beta: *const c_void, cd: cudnnTensorDescriptor_t, c: *mut c_void) {
-        handle(h)?;
-        let (at, ct) = (tensor(ad)?, tensor(cd)?);
-        let t = ct.ty()?;
-        if at.ty()? != t {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let sa = bcast(at, ct)?;
-        ew(t, &Ew::op(6, scal(t, alpha)?, 0.0, scal(t, beta)?), ct.dims(), &sa, a as u64, &vec![0; ct.nd], a as u64, ct.strides(), c as u64)
-    }
-    fn cudnnTransformTensor(h: *mut Handle, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) {
-        handle(h)?;
-        let (xt, yt) = (tensor(xd)?, tensor(yd)?);
-        let t = yt.ty()?;
-        if xt.ty()? != t {
-            return Err(fail("TransformTensor between data types", CUDNN_STATUS_NOT_SUPPORTED));
-        }
-        same_dims(xt, yt)?;
-        ew(t, &Ew::op(6, scal(t, alpha)?, 0.0, scal(t, beta)?), yt.dims(), xt.strides(), x as u64, &vec![0; yt.nd], x as u64, yt.strides(), y as u64)
-    }
-    fn cudnnSetTensor(h: *mut Handle, yd: cudnnTensorDescriptor_t, y: *mut c_void, value: *const c_void) {
-        handle(h)?;
-        let yt = tensor(yd)?;
-        let t = yt.ty()?;
-        if value.is_null() {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let v = match t {
-            Ty::F32 => *(value as *const f32) as f64,
-            Ty::F64 => *(value as *const f64),
-            Ty::F16 => half_to_f64(*(value as *const u16)),
-        };
-        let z = vec![0; yt.nd];
-        ew(t, &Ew::op(8, v, 0.0, 0.0), yt.dims(), &z, y as u64, &z, y as u64, yt.strides(), y as u64)
-    }
-    fn cudnnScaleTensor(h: *mut Handle, yd: cudnnTensorDescriptor_t, y: *mut c_void, alpha: *const c_void) {
-        handle(h)?;
-        let yt = tensor(yd)?;
-        let t = yt.ty()?;
-        ew(t, &Ew::op(6, scal(t, alpha)?, 0.0, 0.0), yt.dims(), yt.strides(), y as u64, &vec![0; yt.nd], y as u64, yt.strides(), y as u64)
-    }
-
-    // -------------------------------------------------------------------------------------------------- activation
-    fn cudnnCreateActivationDescriptor(d: *mut cudnnActivationDescriptor_t) {
-        create(d, Activation { mode: 1, nan: 0, coef: 0.0, swish_beta: 1.0 })
-    }
-    fn cudnnDestroyActivationDescriptor(d: cudnnActivationDescriptor_t) {
-        destroy(d)
-    }
-    fn cudnnSetActivationDescriptor(d: cudnnActivationDescriptor_t, mode: c_int, nan: c_int, coef: c_double) {
-        let a = d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        if !(0..=6).contains(&mode) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        a.mode = mode;
-        a.nan = nan;
-        a.coef = coef;
-        Ok(())
-    }
-    fn cudnnGetActivationDescriptor(d: cudnnActivationDescriptor_t, mode: *mut c_int, nan: *mut c_int, coef: *mut c_double) {
-        let a = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        out(mode, a.mode)?;
-        out(nan, a.nan)?;
-        out(coef, a.coef)
-    }
-    fn cudnnSetActivationDescriptorSwishBeta(d: cudnnActivationDescriptor_t, b: c_double) {
-        d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)?.swish_beta = b;
-        Ok(())
-    }
-    fn cudnnGetActivationDescriptorSwishBeta(d: cudnnActivationDescriptor_t, b: *mut c_double) {
-        out(b, d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?.swish_beta)
-    }
-    fn cudnnActivationForward(h: *mut Handle, ad: cudnnActivationDescriptor_t, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) {
-        let a = activation(h, ad)?;
-        let (xt, yt) = (tensor(xd)?, tensor(yd)?);
-        let t = yt.ty()?;
-        same_dims(xt, yt)?;
-        let e = Ew { op: 6, act: a.mode, coef: a.coef, coef2: a.swish_beta, al1: 1.0, al2: 0.0, post: scal(t, alpha)?, beta: scal(t, beta)? };
-        ew(t, &e, yt.dims(), xt.strides(), x as u64, &vec![0; yt.nd], x as u64, yt.strides(), y as u64)
-    }
-    fn cudnnActivationBackward(h: *mut Handle, ad: cudnnActivationDescriptor_t, alpha: *const c_void, yd: cudnnTensorDescriptor_t, y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) {
-        let a = activation(h, ad)?;
-        let (yt, dyt, dxt) = (tensor(yd)?, tensor(dyd)?, tensor(dxd)?);
-        let t = dxt.ty()?;
-        same_dims(yt, dxt)?;
-        same_dims(dyt, dxt)?;
-        // x may be null for the modes computed from y (sigmoid, tanh): y stands in
-        let (xs, xp) = if x.is_null() { (yt.strides().to_vec(), y as u64) } else {
-            let xt = tensor(xd)?;
-            same_dims(xt, dxt)?;
-            (xt.strides().to_vec(), x as u64)
-        };
-        let (d, s) = simplify(dxt.dims(), &[yt.strides().to_vec(), dyt.strides().to_vec(), xs, dxt.strides().to_vec()]);
-        let n = i32n(d.iter().map(|&v| v as u64).product())?;
-        let tbl = table(&ew_table(&d, &s))?;
-        let be = scal(t, beta)?;
-        launch1(&format!("act_bwd_{}", t.sfx()), n as u64, &[
-            i32a(n), i32a(d.len() as i32), ptr(tbl.0), i32a(a.mode), t.arg(a.coef), t.arg(a.swish_beta), ptr(y as u64),
-            ptr(dy as u64), ptr(xp), ptr(dx as u64), t.arg(scal(t, alpha)?), t.arg(be), i32a((be != 0.0) as i32),
-        ])
-    }
-
-    // ----------------------------------------------------------------------------------------------------- softmax
-    fn cudnnSoftmaxForward(h: *mut Handle, algo: c_int, mode: c_int, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) {
-        handle(h)?;
-        let (xt, yt) = (tensor(xd)?, tensor(yd)?);
-        let t = yt.ty()?;
-        same_dims(xt, yt)?;
-        if !(0..=2).contains(&algo) || !(0..=1).contains(&mode) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        softmax_launch(&format!("softmax_{}", t.sfx()), t, mode, algo, &[xt, yt], &[x as u64, y as u64], scal(t, alpha)?, scal(t, beta)?)
-    }
-    fn cudnnSoftmaxBackward(h: *mut Handle, algo: c_int, mode: c_int, alpha: *const c_void, yd: cudnnTensorDescriptor_t, y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) {
-        handle(h)?;
-        let (yt, dyt, dxt) = (tensor(yd)?, tensor(dyd)?, tensor(dxd)?);
-        let t = dxt.ty()?;
-        same_dims(yt, dxt)?;
-        same_dims(dyt, dxt)?;
-        if !(0..=2).contains(&algo) || !(0..=1).contains(&mode) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        softmax_launch(&format!("softmax_bwd_{}", t.sfx()), t, mode, algo, &[yt, dyt, dxt], &[y as u64, dy as u64, dx as u64], scal(t, alpha)?, scal(t, beta)?)
-    }
+pub(crate) unsafe fn create_op_tensor_descriptor(d: &mut cudnnOpTensorDescriptor_t) -> R {
+    new_desc(d, OpTensorD { op: cudnnOpTensorOp_t::CUDNN_OP_TENSOR_ADD, dt: DATA_FLOAT,
+                            nan: cudnnNanPropagation_t::CUDNN_NOT_PROPAGATE_NAN })
 }
 
-/// A softmax kernel over rows: instance mode (0) the dims after n, channel mode (1) dim 1 (c) for each n and
-/// spatial position
-unsafe fn softmax_launch(name: &str, t: Ty, mode: c_int, algo: c_int, ts: &[&Tensor], ps: &[u64], alpha: f64,
+pub(crate) unsafe fn destroy_op_tensor_descriptor(d: cudnnOpTensorDescriptor_t) -> R {
+    drop_desc::<OpTensorD, _>(d)
+}
+
+pub(crate) unsafe fn set_op_tensor_descriptor(d: cudnnOpTensorDescriptor_t, op: cudnnOpTensorOp_t, dt: cudnnDataType_t, nan: cudnnNanPropagation_t) -> R {
+    let o = desc_mut::<OpTensorD, _>(d)?;
+    if op.0 > 5 {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    *o = OpTensorD { op, dt, nan };
+    Ok(())
+}
+
+pub(crate) unsafe fn get_op_tensor_descriptor(d: cudnnOpTensorDescriptor_t, op: &mut cudnnOpTensorOp_t, dt: &mut cudnnDataType_t, nan: &mut cudnnNanPropagation_t) -> R {
+    let o = desc_mut::<OpTensorD, _>(d)?;
+    *op = o.op;
+    *dt = o.dt;
+    *nan = o.nan;
+    Ok(())
+}
+
+pub(crate) unsafe fn op_tensor(h: cudnnHandle_t, od: cudnnOpTensorDescriptor_t, alpha1: *const c_void, ad: cudnnTensorDescriptor_t, a: *const c_void, alpha2: *const c_void, bd: cudnnTensorDescriptor_t, b: *const c_void, beta: *const c_void, cd: cudnnTensorDescriptor_t, c: *mut c_void) -> R {
+    handle(h)?;
+    let o = desc_mut::<OpTensorD, _>(od)?;
+    let ct = tensor(cd)?;
+    let t = ct.ty()?;
+    let at = tensor(ad)?;
+    let bt = if unary(o.op) { at.clone() } else { tensor(bd)?.clone() };
+    op_tensor_ew(o.op, scal(t, alpha1)?, at, a as u64, if unary(o.op) { 0.0 } else { scal(t, alpha2)? }, &bt, b as u64, scal(t, beta)?, ct, c as u64)
+}
+
+pub(crate) unsafe fn add_tensor(h: cudnnHandle_t, alpha: *const c_void, ad: cudnnTensorDescriptor_t, a: *const c_void, beta: *const c_void, cd: cudnnTensorDescriptor_t, c: *mut c_void) -> R {
+    handle(h)?;
+    let (at, ct) = (tensor(ad)?, tensor(cd)?);
+    let t = ct.ty()?;
+    if at.ty()? != t {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    let sa = bcast(at, ct)?;
+    ew(t, &Ew::op(6, scal(t, alpha)?, 0.0, scal(t, beta)?), ct.dims(), &sa, a as u64, &vec![0; ct.nd], a as u64, ct.strides(), c as u64)
+}
+
+pub(crate) unsafe fn transform_tensor(h: cudnnHandle_t, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) -> R {
+    handle(h)?;
+    let (xt, yt) = (tensor(xd)?, tensor(yd)?);
+    let t = yt.ty()?;
+    if xt.ty()? != t {
+        return Err(fail("TransformTensor between data types", cudnnError_t::NOT_SUPPORTED));
+    }
+    same_dims(xt, yt)?;
+    ew(t, &Ew::op(6, scal(t, alpha)?, 0.0, scal(t, beta)?), yt.dims(), xt.strides(), x as u64, &vec![0; yt.nd], x as u64, yt.strides(), y as u64)
+}
+
+pub(crate) unsafe fn set_tensor(h: cudnnHandle_t, yd: cudnnTensorDescriptor_t, y: *mut c_void, value: *const c_void) -> R {
+    handle(h)?;
+    let yt = tensor(yd)?;
+    let t = yt.ty()?;
+    if value.is_null() {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    let v = match t {
+        Ty::F32 => *(value as *const f32) as f64,
+        Ty::F64 => *(value as *const f64),
+        Ty::F16 => half_to_f64(*(value as *const u16)),
+    };
+    let z = vec![0; yt.nd];
+    ew(t, &Ew::op(8, v, 0.0, 0.0), yt.dims(), &z, y as u64, &z, y as u64, yt.strides(), y as u64)
+}
+
+pub(crate) unsafe fn scale_tensor(h: cudnnHandle_t, yd: cudnnTensorDescriptor_t, y: *mut c_void, alpha: *const c_void) -> R {
+    handle(h)?;
+    let yt = tensor(yd)?;
+    let t = yt.ty()?;
+    ew(t, &Ew::op(6, scal(t, alpha)?, 0.0, 0.0), yt.dims(), yt.strides(), y as u64, &vec![0; yt.nd], y as u64, yt.strides(), y as u64)
+}
+
+// -------------------------------------------------------------------------------------------------- activation
+pub(crate) unsafe fn create_activation_descriptor(d: &mut cudnnActivationDescriptor_t) -> R {
+    new_desc(d, Activation { mode: cudnnActivationMode_t::CUDNN_ACTIVATION_RELU,
+                             nan: cudnnNanPropagation_t::CUDNN_NOT_PROPAGATE_NAN, coef: 0.0, swish_beta: 1.0 })
+}
+
+pub(crate) unsafe fn destroy_activation_descriptor(d: cudnnActivationDescriptor_t) -> R {
+    drop_desc::<Activation, _>(d)
+}
+
+pub(crate) unsafe fn set_activation_descriptor(d: cudnnActivationDescriptor_t, mode: cudnnActivationMode_t, nan: cudnnNanPropagation_t, coef: f64) -> R {
+    let a = desc_mut::<Activation, _>(d)?;
+    if mode.0 > 6 {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    a.mode = mode;
+    a.nan = nan;
+    a.coef = coef;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_activation_descriptor(d: cudnnActivationDescriptor_t, mode: &mut cudnnActivationMode_t, nan: &mut cudnnNanPropagation_t, coef: &mut f64) -> R {
+    let a = desc_mut::<Activation, _>(d)?;
+    *mode = a.mode;
+    *nan = a.nan;
+    *coef = a.coef;
+    Ok(())
+}
+
+pub(crate) unsafe fn set_activation_descriptor_swish_beta(d: cudnnActivationDescriptor_t, b: f64) -> R {
+    desc_mut::<Activation, _>(d)?.swish_beta = b;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_activation_descriptor_swish_beta(d: cudnnActivationDescriptor_t, b: &mut f64) -> R {
+    *b = desc_mut::<Activation, _>(d)?.swish_beta;
+    Ok(())
+}
+
+pub(crate) unsafe fn activation_forward(h: cudnnHandle_t, ad: cudnnActivationDescriptor_t, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) -> R {
+    let a = activation(h, ad)?;
+    let (xt, yt) = (tensor(xd)?, tensor(yd)?);
+    let t = yt.ty()?;
+    same_dims(xt, yt)?;
+    let e = Ew { op: 6, act: a.mode.0 as i32, coef: a.coef, coef2: a.swish_beta, al1: 1.0, al2: 0.0, post: scal(t, alpha)?, beta: scal(t, beta)? };
+    ew(t, &e, yt.dims(), xt.strides(), x as u64, &vec![0; yt.nd], x as u64, yt.strides(), y as u64)
+}
+
+pub(crate) unsafe fn activation_backward(h: cudnnHandle_t, ad: cudnnActivationDescriptor_t, alpha: *const c_void, yd: cudnnTensorDescriptor_t, y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) -> R {
+    let a = activation(h, ad)?;
+    let (yt, dyt, dxt) = (tensor(yd)?, tensor(dyd)?, tensor(dxd)?);
+    let t = dxt.ty()?;
+    same_dims(yt, dxt)?;
+    same_dims(dyt, dxt)?;
+    // x may be null for the modes computed from y (sigmoid, tanh): y stands in
+    let (xs, xp) = if x.is_null() { (yt.strides().to_vec(), y as u64) } else {
+        let xt = tensor(xd)?;
+        same_dims(xt, dxt)?;
+        (xt.strides().to_vec(), x as u64)
+    };
+    let (d, s) = simplify(dxt.dims(), &[yt.strides().to_vec(), dyt.strides().to_vec(), xs, dxt.strides().to_vec()]);
+    let n = i32n(d.iter().map(|&v| v as u64).product())?;
+    let tbl = table(&ew_table(&d, &s))?;
+    let be = scal(t, beta)?;
+    launch1(&format!("act_bwd_{}", t.sfx()), n as u64, &[
+        i32a(n), i32a(d.len() as i32), ptr(tbl.0), i32a(a.mode.0 as i32), t.arg(a.coef), t.arg(a.swish_beta), ptr(y as u64),
+        ptr(dy as u64), ptr(xp), ptr(dx as u64), t.arg(scal(t, alpha)?), t.arg(be), i32a((be != 0.0) as i32),
+    ])
+}
+
+// ----------------------------------------------------------------------------------------------------- softmax
+pub(crate) unsafe fn softmax_forward(h: cudnnHandle_t, algo: cudnnSoftmaxAlgorithm_t, mode: cudnnSoftmaxMode_t, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) -> R {
+    handle(h)?;
+    let (xt, yt) = (tensor(xd)?, tensor(yd)?);
+    let t = yt.ty()?;
+    same_dims(xt, yt)?;
+    if algo.0 > 2 || mode.0 > 1 {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    softmax_launch(&format!("softmax_{}", t.sfx()), t, mode, algo, &[xt, yt], &[x as u64, y as u64], scal(t, alpha)?, scal(t, beta)?)
+}
+
+pub(crate) unsafe fn softmax_backward(h: cudnnHandle_t, algo: cudnnSoftmaxAlgorithm_t, mode: cudnnSoftmaxMode_t, alpha: *const c_void, yd: cudnnTensorDescriptor_t, y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) -> R {
+    handle(h)?;
+    let (yt, dyt, dxt) = (tensor(yd)?, tensor(dyd)?, tensor(dxd)?);
+    let t = dxt.ty()?;
+    same_dims(yt, dxt)?;
+    same_dims(dyt, dxt)?;
+    if algo.0 > 2 || mode.0 > 1 {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    softmax_launch(&format!("softmax_bwd_{}", t.sfx()), t, mode, algo, &[yt, dyt, dxt], &[y as u64, dy as u64, dx as u64], scal(t, alpha)?, scal(t, beta)?)
+}
+
+/// A softmax kernel over rows: instance mode the dims after n, channel mode dim 1 (c) for each n and spatial
+/// position
+unsafe fn softmax_launch(name: &str, t: Ty, mode: cudnnSoftmaxMode_t, algo: cudnnSoftmaxAlgorithm_t, ts: &[&Tensor], ps: &[u64], alpha: f64,
                          beta: f64) -> R {
     let last = ts[ts.len() - 1];
     let nd = last.nd;
-    let is_red = |j: usize| if mode == 0 { j >= 1 } else { j == 1 };
+    let is_red = |j: usize| if mode == cudnnSoftmaxMode_t::CUDNN_SOFTMAX_MODE_INSTANCE { j >= 1 } else { j == 1 };
     let (mut kd, mut rd) = (Vec::new(), Vec::new());
     let mut ks: Vec<Vec<i32>> = vec![Vec::new(); 3];
     let mut rs: Vec<Vec<i32>> = vec![Vec::new(); 3];
@@ -1674,7 +1878,7 @@ unsafe fn softmax_launch(name: &str, t: Ty, mode: c_int, algo: c_int, ts: &[&Ten
     let l = i32n(rd.iter().map(|&v| v as u64).product())?;
     let tbl = table(&red_table(&kd, &ks, &rd, &rs))?;
     let block = (l.max(1) as u32).next_power_of_two().clamp(32, 256);
-    let mut args = vec![i32a(m), i32a(kd.len() as i32), i32a(rd.len() as i32), i32a(l), ptr(tbl.0), i32a(algo)];
+    let mut args = vec![i32a(m), i32a(kd.len() as i32), i32a(rd.len() as i32), i32a(l), ptr(tbl.0), i32a(algo.0 as i32)];
     args.extend(ps.iter().map(|&p| ptr(p)));
     args.extend([t.arg(alpha), t.arg(beta), i32a((beta != 0.0) as i32)]);
     launch(name, [(m as u32).min(4096), 1, 1], [block, 1, 1], &args)
@@ -1682,13 +1886,13 @@ unsafe fn softmax_launch(name: &str, t: Ty, mode: c_int, algo: c_int, ts: &[&Ten
 
 // ===================================================================================================== pooling
 
-unsafe fn pooling<'a>(d: cudnnPoolingDescriptor_t) -> Result<&'a mut Pooling, cudnnStatus_t> {
-    d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)
+unsafe fn pooling<'a>(d: cudnnPoolingDescriptor_t) -> Result<&'a mut Pooling, cudnnError_t> {
+    desc_mut(d)
 }
 
-fn pool_out(p: &Pooling, x: &Tensor) -> Result<Vec<i32>, cudnnStatus_t> {
+fn pool_out(p: &Pooling, x: &Tensor) -> Result<Vec<i32>, cudnnError_t> {
     if x.nd != p.nsp + 2 {
-        return Err(fail(format!("pooling of {} spatial dims on a {}-dim tensor", p.nsp, x.nd), CUDNN_STATUS_BAD_PARAM));
+        return Err(fail(format!("pooling of {} spatial dims on a {}-dim tensor", p.nsp, x.nd), cudnnError_t::BAD_PARAM));
     }
     let mut o = vec![x.dims[0], x.dims[1]];
     for j in 0..p.nsp {
@@ -1698,7 +1902,7 @@ fn pool_out(p: &Pooling, x: &Tensor) -> Result<Vec<i32>, cudnnStatus_t> {
 }
 
 /// The pooling table (dnn/gen_kernels.py pool_params) for x and y (and dy, dx)
-fn pool_table(p: &Pooling, x: &Tensor, y: &Tensor, dy: Option<&Tensor>, dx: Option<&Tensor>) -> Result<Vec<i32>, cudnnStatus_t> {
+fn pool_table(p: &Pooling, x: &Tensor, y: &Tensor, dy: Option<&Tensor>, dx: Option<&Tensor>) -> Result<Vec<i32>, cudnnError_t> {
     let (xd, xs) = x.view5()?;
     let (yd, ys) = y.view5()?;
     let off = 3 - p.nsp;
@@ -1725,174 +1929,191 @@ fn pool_table(p: &Pooling, x: &Tensor, y: &Tensor, dy: Option<&Tensor>, dx: Opti
     Ok(v)
 }
 
-entry! {
-    fn cudnnCreatePoolingDescriptor(d: *mut cudnnPoolingDescriptor_t) {
-        create(d, Pooling { mode: 0, nan: 0, nsp: 2, win: [1; 3], pad: [0; 3], stride: [1; 3] })
+pub(crate) unsafe fn create_pooling_descriptor(d: &mut cudnnPoolingDescriptor_t) -> R {
+    new_desc(d, Pooling { mode: cudnnPoolingMode_t::CUDNN_POOLING_MAX, nan: cudnnNanPropagation_t::CUDNN_NOT_PROPAGATE_NAN, nsp: 2, win: [1; 3], pad: [0; 3], stride: [1; 3] })
+}
+
+pub(crate) unsafe fn destroy_pooling_descriptor(d: cudnnPoolingDescriptor_t) -> R {
+    drop_desc::<Pooling, _>(d)
+}
+
+pub(crate) unsafe fn set_pooling2d_descriptor(d: cudnnPoolingDescriptor_t, mode: cudnnPoolingMode_t, nan: cudnnNanPropagation_t, wh: c_int, ww: c_int, ph: c_int, pw: c_int, sh: c_int, sw: c_int) -> R {
+    let p = pooling(d)?;
+    if mode.0 > 3 || wh <= 0 || ww <= 0 || ph < 0 || pw < 0 || sh <= 0 || sw <= 0 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnDestroyPoolingDescriptor(d: cudnnPoolingDescriptor_t) {
-        destroy(d)
+    *p = Pooling { mode, nan, nsp: 2, win: [wh, ww, 1], pad: [ph, pw, 0], stride: [sh, sw, 1] };
+    Ok(())
+}
+
+pub(crate) unsafe fn set_pooling_nd_descriptor(d: cudnnPoolingDescriptor_t, mode: cudnnPoolingMode_t, nan: cudnnNanPropagation_t, nd: c_int, win: *const c_int, pad: *const c_int, stride: *const c_int) -> R {
+    let p = pooling(d)?;
+    if mode.0 > 3 || !(1..=3).contains(&nd) || win.is_null() || pad.is_null() || stride.is_null() {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnSetPooling2dDescriptor(d: cudnnPoolingDescriptor_t, mode: c_int, nan: c_int, wh: c_int, ww: c_int, ph: c_int, pw: c_int, sh: c_int, sw: c_int) {
-        let p = pooling(d)?;
-        if !(0..=3).contains(&mode) || wh <= 0 || ww <= 0 || ph < 0 || pw < 0 || sh <= 0 || sw <= 0 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        *p = Pooling { mode, nan, nsp: 2, win: [wh, ww, 1], pad: [ph, pw, 0], stride: [sh, sw, 1] };
-        Ok(())
+    let n = nd as usize;
+    let (w, pd, s) = (std::slice::from_raw_parts(win, n), std::slice::from_raw_parts(pad, n), std::slice::from_raw_parts(stride, n));
+    if w.iter().any(|&v| v <= 0) || pd.iter().any(|&v| v < 0) || s.iter().any(|&v| v <= 0) {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnSetPoolingNdDescriptor(d: cudnnPoolingDescriptor_t, mode: c_int, nan: c_int, nd: c_int, win: *const c_int, pad: *const c_int, stride: *const c_int) {
-        let p = pooling(d)?;
-        if !(0..=3).contains(&mode) || !(1..=3).contains(&nd) || win.is_null() || pad.is_null() || stride.is_null() {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let n = nd as usize;
-        let (w, pd, s) = (std::slice::from_raw_parts(win, n), std::slice::from_raw_parts(pad, n), std::slice::from_raw_parts(stride, n));
-        if w.iter().any(|&v| v <= 0) || pd.iter().any(|&v| v < 0) || s.iter().any(|&v| v <= 0) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        *p = Pooling { mode, nan, nsp: n, win: [1; 3], pad: [0; 3], stride: [1; 3] };
-        p.win[..n].copy_from_slice(w);
-        p.pad[..n].copy_from_slice(pd);
-        p.stride[..n].copy_from_slice(s);
-        Ok(())
-    }
-    fn cudnnGetPooling2dDescriptor(d: cudnnPoolingDescriptor_t, mode: *mut c_int, nan: *mut c_int, wh: *mut c_int, ww: *mut c_int, ph: *mut c_int, pw: *mut c_int, sh: *mut c_int, sw: *mut c_int) {
-        let p = pooling(d)?;
-        for (o, v) in [(mode, p.mode), (nan, p.nan), (wh, p.win[0]), (ww, p.win[1]), (ph, p.pad[0]), (pw, p.pad[1]),
-                       (sh, p.stride[0]), (sw, p.stride[1])] {
-            out(o, v)?;
-        }
-        Ok(())
-    }
-    fn cudnnGetPoolingNdDescriptor(d: cudnnPoolingDescriptor_t, req: c_int, mode: *mut c_int, nan: *mut c_int, nd: *mut c_int, win: *mut c_int, pad: *mut c_int, stride: *mut c_int) {
-        let p = pooling(d)?;
-        out(mode, p.mode)?;
-        out(nan, p.nan)?;
-        out(nd, p.nsp as c_int)?;
-        for j in 0..(req.max(0) as usize).min(p.nsp) {
-            for (o, v) in [(win, p.win[j]), (pad, p.pad[j]), (stride, p.stride[j])] {
-                if !o.is_null() {
-                    *o.add(j) = v;
-                }
+    *p = Pooling { mode, nan, nsp: n, win: [1; 3], pad: [0; 3], stride: [1; 3] };
+    p.win[..n].copy_from_slice(w);
+    p.pad[..n].copy_from_slice(pd);
+    p.stride[..n].copy_from_slice(s);
+    Ok(())
+}
+
+pub(crate) unsafe fn get_pooling2d_descriptor(d: cudnnPoolingDescriptor_t, mode: &mut cudnnPoolingMode_t, nan: &mut cudnnNanPropagation_t, wh: &mut c_int, ww: &mut c_int, ph: &mut c_int, pw: &mut c_int, sh: &mut c_int, sw: &mut c_int) -> R {
+    let p = pooling(d)?;
+    (*mode, *nan) = (p.mode, p.nan);
+    (*wh, *ww, *ph, *pw, *sh, *sw) = (p.win[0], p.win[1], p.pad[0], p.pad[1], p.stride[0], p.stride[1]);
+    Ok(())
+}
+
+pub(crate) unsafe fn get_pooling_nd_descriptor(d: cudnnPoolingDescriptor_t, req: c_int, mode: &mut cudnnPoolingMode_t, nan: &mut cudnnNanPropagation_t, nd: &mut c_int, win: *mut c_int, pad: *mut c_int, stride: *mut c_int) -> R {
+    let p = pooling(d)?;
+    *mode = p.mode;
+    *nan = p.nan;
+    *nd = p.nsp as c_int;
+    for j in 0..(req.max(0) as usize).min(p.nsp) {
+        for (o, v) in [(win, p.win[j]), (pad, p.pad[j]), (stride, p.stride[j])] {
+            if !o.is_null() {
+                *o.add(j) = v;
             }
         }
-        Ok(())
     }
-    fn cudnnGetPooling2dForwardOutputDim(d: cudnnPoolingDescriptor_t, xd: cudnnTensorDescriptor_t, n: *mut c_int, c: *mut c_int, h: *mut c_int, w: *mut c_int) {
-        let o = pool_out(pooling(d)?, tensor(xd)?)?;
-        if o.len() != 4 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        for (p, v) in [(n, o[0]), (c, o[1]), (h, o[2]), (w, o[3])] {
-            out(p, v)?;
-        }
-        Ok(())
+    Ok(())
+}
+
+pub(crate) unsafe fn get_pooling2d_forward_output_dim(d: cudnnPoolingDescriptor_t, xd: cudnnTensorDescriptor_t, n: &mut c_int, c: &mut c_int, h: &mut c_int, w: &mut c_int) -> R {
+    let o = pool_out(pooling(d)?, tensor(xd)?)?;
+    if o.len() != 4 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetPoolingNdForwardOutputDim(d: cudnnPoolingDescriptor_t, xd: cudnnTensorDescriptor_t, nd: c_int, o: *mut c_int) {
-        let dims = pool_out(pooling(d)?, tensor(xd)?)?;
-        if nd as usize != dims.len() || o.is_null() {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        std::ptr::copy_nonoverlapping(dims.as_ptr(), o, dims.len());
-        Ok(())
+    (*n, *c, *h, *w) = (o[0], o[1], o[2], o[3]);
+    Ok(())
+}
+
+pub(crate) unsafe fn get_pooling_nd_forward_output_dim(d: cudnnPoolingDescriptor_t, xd: cudnnTensorDescriptor_t, nd: c_int, o: *mut c_int) -> R {
+    let dims = pool_out(pooling(d)?, tensor(xd)?)?;
+    if nd as usize != dims.len() || o.is_null() {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnPoolingForward(h: *mut Handle, pd: cudnnPoolingDescriptor_t, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) {
-        handle(h)?;
-        let p = pooling(pd)?;
-        let (xt, yt) = (tensor(xd)?, tensor(yd)?);
-        let t = yt.ty()?;
-        if xt.ty()? != t || pool_out(p, xt)? != yt.dims() {
-            return Err(fail(format!("PoolingForward: y dims {:?}, expected {:?}", yt.dims(), pool_out(p, xt)?), CUDNN_STATUS_BAD_PARAM));
-        }
-        let tb = table(&pool_table(p, xt, yt, None, None)?)?;
-        let n = i32n(yt.count())?;
-        let be = scal(t, beta)?;
-        launch1(&format!("pool_{}", t.sfx()), n as u64, &[
-            i32a(n), ptr(tb.0), i32a(p.mode), ptr(x as u64), ptr(y as u64), t.arg(scal(t, alpha)?), t.arg(be), i32a((be != 0.0) as i32),
-        ])
+    std::ptr::copy_nonoverlapping(dims.as_ptr(), o, dims.len());
+    Ok(())
+}
+
+pub(crate) unsafe fn pooling_forward(h: cudnnHandle_t, pd: cudnnPoolingDescriptor_t, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) -> R {
+    handle(h)?;
+    let p = pooling(pd)?;
+    let (xt, yt) = (tensor(xd)?, tensor(yd)?);
+    let t = yt.ty()?;
+    if xt.ty()? != t || pool_out(p, xt)? != yt.dims() {
+        return Err(fail(format!("PoolingForward: y dims {:?}, expected {:?}", yt.dims(), pool_out(p, xt)?), cudnnError_t::BAD_PARAM));
     }
-    fn cudnnPoolingBackward(h: *mut Handle, pd: cudnnPoolingDescriptor_t, alpha: *const c_void, yd: cudnnTensorDescriptor_t, _y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) {
-        handle(h)?;
-        let p = pooling(pd)?;
-        let (yt, dyt, xt, dxt) = (tensor(yd)?, tensor(dyd)?, tensor(xd)?, tensor(dxd)?);
-        let t = dxt.ty()?;
-        same_dims(xt, dxt)?;
-        same_dims(yt, dyt)?;
-        if pool_out(p, xt)? != yt.dims() {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let tb = table(&pool_table(p, xt, yt, Some(dyt), Some(dxt))?)?;
-        let n = i32n(dxt.count())?;
-        let be = scal(t, beta)?;
-        launch1(&format!("pool_bwd_{}", t.sfx()), n as u64, &[
-            i32a(n), ptr(tb.0), i32a(p.mode), ptr(x as u64), ptr(dy as u64), ptr(dx as u64), t.arg(scal(t, alpha)?), t.arg(be), i32a((be != 0.0) as i32),
-        ])
+    let tb = table(&pool_table(p, xt, yt, None, None)?)?;
+    let n = i32n(yt.count())?;
+    let be = scal(t, beta)?;
+    launch1(&format!("pool_{}", t.sfx()), n as u64, &[
+        i32a(n), ptr(tb.0), i32a(p.mode.0 as i32), ptr(x as u64), ptr(y as u64), t.arg(scal(t, alpha)?), t.arg(be), i32a((be != 0.0) as i32),
+    ])
+}
+
+pub(crate) unsafe fn pooling_backward(h: cudnnHandle_t, pd: cudnnPoolingDescriptor_t, alpha: *const c_void, yd: cudnnTensorDescriptor_t, _y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) -> R {
+    handle(h)?;
+    let p = pooling(pd)?;
+    let (yt, dyt, xt, dxt) = (tensor(yd)?, tensor(dyd)?, tensor(xd)?, tensor(dxd)?);
+    let t = dxt.ty()?;
+    same_dims(xt, dxt)?;
+    same_dims(yt, dyt)?;
+    if pool_out(p, xt)? != yt.dims() {
+        return Err(cudnnError_t::BAD_PARAM);
     }
+    let tb = table(&pool_table(p, xt, yt, Some(dyt), Some(dxt))?)?;
+    let n = i32n(dxt.count())?;
+    let be = scal(t, beta)?;
+    launch1(&format!("pool_bwd_{}", t.sfx()), n as u64, &[
+        i32a(n), ptr(tb.0), i32a(p.mode.0 as i32), ptr(x as u64), ptr(dy as u64), ptr(dx as u64), t.arg(scal(t, alpha)?), t.arg(be), i32a((be != 0.0) as i32),
+    ])
 }
 
 // ================================================================================================== reductions
 
-entry! {
-    fn cudnnCreateReduceTensorDescriptor(d: *mut cudnnReduceTensorDescriptor_t) {
-        create(d, ReduceD { op: 0, dt: DATA_FLOAT, nan: 0, indices: 0, itype: 0 })
+/// whether a reduction writes indices: min, max and amax with indices asked for
+fn wants_indices(r: &ReduceD) -> bool {
+    r.indices != cudnnReduceTensorIndices_t::CUDNN_REDUCE_TENSOR_NO_INDICES
+        && matches!(r.op, cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_MIN | cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_MAX
+                          | cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_AMAX)
+}
+
+pub(crate) unsafe fn create_reduce_tensor_descriptor(d: &mut cudnnReduceTensorDescriptor_t) -> R {
+    new_desc(d, ReduceD { op: cudnnReduceTensorOp_t::CUDNN_REDUCE_TENSOR_ADD, dt: DATA_FLOAT,
+                          nan: cudnnNanPropagation_t::CUDNN_NOT_PROPAGATE_NAN,
+                          indices: cudnnReduceTensorIndices_t::CUDNN_REDUCE_TENSOR_NO_INDICES,
+                          itype: cudnnIndicesType_t::CUDNN_32BIT_INDICES })
+}
+
+pub(crate) unsafe fn destroy_reduce_tensor_descriptor(d: cudnnReduceTensorDescriptor_t) -> R {
+    drop_desc::<ReduceD, _>(d)
+}
+
+pub(crate) unsafe fn set_reduce_tensor_descriptor(d: cudnnReduceTensorDescriptor_t, op: cudnnReduceTensorOp_t, dt: cudnnDataType_t, nan: cudnnNanPropagation_t, indices: cudnnReduceTensorIndices_t, itype: cudnnIndicesType_t) -> R {
+    let r = desc_mut::<ReduceD, _>(d)?;
+    if op.0 > 8 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnDestroyReduceTensorDescriptor(d: cudnnReduceTensorDescriptor_t) {
-        destroy(d)
+    *r = ReduceD { op, dt, nan, indices, itype };
+    Ok(())
+}
+
+pub(crate) unsafe fn get_reduce_tensor_descriptor(d: cudnnReduceTensorDescriptor_t, op: &mut cudnnReduceTensorOp_t, dt: &mut cudnnDataType_t, nan: &mut cudnnNanPropagation_t, indices: &mut cudnnReduceTensorIndices_t, itype: &mut cudnnIndicesType_t) -> R {
+    let r = desc_mut::<ReduceD, _>(d)?;
+    (*op, *dt, *nan, *indices, *itype) = (r.op, r.dt, r.nan, r.indices, r.itype);
+    Ok(())
+}
+
+pub(crate) unsafe fn get_reduction_indices_size(h: cudnnHandle_t, rd: cudnnReduceTensorDescriptor_t, _ad: cudnnTensorDescriptor_t, cd: cudnnTensorDescriptor_t, size: &mut usize) -> R {
+    handle(h)?;
+    let r = desc_mut::<ReduceD, _>(rd)?;
+    let n = if wants_indices(r) { tensor(cd)?.count() * 4 } else { 0 };
+    *size = n as usize;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_reduction_workspace_size(h: cudnnHandle_t, rd: cudnnReduceTensorDescriptor_t, _ad: cudnnTensorDescriptor_t, _cd: cudnnTensorDescriptor_t, size: &mut usize) -> R {
+    handle(h)?;
+    desc_mut::<ReduceD, _>(rd)?;
+    *size = 0;
+    Ok(())
+}
+
+pub(crate) unsafe fn reduce_tensor(h: cudnnHandle_t, rd: cudnnReduceTensorDescriptor_t, indices: *mut c_void, isize: usize, _ws: *mut c_void, _wss: usize, alpha: *const c_void, ad: cudnnTensorDescriptor_t, a: *const c_void, beta: *const c_void, cd: cudnnTensorDescriptor_t, c: *mut c_void) -> R {
+    handle(h)?;
+    let r = desc_mut::<ReduceD, _>(rd)?;
+    let (at, ct) = (tensor(ad)?, tensor(cd)?);
+    let t = ct.ty()?;
+    if at.ty()? != t || at.nd != ct.nd {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnSetReduceTensorDescriptor(d: cudnnReduceTensorDescriptor_t, op: c_int, dt: c_int, nan: c_int, indices: c_int, itype: c_int) {
-        let r = d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        if !(0..=8).contains(&op) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
+    let want = wants_indices(r);
+    if want {
+        if r.itype != cudnnIndicesType_t::CUDNN_32BIT_INDICES {
+            return Err(fail("ReduceTensor: only 32-bit indices", cudnnError_t::NOT_SUPPORTED));
         }
-        *r = ReduceD { op, dt, nan, indices, itype };
-        Ok(())
-    }
-    fn cudnnGetReduceTensorDescriptor(d: cudnnReduceTensorDescriptor_t, op: *mut c_int, dt: *mut c_int, nan: *mut c_int, indices: *mut c_int, itype: *mut c_int) {
-        let r = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        for (p, v) in [(op, r.op), (dt, r.dt), (nan, r.nan), (indices, r.indices), (itype, r.itype)] {
-            out(p, v)?;
+        if indices.is_null() || (isize as u64) < ct.count() * 4 {
+            return Err(cudnnError_t::BAD_PARAM);
         }
-        Ok(())
     }
-    fn cudnnGetReductionIndicesSize(h: *mut Handle, rd: cudnnReduceTensorDescriptor_t, _ad: cudnnTensorDescriptor_t, cd: cudnnTensorDescriptor_t, size: *mut usize) {
-        handle(h)?;
-        let r = rd.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        let n = if r.indices != 0 && matches!(r.op, 2..=4) { tensor(cd)?.count() * 4 } else { 0 };
-        out(size, n as usize)
-    }
-    fn cudnnGetReductionWorkspaceSize(h: *mut Handle, rd: cudnnReduceTensorDescriptor_t, _ad: cudnnTensorDescriptor_t, _cd: cudnnTensorDescriptor_t, size: *mut usize) {
-        handle(h)?;
-        rd.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        out(size, 0)
-    }
-    fn cudnnReduceTensor(h: *mut Handle, rd: cudnnReduceTensorDescriptor_t, indices: *mut c_void, isize: usize, _ws: *mut c_void, _wss: usize, alpha: *const c_void, ad: cudnnTensorDescriptor_t, a: *const c_void, beta: *const c_void, cd: cudnnTensorDescriptor_t, c: *mut c_void) {
-        handle(h)?;
-        let r = rd.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        let (at, ct) = (tensor(ad)?, tensor(cd)?);
-        let t = ct.ty()?;
-        if at.ty()? != t || at.nd != ct.nd {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let want = r.indices != 0 && matches!(r.op, 2..=4);
-        if want {
-            if r.itype != 0 {
-                return Err(fail("ReduceTensor: only 32-bit indices", CUDNN_STATUS_NOT_SUPPORTED));
-            }
-            if indices.is_null() || (isize as u64) < ct.count() * 4 {
-                return Err(CUDNN_STATUS_BAD_PARAM);
-            }
-        }
-        reduce_tensor(r.op, at, a as u64, ct, c as u64, if want { Some(indices as u64) } else { None }, scal(t, alpha)?, scal(t, beta)?)
-    }
+    reduce_dims(r.op, at, a as u64, ct, c as u64, if want { Some(indices as u64) } else { None }, scal(t, alpha)?, scal(t, beta)?)
 }
 
 // ========================================================================================= batch normalization
 
 /// (kept dims with x's strides and the parameters' (packed) strides, reduced dims with x's strides) of a batch
 /// normalization: spatial (mode 1, 2) one parameter a channel, per activation (0) one an element of an image
-fn bn_split(mode: c_int, x: &Tensor) -> Result<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>), cudnnStatus_t> {
+fn bn_split(mode: c_int, x: &Tensor) -> Result<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>), cudnnError_t> {
     if !(0..=2).contains(&mode) || x.nd < 3 {
-        return Err(CUDNN_STATUS_BAD_PARAM);
+        return Err(cudnnError_t::BAD_PARAM);
     }
     let (mut kd, mut ks, mut rd, mut rs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for j in 0..x.nd {
@@ -1940,7 +2161,7 @@ unsafe fn bn_apply(t: Ty, mode: c_int, x: &Tensor, xp: u64, y: &Tensor, yp: u64,
 }
 
 /// mean and (biased) variance per parameter into the compute-type buffers
-unsafe fn bn_stats(t: Ty, mode: c_int, x: &Tensor, xp: u64, mean: u64, var: u64) -> Result<u64, cudnnStatus_t> {
+unsafe fn bn_stats(t: Ty, mode: c_int, x: &Tensor, xp: u64, mean: u64, var: u64) -> Result<u64, cudnnError_t> {
     let (kd, ks, pk, rd, rs) = bn_split(mode, x)?;
     let pt = t.param();
     let zk = vec![0; kd.len()];
@@ -1952,7 +2173,7 @@ unsafe fn bn_stats(t: Ty, mode: c_int, x: &Tensor, xp: u64, mean: u64, var: u64)
     Ok(rd.iter().map(|&v| v as u64).product())
 }
 
-fn param_count(mode: c_int, x: &Tensor) -> Result<u64, cudnnStatus_t> {
+fn param_count(mode: c_int, x: &Tensor) -> Result<u64, cudnnError_t> {
     Ok(bn_split(mode, x)?.0.iter().map(|&v| v as u64).product())
 }
 
@@ -2025,69 +2246,78 @@ unsafe fn bn_backward(mode: c_int, ad: f64, bd: f64, ap: f64, bp: f64, x: &Tenso
     ])
 }
 
-entry! {
-    fn cudnnDeriveBNTensorDescriptor(dd: cudnnTensorDescriptor_t, xd: cudnnTensorDescriptor_t, mode: c_int) {
-        let x = tensor(xd)?.clone();
-        let (kd, _, _, _, _) = bn_split(mode, &x)?;
-        let mut dims = vec![1; x.nd];
-        if mode == 0 {
-            dims[1..].copy_from_slice(&kd);
-        } else {
-            dims[1] = kd[0];
-        }
-        let s = packed_strides(&dims, false);
-        let dt = if x.dt == DATA_HALF { DATA_FLOAT } else { x.dt };
-        set_tensor(dd, dt, &dims, &s[..x.nd])
+pub(crate) unsafe fn derive_b_n_tensor_descriptor(dd: cudnnTensorDescriptor_t, xd: cudnnTensorDescriptor_t, mode: cudnnBatchNormMode_t) -> R {
+    let x = tensor(xd)?.clone();
+    let (kd, _, _, _, _) = bn_split(mode.0 as c_int, &x)?;
+    let mut dims = vec![1; x.nd];
+    if mode == cudnnBatchNormMode_t::CUDNN_BATCHNORM_PER_ACTIVATION {
+        dims[1..].copy_from_slice(&kd);
+    } else {
+        dims[1] = kd[0];
     }
-    fn cudnnBatchNormalizationForwardInference(h: *mut Handle, mode: c_int, alpha: *const c_void, beta: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void, _bnd: cudnnTensorDescriptor_t, scale: *const c_void, bias: *const c_void, mean: *const c_void, var: *const c_void, eps: c_double) {
-        handle(h)?;
-        let (xt, yt) = (tensor(xd)?, tensor(yd)?);
-        let t = xt.ty()?;
-        same_dims(xt, yt)?;
-        bn_apply(t, mode, xt, x as u64, yt, y as u64, scale as u64, bias as u64, mean as u64, var as u64, false, eps, scal(t, alpha)?, scal(t, beta)?)
+    let s = packed_strides(&dims, false);
+    let dt = if x.dt == DATA_HALF { DATA_FLOAT } else { x.dt };
+    set_tensor_desc(dd, dt, &dims, &s[..x.nd])
+}
+
+pub(crate) unsafe fn batch_normalization_forward_inference(h: cudnnHandle_t, mode: cudnnBatchNormMode_t, alpha: *const c_void, beta: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void, _bnd: cudnnTensorDescriptor_t, scale: *const c_void, bias: *const c_void, mean: *const c_void, var: *const c_void, eps: f64) -> R {
+    handle(h)?;
+    let (xt, yt) = (tensor(xd)?, tensor(yd)?);
+    let t = xt.ty()?;
+    same_dims(xt, yt)?;
+    bn_apply(t, mode.0 as c_int, xt, x as u64, yt, y as u64, scale as u64, bias as u64, mean as u64, var as u64, false, eps, scal(t, alpha)?, scal(t, beta)?)
+}
+
+pub(crate) unsafe fn batch_normalization_forward_training(h: cudnnHandle_t, mode: cudnnBatchNormMode_t, alpha: *const c_void, beta: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void, _bnd: cudnnTensorDescriptor_t, scale: *const c_void, bias: *const c_void, factor: f64, rmean: *mut c_void, rvar: *mut c_void, eps: f64, smean: *mut c_void, sinv: *mut c_void) -> R {
+    handle(h)?;
+    let xt = tensor(xd)?;
+    let t = xt.ty()?;
+    bn_forward_training(mode.0 as c_int, scal(t, alpha)?, scal(t, beta)?, xt, x as u64, tensor(yd)?, y as u64, scale as u64, bias as u64, factor, rmean as u64, rvar as u64, eps, smean as u64, sinv as u64)
+}
+
+pub(crate) unsafe fn batch_normalization_backward(h: cudnnHandle_t, mode: cudnnBatchNormMode_t, ad: *const c_void, bd: *const c_void, ap: *const c_void, bp: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void, _bnd: cudnnTensorDescriptor_t, scale: *const c_void, dscale: *mut c_void, dbias: *mut c_void, eps: f64, smean: *const c_void, sinv: *const c_void) -> R {
+    handle(h)?;
+    let xt = tensor(xd)?;
+    let t = xt.ty()?;
+    bn_backward(mode.0 as c_int, scal(t, ad)?, scal(t, bd)?, scal(t, ap)?, scal(t, bp)?, xt, x as u64, tensor(dyd)?, dy as u64, tensor(dxd)?, dx as u64, scale as u64, dscale as u64, dbias as u64, eps, smean as u64, sinv as u64)
+}
+
+pub(crate) unsafe fn get_batch_normalization_forward_training_ex_workspace_size(h: cudnnHandle_t, _mode: cudnnBatchNormMode_t, _ops: cudnnBatchNormOps_t, _xd: cudnnTensorDescriptor_t, _zd: cudnnTensorDescriptor_t, _yd: cudnnTensorDescriptor_t, _bnd: cudnnTensorDescriptor_t, _ad: cudnnActivationDescriptor_t, size: &mut usize) -> R {
+    handle(h)?;
+    *size = 0;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_batch_normalization_backward_ex_workspace_size(h: cudnnHandle_t, _mode: cudnnBatchNormMode_t, _ops: cudnnBatchNormOps_t, _xd: cudnnTensorDescriptor_t, _yd: cudnnTensorDescriptor_t, _dyd: cudnnTensorDescriptor_t, _dzd: cudnnTensorDescriptor_t, _dxd: cudnnTensorDescriptor_t, _bnd: cudnnTensorDescriptor_t, _ad: cudnnActivationDescriptor_t, size: &mut usize) -> R {
+    handle(h)?;
+    *size = 0;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_batch_normalization_training_ex_reserve_space_size(h: cudnnHandle_t, _mode: cudnnBatchNormMode_t, _ops: cudnnBatchNormOps_t, _ad: cudnnActivationDescriptor_t, _xd: cudnnTensorDescriptor_t, size: &mut usize) -> R {
+    handle(h)?;
+    *size = 0;
+    Ok(())
+}
+
+pub(crate) unsafe fn batch_normalization_forward_training_ex(h: cudnnHandle_t, mode: cudnnBatchNormMode_t, ops: cudnnBatchNormOps_t, alpha: *const c_void, beta: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, _zd: cudnnTensorDescriptor_t, _z: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void, _bnd: cudnnTensorDescriptor_t, scale: *const c_void, bias: *const c_void, factor: f64, rmean: *mut c_void, rvar: *mut c_void, eps: f64, smean: *mut c_void, sinv: *mut c_void, _ad: cudnnActivationDescriptor_t, _ws: *mut c_void, _wss: usize, _rs: *mut c_void, _rss: usize) -> R {
+    handle(h)?;
+    if ops != cudnnBatchNormOps_t::CUDNN_BATCHNORM_OPS_BN {
+        return Err(fail("BatchNormalizationForwardTrainingEx: only CUDNN_BATCHNORM_OPS_BN", cudnnError_t::NOT_SUPPORTED));
     }
-    fn cudnnBatchNormalizationForwardTraining(h: *mut Handle, mode: c_int, alpha: *const c_void, beta: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void, _bnd: cudnnTensorDescriptor_t, scale: *const c_void, bias: *const c_void, factor: c_double, rmean: *mut c_void, rvar: *mut c_void, eps: c_double, smean: *mut c_void, sinv: *mut c_void) {
-        handle(h)?;
-        let xt = tensor(xd)?;
-        let t = xt.ty()?;
-        bn_forward_training(mode, scal(t, alpha)?, scal(t, beta)?, xt, x as u64, tensor(yd)?, y as u64, scale as u64, bias as u64, factor, rmean as u64, rvar as u64, eps, smean as u64, sinv as u64)
+    let xt = tensor(xd)?;
+    let t = xt.ty()?;
+    bn_forward_training(mode.0 as c_int, scal(t, alpha)?, scal(t, beta)?, xt, x as u64, tensor(yd)?, y as u64, scale as u64, bias as u64, factor, rmean as u64, rvar as u64, eps, smean as u64, sinv as u64)
+}
+
+pub(crate) unsafe fn batch_normalization_backward_ex(h: cudnnHandle_t, mode: cudnnBatchNormMode_t, ops: cudnnBatchNormOps_t, ad: *const c_void, bd: *const c_void, ap: *const c_void, bp: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, _yd: cudnnTensorDescriptor_t, _y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, _dzd: cudnnTensorDescriptor_t, _dz: *mut c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void, _bnd: cudnnTensorDescriptor_t, scale: *const c_void, _bias: *const c_void, dscale: *mut c_void, dbias: *mut c_void, eps: f64, smean: *const c_void, sinv: *const c_void, _act: cudnnActivationDescriptor_t, _ws: *mut c_void, _wss: usize, _rs: *mut c_void, _rss: usize) -> R {
+    handle(h)?;
+    if ops != cudnnBatchNormOps_t::CUDNN_BATCHNORM_OPS_BN {
+        return Err(fail("BatchNormalizationBackwardEx: only CUDNN_BATCHNORM_OPS_BN", cudnnError_t::NOT_SUPPORTED));
     }
-    fn cudnnBatchNormalizationBackward(h: *mut Handle, mode: c_int, ad: *const c_void, bd: *const c_void, ap: *const c_void, bp: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void, _bnd: cudnnTensorDescriptor_t, scale: *const c_void, dscale: *mut c_void, dbias: *mut c_void, eps: c_double, smean: *const c_void, sinv: *const c_void) {
-        handle(h)?;
-        let xt = tensor(xd)?;
-        let t = xt.ty()?;
-        bn_backward(mode, scal(t, ad)?, scal(t, bd)?, scal(t, ap)?, scal(t, bp)?, xt, x as u64, tensor(dyd)?, dy as u64, tensor(dxd)?, dx as u64, scale as u64, dscale as u64, dbias as u64, eps, smean as u64, sinv as u64)
-    }
-    fn cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize(h: *mut Handle, _mode: c_int, _ops: c_int, _xd: cudnnTensorDescriptor_t, _zd: cudnnTensorDescriptor_t, _yd: cudnnTensorDescriptor_t, _bnd: cudnnTensorDescriptor_t, _ad: cudnnActivationDescriptor_t, size: *mut usize) {
-        handle(h)?;
-        out(size, 0)
-    }
-    fn cudnnGetBatchNormalizationBackwardExWorkspaceSize(h: *mut Handle, _mode: c_int, _ops: c_int, _xd: cudnnTensorDescriptor_t, _yd: cudnnTensorDescriptor_t, _dyd: cudnnTensorDescriptor_t, _dzd: cudnnTensorDescriptor_t, _dxd: cudnnTensorDescriptor_t, _bnd: cudnnTensorDescriptor_t, _ad: cudnnActivationDescriptor_t, size: *mut usize) {
-        handle(h)?;
-        out(size, 0)
-    }
-    fn cudnnGetBatchNormalizationTrainingExReserveSpaceSize(h: *mut Handle, _mode: c_int, _ops: c_int, _ad: cudnnActivationDescriptor_t, _xd: cudnnTensorDescriptor_t, size: *mut usize) {
-        handle(h)?;
-        out(size, 0)
-    }
-    fn cudnnBatchNormalizationForwardTrainingEx(h: *mut Handle, mode: c_int, ops: c_int, alpha: *const c_void, beta: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, _zd: cudnnTensorDescriptor_t, _z: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void, _bnd: cudnnTensorDescriptor_t, scale: *const c_void, bias: *const c_void, factor: c_double, rmean: *mut c_void, rvar: *mut c_void, eps: c_double, smean: *mut c_void, sinv: *mut c_void, _ad: cudnnActivationDescriptor_t, _ws: *mut c_void, _wss: usize, _rs: *mut c_void, _rss: usize) {
-        handle(h)?;
-        if ops != 0 {
-            return Err(fail("BatchNormalizationForwardTrainingEx: only CUDNN_BATCHNORM_OPS_BN", CUDNN_STATUS_NOT_SUPPORTED));
-        }
-        let xt = tensor(xd)?;
-        let t = xt.ty()?;
-        bn_forward_training(mode, scal(t, alpha)?, scal(t, beta)?, xt, x as u64, tensor(yd)?, y as u64, scale as u64, bias as u64, factor, rmean as u64, rvar as u64, eps, smean as u64, sinv as u64)
-    }
-    fn cudnnBatchNormalizationBackwardEx(h: *mut Handle, mode: c_int, ops: c_int, ad: *const c_void, bd: *const c_void, ap: *const c_void, bp: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, _yd: cudnnTensorDescriptor_t, _y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, _dzd: cudnnTensorDescriptor_t, _dz: *mut c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void, _bnd: cudnnTensorDescriptor_t, scale: *const c_void, _bias: *const c_void, dscale: *mut c_void, dbias: *mut c_void, eps: c_double, smean: *const c_void, sinv: *const c_void, _act: cudnnActivationDescriptor_t, _ws: *mut c_void, _wss: usize, _rs: *mut c_void, _rss: usize) {
-        handle(h)?;
-        if ops != 0 {
-            return Err(fail("BatchNormalizationBackwardEx: only CUDNN_BATCHNORM_OPS_BN", CUDNN_STATUS_NOT_SUPPORTED));
-        }
-        let xt = tensor(xd)?;
-        let t = xt.ty()?;
-        bn_backward(mode, scal(t, ad)?, scal(t, bd)?, scal(t, ap)?, scal(t, bp)?, xt, x as u64, tensor(dyd)?, dy as u64, tensor(dxd)?, dx as u64, scale as u64, dscale as u64, dbias as u64, eps, smean as u64, sinv as u64)
-    }
+    let xt = tensor(xd)?;
+    let t = xt.ty()?;
+    bn_backward(mode.0 as c_int, scal(t, ad)?, scal(t, bd)?, scal(t, ap)?, scal(t, bp)?, xt, x as u64, tensor(dyd)?, dy as u64, tensor(dxd)?, dx as u64, scale as u64, dscale as u64, dbias as u64, eps, smean as u64, sinv as u64)
 }
 
 // ===================================================================================================== dropout
@@ -2100,7 +2330,7 @@ unsafe fn dropout_launch(d: &Dropout, bwd: bool, x: &Tensor, xp: u64, y: &Tensor
     same_dims(x, y)?;
     let n = x.count();
     if reserve == 0 || (rsize as u64) < n {
-        return Err(fail(format!("dropout: reserve space of {rsize} bytes for {n} elements"), CUDNN_STATUS_BAD_PARAM));
+        return Err(fail(format!("dropout: reserve space of {rsize} bytes for {n} elements"), cudnnError_t::BAD_PARAM));
     }
     // the reserve's index is the element's linear index over x's dims, which merging dims keeps
     let (dd, s) = simplify(x.dims(), &[x.strides().to_vec(), y.strides().to_vec()]);
@@ -2115,62 +2345,71 @@ unsafe fn dropout_launch(d: &Dropout, bwd: bool, x: &Tensor, xp: u64, y: &Tensor
     ])
 }
 
-entry! {
-    fn cudnnCreateDropoutDescriptor(d: *mut cudnnDropoutDescriptor_t) {
-        create(d, Dropout { p: 0.0, states: std::ptr::null_mut(), seed: 0, calls: 0 })
+pub(crate) unsafe fn create_dropout_descriptor(d: &mut cudnnDropoutDescriptor_t) -> R {
+    new_desc(d, Dropout { p: 0.0, states: std::ptr::null_mut(), seed: 0, calls: 0 })
+}
+
+pub(crate) unsafe fn destroy_dropout_descriptor(d: cudnnDropoutDescriptor_t) -> R {
+    drop_desc::<Dropout, _>(d)
+}
+
+pub(crate) unsafe fn dropout_get_states_size(h: cudnnHandle_t, size: &mut usize) -> R {
+    handle(h)?;
+    *size = DROPOUT_STATES;
+    Ok(())
+}
+
+pub(crate) unsafe fn dropout_get_reserve_space_size(xd: cudnnTensorDescriptor_t, size: &mut usize) -> R {
+    *size = (tensor(xd)?.count() as usize).max(1).next_multiple_of(16);
+    Ok(())
+}
+
+pub(crate) unsafe fn set_dropout_descriptor(d: cudnnDropoutDescriptor_t, h: cudnnHandle_t, p: f32, states: *mut c_void, ssize: usize, seed: c_ulonglong) -> R {
+    handle(h)?;
+    let dd = desc_mut::<Dropout, _>(d)?;
+    if !(0.0..=1.0).contains(&p) || (!states.is_null() && ssize < DROPOUT_STATES) {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnDestroyDropoutDescriptor(d: cudnnDropoutDescriptor_t) {
-        destroy(d)
+    *dd = Dropout { p, states, seed, calls: 0 };
+    Ok(())
+}
+
+pub(crate) unsafe fn restore_dropout_descriptor(d: cudnnDropoutDescriptor_t, h: cudnnHandle_t, p: f32, states: *mut c_void, _ssize: usize, seed: c_ulonglong) -> R {
+    handle(h)?;
+    let dd = desc_mut::<Dropout, _>(d)?;
+    *dd = Dropout { p, states, seed, calls: dd.calls };
+    Ok(())
+}
+
+pub(crate) unsafe fn get_dropout_descriptor(d: cudnnDropoutDescriptor_t, h: cudnnHandle_t, p: &mut f32, states: *mut *mut c_void, seed: &mut c_ulonglong) -> R {
+    handle(h)?;
+    let dd = desc_mut::<Dropout, _>(d)?;
+    *p = dd.p;
+    if !states.is_null() {
+        *states = dd.states;
     }
-    fn cudnnDropoutGetStatesSize(h: *mut Handle, size: *mut usize) {
-        handle(h)?;
-        out(size, DROPOUT_STATES)
-    }
-    fn cudnnDropoutGetReserveSpaceSize(xd: cudnnTensorDescriptor_t, size: *mut usize) {
-        out(size, (tensor(xd)?.count() as usize).max(1).next_multiple_of(16))
-    }
-    fn cudnnSetDropoutDescriptor(d: cudnnDropoutDescriptor_t, h: *mut Handle, p: c_float, states: *mut c_void, ssize: usize, seed: u64) {
-        handle(h)?;
-        let dd = d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        if !(0.0..=1.0).contains(&p) || (!states.is_null() && ssize < DROPOUT_STATES) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        *dd = Dropout { p, states, seed, calls: 0 };
-        Ok(())
-    }
-    fn cudnnRestoreDropoutDescriptor(d: cudnnDropoutDescriptor_t, h: *mut Handle, p: c_float, states: *mut c_void, _ssize: usize, seed: u64) {
-        handle(h)?;
-        let dd = d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        *dd = Dropout { p, states, seed, calls: dd.calls };
-        Ok(())
-    }
-    fn cudnnGetDropoutDescriptor(d: cudnnDropoutDescriptor_t, h: *mut Handle, p: *mut c_float, states: *mut *mut c_void, seed: *mut u64) {
-        handle(h)?;
-        let dd = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        out(p, dd.p)?;
-        if !states.is_null() {
-            *states = dd.states;
-        }
-        out(seed, dd.seed)
-    }
-    fn cudnnDropoutForward(h: *mut Handle, d: cudnnDropoutDescriptor_t, xd: cudnnTensorDescriptor_t, x: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void, reserve: *mut c_void, rsize: usize) {
-        handle(h)?;
-        let dd = d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        let call = dd.calls;
-        dd.calls = dd.calls.wrapping_add(1);
-        dropout_launch(dd, false, tensor(xd)?, x as u64, tensor(yd)?, y as u64, reserve as u64, rsize, call)
-    }
-    fn cudnnDropoutBackward(h: *mut Handle, d: cudnnDropoutDescriptor_t, dyd: cudnnTensorDescriptor_t, dy: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void, reserve: *mut c_void, rsize: usize) {
-        handle(h)?;
-        let dd = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        dropout_launch(dd, true, tensor(dyd)?, dy as u64, tensor(dxd)?, dx as u64, reserve as u64, rsize, 0)
-    }
+    *seed = dd.seed;
+    Ok(())
+}
+
+pub(crate) unsafe fn dropout_forward(h: cudnnHandle_t, d: cudnnDropoutDescriptor_t, xd: cudnnTensorDescriptor_t, x: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void, reserve: *mut c_void, rsize: usize) -> R {
+    handle(h)?;
+    let dd = desc_mut::<Dropout, _>(d)?;
+    let call = dd.calls;
+    dd.calls = dd.calls.wrapping_add(1);
+    dropout_launch(dd, false, tensor(xd)?, x as u64, tensor(yd)?, y as u64, reserve as u64, rsize, call)
+}
+
+pub(crate) unsafe fn dropout_backward(h: cudnnHandle_t, d: cudnnDropoutDescriptor_t, dyd: cudnnTensorDescriptor_t, dy: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void, reserve: *mut c_void, rsize: usize) -> R {
+    handle(h)?;
+    let dd = desc_mut::<Dropout, _>(d)?;
+    dropout_launch(dd, true, tensor(dyd)?, dy as u64, tensor(dxd)?, dx as u64, reserve as u64, rsize, 0)
 }
 
 // ========================================================================================================= LRN
 
 /// LRN's table (gen_kernels.py LRN_NAMES): N C D H W, x y dy dx strides, magic divisors of C D H W
-fn lrn_table(x: &Tensor, y: &Tensor, dy: &Tensor, dx: &Tensor) -> Result<Vec<i32>, cudnnStatus_t> {
+fn lrn_table(x: &Tensor, y: &Tensor, dy: &Tensor, dx: &Tensor) -> Result<Vec<i32>, cudnnError_t> {
     let (d, _) = x.view5()?;
     let mut v = d.to_vec();
     for t in [x, y, dy, dx] {
@@ -2189,74 +2428,78 @@ fn lrn_args(l: &Lrn, t: Ty) -> [Arg<'static>; 5] {
     [i32a(w), i32a((w - 1) / 2), t.arg(l.alpha / w as f64), t.arg(l.beta), t.arg(l.k)]
 }
 
-entry! {
-    fn cudnnLRNCrossChannelForward(h: *mut Handle, d: cudnnLRNDescriptor_t, mode: c_int, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) {
-        handle(h)?;
-        let l = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        let (xt, yt) = (tensor(xd)?, tensor(yd)?);
-        let t = xt.ty()?;
-        if mode != 0 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        if yt.ty()? != t || xt.nd < 4 {
-            return Err(fail("LRNCrossChannelForward: x and y of one type, 4 or 5 dims", CUDNN_STATUS_BAD_PARAM));
-        }
-        same_dims(xt, yt)?;
-        let tb = table(&lrn_table(xt, yt, yt, xt)?)?;
-        let n = i32n(xt.count())?;
-        let be = scal(t, beta)?;
-        let [a0, a1, a2, a3, a4] = lrn_args(l, t);
-        launch1(&format!("lrn_fwd_{}", t.sfx()), n as u64, &[
-            i32a(n), ptr(tb.0), a0, a1, a2, a3, a4, ptr(x as u64), ptr(y as u64), t.arg(scal(t, alpha)?), t.arg(be),
-            i32a((be != 0.0) as i32),
-        ])
+pub(crate) unsafe fn l_r_n_cross_channel_forward(h: cudnnHandle_t, d: cudnnLRNDescriptor_t, mode: cudnnLRNMode_t, alpha: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, yd: cudnnTensorDescriptor_t, y: *mut c_void) -> R {
+    handle(h)?;
+    let l = desc_mut::<Lrn, _>(d)?;
+    let (xt, yt) = (tensor(xd)?, tensor(yd)?);
+    let t = xt.ty()?;
+    if mode != cudnnLRNMode_t::CUDNN_LRN_CROSS_CHANNEL_DIM1 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnLRNCrossChannelBackward(h: *mut Handle, d: cudnnLRNDescriptor_t, mode: c_int, alpha: *const c_void, yd: cudnnTensorDescriptor_t, y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) {
-        handle(h)?;
-        let l = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        let (yt, dyt, xt, dxt) = (tensor(yd)?, tensor(dyd)?, tensor(xd)?, tensor(dxd)?);
-        let t = xt.ty()?;
-        if mode != 0 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        if [&*yt, &*dyt, &*dxt].iter().any(|v| v.ty().ok() != Some(t)) || xt.nd < 4 {
-            return Err(fail("LRNCrossChannelBackward: tensors of one type, 4 or 5 dims", CUDNN_STATUS_BAD_PARAM));
-        }
-        same_dims(xt, yt)?;
-        same_dims(xt, dyt)?;
-        same_dims(xt, dxt)?;
-        let tb = table(&lrn_table(xt, yt, dyt, dxt)?)?;
-        let n = i32n(xt.count())?;
-        let be = scal(t, beta)?;
-        let [a0, a1, a2, a3, a4] = lrn_args(l, t);
-        launch1(&format!("lrn_bwd_{}", t.sfx()), n as u64, &[
-            i32a(n), ptr(tb.0), a0, a1, a2, a3, a4, ptr(x as u64), ptr(y as u64), ptr(dy as u64), ptr(dx as u64),
-            t.arg(scal(t, alpha)?), t.arg(be), i32a((be != 0.0) as i32),
-        ])
+    if yt.ty()? != t || xt.nd < 4 {
+        return Err(fail("LRNCrossChannelForward: x and y of one type, 4 or 5 dims", cudnnError_t::BAD_PARAM));
     }
+    same_dims(xt, yt)?;
+    let tb = table(&lrn_table(xt, yt, yt, xt)?)?;
+    let n = i32n(xt.count())?;
+    let be = scal(t, beta)?;
+    let [a0, a1, a2, a3, a4] = lrn_args(l, t);
+    launch1(&format!("lrn_fwd_{}", t.sfx()), n as u64, &[
+        i32a(n), ptr(tb.0), a0, a1, a2, a3, a4, ptr(x as u64), ptr(y as u64), t.arg(scal(t, alpha)?), t.arg(be),
+        i32a((be != 0.0) as i32),
+    ])
+}
 
-    fn cudnnCreateLRNDescriptor(d: *mut cudnnLRNDescriptor_t) {
-        create(d, Lrn { n: 5, alpha: 1e-4, beta: 0.75, k: 2.0 })
+pub(crate) unsafe fn l_r_n_cross_channel_backward(h: cudnnHandle_t, d: cudnnLRNDescriptor_t, mode: cudnnLRNMode_t, alpha: *const c_void, yd: cudnnTensorDescriptor_t, y: *const c_void, dyd: cudnnTensorDescriptor_t, dy: *const c_void, xd: cudnnTensorDescriptor_t, x: *const c_void, beta: *const c_void, dxd: cudnnTensorDescriptor_t, dx: *mut c_void) -> R {
+    handle(h)?;
+    let l = desc_mut::<Lrn, _>(d)?;
+    let (yt, dyt, xt, dxt) = (tensor(yd)?, tensor(dyd)?, tensor(xd)?, tensor(dxd)?);
+    let t = xt.ty()?;
+    if mode != cudnnLRNMode_t::CUDNN_LRN_CROSS_CHANNEL_DIM1 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnDestroyLRNDescriptor(d: cudnnLRNDescriptor_t) {
-        destroy(d)
+    if [&*yt, &*dyt, &*dxt].iter().any(|v| v.ty().ok() != Some(t)) || xt.nd < 4 {
+        return Err(fail("LRNCrossChannelBackward: tensors of one type, 4 or 5 dims", cudnnError_t::BAD_PARAM));
     }
-    fn cudnnSetLRNDescriptor(d: cudnnLRNDescriptor_t, n: c_uint, alpha: c_double, beta: c_double, k: c_double) {
-        let l = d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        if !(1..=16).contains(&n) || k < 1e-5 || beta < 0.01 {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        *l = Lrn { n, alpha, beta, k };
-        Ok(())
+    same_dims(xt, yt)?;
+    same_dims(xt, dyt)?;
+    same_dims(xt, dxt)?;
+    let tb = table(&lrn_table(xt, yt, dyt, dxt)?)?;
+    let n = i32n(xt.count())?;
+    let be = scal(t, beta)?;
+    let [a0, a1, a2, a3, a4] = lrn_args(l, t);
+    launch1(&format!("lrn_bwd_{}", t.sfx()), n as u64, &[
+        i32a(n), ptr(tb.0), a0, a1, a2, a3, a4, ptr(x as u64), ptr(y as u64), ptr(dy as u64), ptr(dx as u64),
+        t.arg(scal(t, alpha)?), t.arg(be), i32a((be != 0.0) as i32),
+    ])
+}
+
+pub(crate) unsafe fn create_l_r_n_descriptor(d: &mut cudnnLRNDescriptor_t) -> R {
+    new_desc(d, Lrn { n: 5, alpha: 1e-4, beta: 0.75, k: 2.0 })
+}
+
+pub(crate) unsafe fn destroy_l_r_n_descriptor(d: cudnnLRNDescriptor_t) -> R {
+    drop_desc::<Lrn, _>(d)
+}
+
+pub(crate) unsafe fn set_l_r_n_descriptor(d: cudnnLRNDescriptor_t, n: c_uint, alpha: f64, beta: f64, k: f64) -> R {
+    let l = desc_mut::<Lrn, _>(d)?;
+    if !(1..=16).contains(&n) || k < 1e-5 || beta < 0.01 {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetLRNDescriptor(d: cudnnLRNDescriptor_t, n: *mut c_uint, alpha: *mut c_double, beta: *mut c_double, k: *mut c_double) {
-        let l = d.as_ref().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        out(n, l.n)?;
-        out(alpha, l.alpha)?;
-        out(beta, l.beta)?;
-        out(k, l.k)
-    }
+    *l = Lrn { n, alpha, beta, k };
+    Ok(())
+}
+
+pub(crate) unsafe fn get_l_r_n_descriptor(d: cudnnLRNDescriptor_t, n: &mut c_uint, alpha: &mut f64, beta: &mut f64, k: &mut f64) -> R {
+    let l = desc_mut::<Lrn, _>(d)?;
+    *n = l.n;
+    *alpha = l.alpha;
+    *beta = l.beta;
+    *k = l.k;
+    Ok(())
 }
 
 mod backend;
 mod rnn;
+use {backend::*, rnn::*};

@@ -2207,6 +2207,9 @@ fn get_modes<T: ast::Operand>(inst: &ast::Instruction<T>) -> InstructionModes {
         // mma and the helper library's matrix products sum in plain binary32 operations in the fast modes, which
         // expect subnormals kept and rounding to nearest. Without a mode of their own they took the kernel's, which
         // flushes where no other instruction keeps subnormals: an mma-only kernel lost subnormal products.
+        ast::Instruction::Mma { data, .. } if data.cd_type_scalar.kind() != ast::ScalarKind::Float => {
+            InstructionModes::none()
+        }
         ast::Instruction::Mma { .. } | ast::Instruction::Helper { .. } => InstructionModes {
             denormal_f32: Some(DenormalMode::Preserve),
             denormal_f16f64: Some(DenormalMode::Preserve),

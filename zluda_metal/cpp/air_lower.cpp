@@ -111,6 +111,95 @@ std::string toString(const Value *v)
     return s;
 }
 
+// The calls of `f` (only those in function `in`, if given), collected so that they can be replaced
+// A zero-length array: dynamic shared memory, sized at launch
+static bool isUnsized(const GlobalVariable &gv)
+{
+    auto *at = dyn_cast<ArrayType>(gv.getValueType());
+    return at && at->getNumElements() == 0;
+}
+
+// x, with an f32 subnormal flushed to a zero of its sign: select(|x| < FLT_MIN, copysign(0, x), x)
+static Value *flushSubnormal(IRBuilder<> &b, Value *x)
+{
+    Type *t = x->getType();
+    Value *tiny = b.CreateFCmpOLT(b.CreateUnaryIntrinsic(Intrinsic::fabs, x), ConstantFP::get(t, 0x1p-126));
+    return b.CreateSelect(tiny, b.CreateBinaryIntrinsic(Intrinsic::copysign, ConstantFP::get(t, 0.0), x), x);
+}
+
+// llvm.amdgcn.s.setreg(hw, value): ZLUDA's writes of the AMDGPU mode register's rounding (MODE_ROUND) and denormal
+// (MODE_DENORM) fields, each with the f32 setting in bits 0-1 and the f64 / f16 one in bits 2-3
+constexpr uint64_t MODE_ROUND = 6145, MODE_DENORM = 6401;
+struct SetReg
+{
+    uint64_t hw = 0, value = 0; // (hw 0: a write of unknown constants)
+};
+static std::optional<SetReg> setReg(const Instruction &i)
+{
+    auto *ci = dyn_cast<CallInst>(&i);
+    Function *f = ci ? ci->getCalledFunction() : nullptr;
+    if (!f || f->getName() != "llvm.amdgcn.s.setreg")
+        return std::nullopt;
+    auto *hw = dyn_cast<ConstantInt>(ci->getArgOperand(0));
+    auto *v = dyn_cast<ConstantInt>(ci->getArgOperand(1));
+    return hw && v ? SetReg{hw->getZExtValue(), v->getZExtValue()} : SetReg{};
+}
+
+// Walks f's blocks from the entry, each once, with a state (an FP mode) at the start of each: the entry's is
+// `entry`, any other block's what its first visited predecessor ended with. visit(bb, state) updates the state
+// through the block.
+template <class S, class F> static void forwardModes(Function &f, S entry, F visit)
+{
+    std::map<BasicBlock *, S> in{{&f.getEntryBlock(), entry}};
+    std::vector<BasicBlock *> work{&f.getEntryBlock()};
+    std::set<BasicBlock *> done;
+    while (!work.empty())
+    {
+        BasicBlock *bb = work.back();
+        work.pop_back();
+        if (!done.insert(bb).second)
+            continue;
+        S state = in[bb];
+        visit(bb, state);
+        for (BasicBlock *succ : successors(bb))
+            if (in.emplace(succ, state).second)
+                work.push_back(succ);
+    }
+}
+
+static std::vector<CallInst *> callsTo(Function *f, Function *in = nullptr)
+{
+    std::vector<CallInst *> calls;
+    for (User *u : f->users())
+        if (auto *ci = dyn_cast<CallInst>(u); ci && (!in || ci->getFunction() == in))
+            calls.push_back(ci);
+    return calls;
+}
+
+// Every call (direct or through a pointer cast) whose callee satisfies `pred`, collected before any is rewritten
+template <typename P>
+static std::vector<std::pair<CallInst *, Function *>> callsWhere(Module &m, P pred)
+{
+    std::vector<std::pair<CallInst *, Function *>> calls;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *ci = dyn_cast<CallInst>(&i))
+                if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()); callee && pred(ci, callee))
+                    calls.push_back({ci, callee});
+    return calls;
+}
+
+// Replace every call of the function `name` with the constant `v` (of the call's type)
+static void foldCalls(Module &m, StringRef name, uint64_t v)
+{
+    if (Function *f = m.getFunction(name))
+        for (CallInst *ci : callsTo(f))
+        {
+            ci->replaceAllUsesWith(ConstantInt::get(ci->getType(), v));
+            ci->eraseFromParent();
+        }
+}
+
 // Shared memory in device memory (ZludaAirInput.spill_shared, a kernel whose .shared exceeds the threadgroup
 // memory): the bytes of dynamic shared memory of the launch, or UINT64_MAX (shared memory is threadgroup memory)
 static uint64_t g_spillShared = UINT64_MAX;
@@ -208,6 +297,37 @@ static void markConvergent(Module &m)
                     cb->addFnAttr(Attribute::Convergent);
 }
 
+// The new pass manager's analysis managers, registered and cross-registered (members in this order: they are
+// destroyed in reverse)
+struct Analyses
+{
+    LoopAnalysisManager lam;
+    FunctionAnalysisManager fam;
+    CGSCCAnalysisManager cgam;
+    ModuleAnalysisManager mam;
+    PassBuilder pb;
+    Analyses()
+    {
+        pb.registerModuleAnalyses(mam);
+        pb.registerCGSCCAnalyses(cgam);
+        pb.registerFunctionAnalyses(fam);
+        pb.registerLoopAnalyses(lam);
+        pb.crossRegisterProxies(lam, fam, cgam, mam);
+    }
+};
+
+// the function simplification both cleanups run: SROA, EarlyCSE, InstCombine, SimplifyCFG
+static FunctionPassManager simplifyPasses()
+{
+    FunctionPassManager fpm;
+    fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
+    fpm.addPass(EarlyCSEPass());
+    fpm.addPass(InstCombinePass());
+    fpm.addPass(SimplifyCFGPass());
+    return fpm;
+}
+
+
 // ---------------------------------------------------------------------------
 // Pass pipeline helpers
 // ---------------------------------------------------------------------------
@@ -223,21 +343,8 @@ static void topDownInline(Module &m)
     const char *e = getenv("ZLUDA_AIR_TOPDOWN_INLINE");
     if (e && *e == '0')
         return;
-    LoopAnalysisManager lam;
-    FunctionAnalysisManager fam;
-    CGSCCAnalysisManager cgam;
-    ModuleAnalysisManager mam;
-    PassBuilder pb;
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
-    FunctionPassManager fpm;
-    fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
-    fpm.addPass(EarlyCSEPass());
-    fpm.addPass(InstCombinePass());
-    fpm.addPass(SimplifyCFGPass());
+    Analyses a;
+    FunctionPassManager fpm = simplifyPasses();
     std::vector<Function *> kernels;
     for (Function &f : m)
         if (!f.isDeclaration() && f.getCallingConv() == CallingConv::AMDGPU_KERNEL)
@@ -261,34 +368,21 @@ static void topDownInline(Module &m)
             }
             if (!any)
                 break;
-            fam.invalidate(*k, PreservedAnalyses::none());
-            fpm.run(*k, fam);
+            a.fam.invalidate(*k, PreservedAnalyses::none());
+            fpm.run(*k, a.fam);
         }
-    GlobalDCEPass().run(m, mam);
+    GlobalDCEPass().run(m, a.mam);
 }
 
 void runCleanup(Module &m, bool inlineAll, bool inferAddressSpaces)
 {
     if (inlineAll)
         topDownInline(m);
-    LoopAnalysisManager lam;
-    FunctionAnalysisManager fam;
-    CGSCCAnalysisManager cgam;
-    ModuleAnalysisManager mam;
-    PassBuilder pb;
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    Analyses a;
     ModulePassManager mpm;
     if (inlineAll)
         mpm.addPass(AlwaysInlinerPass());
-    FunctionPassManager fpm;
-    fpm.addPass(SROAPass(SROAOptions::ModifyCFG));
-    fpm.addPass(EarlyCSEPass());
-    fpm.addPass(InstCombinePass());
-    fpm.addPass(SimplifyCFGPass());
+    FunctionPassManager fpm = simplifyPasses();
     if (inferAddressSpaces)
     {
         fpm.addPass(InferAddressSpacesPass(amd::Flat));
@@ -297,7 +391,7 @@ void runCleanup(Module &m, bool inlineAll, bool inferAddressSpaces)
     fpm.addPass(DCEPass());
     mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
     mpm.addPass(GlobalDCEPass());
-    mpm.run(m, mam);
+    mpm.run(m, a.mam);
 }
 
 // ---------------------------------------------------------------------------
@@ -360,24 +454,20 @@ static void resolveCluster(Module &m)
 {
     LLVMContext &c = m.getContext();
     Type *i32 = Type::getInt32Ty(c);
-    // the cluster of each function (after inlining, the kernels)
-    auto dimsOf = [&](Function *f, unsigned d[3], bool *e) { clusterDimsOf(*f, d, e); };
     // per-CTA .shared variables of the kernels with clusters of more than one CTA
     std::vector<GlobalVariable *> vars;
     unsigned cd[3] = {1, 1, 1};
-    bool expl = false;
     Function *kernel = nullptr;
     for (Function &f : m)
         if (!f.isDeclaration() && f.hasFnAttribute("zluda-cluster-dims"))
         {
             unsigned d[3];
             bool e;
-            dimsOf(&f, d, &e);
+            clusterDimsOf(f, d, &e);
             if (d[0] * d[1] * d[2] > 1 && !kernel)
             {
                 kernel = &f;
                 cd[0] = d[0], cd[1] = d[1], cd[2] = d[2];
-                expl = e;
             }
         }
     unsigned C = cd[0] * cd[1] * cd[2];
@@ -390,7 +480,7 @@ static void resolveCluster(Module &m)
         {
             if (gv.getAddressSpace() != amd::Shared || gv.getName().contains("__zluda_cluster_") || gv.use_empty())
                 continue;
-            if (auto *at = dyn_cast<ArrayType>(gv.getValueType()); at && at->getNumElements() == 0)
+            if (isUnsized(gv))
                 continue; // dynamic shared memory: not per CTA (not supported with clusters)
             vars.push_back(&gv);
         }
@@ -470,15 +560,12 @@ static void resolveCluster(Module &m)
         Function *ph = m.getFunction(name);
         if (!ph)
             continue;
-        std::vector<CallInst *> calls;
-        for (User *u : ph->users())
-            if (auto *ci = dyn_cast<CallInst>(u))
-                calls.push_back(ci);
+        std::vector<CallInst *> calls = callsTo(ph);
         for (CallInst *ci : calls)
         {
             unsigned d[3];
             bool e;
-            dimsOf(ci->getFunction(), d, &e);
+            clusterDimsOf(*ci->getFunction(), d, &e);
             bool mine = ci->getFunction() == kernel;
             Value *v;
             std::string n = name;
@@ -504,7 +591,6 @@ static void resolveCluster(Module &m)
         std::string v = std::to_string(cd[0]) + "," + std::to_string(cd[1]) + "," + std::to_string(cd[2]);
         kernel->addFnAttr("zluda-cluster-dims-agx", v);
     }
-    (void)expl;
 }
 
 // NaN constants: PTX arithmetic producing a NaN gives the canonical NaN (all ones but the sign: 0x7fffffff for .f32),
@@ -530,11 +616,7 @@ static void explicitFtzIdentities(Module &m)
         bool entryIeee = true;
         if (Attribute a = f.getFnAttribute("denormal-fp-math-f32"); a.isValid())
             entryIeee = a.getValueAsString().starts_with("ieee");
-        bool anySetreg = false;
-        for (Instruction &i : instructions(f))
-            if (auto *ci = dyn_cast<CallInst>(&i); ci && ci->getCalledFunction() &&
-                                                   ci->getCalledFunction()->getName() == "llvm.amdgcn.s.setreg")
-                anySetreg = true;
+        bool anySetreg = any_of(instructions(f), [](Instruction &i) { return setReg(i).has_value(); });
         // a function switching modes: LLVM folds constants by one mode for the function, so until each operation
         // has its own (resolveFPModes, which restores the entry mode) it folds no subnormal ones
         if (anySetreg)
@@ -552,28 +634,15 @@ static void explicitFtzIdentities(Module &m)
             pb.registerFunctionAnalyses(fam);
             PromotePass().run(f, fam);
         }
-        std::map<BasicBlock *, bool> in;
-        std::vector<BasicBlock *> work{&f.getEntryBlock()};
-        in[&f.getEntryBlock()] = entryIeee;
-        std::set<BasicBlock *> done;
         // (the operation, its x or -x, and whether a zero result is +0: x + +0.0, where -0 + +0 is +0)
         std::vector<std::tuple<Instruction *, Value *, bool>> flushes;
-        while (!work.empty())
-        {
-            BasicBlock *bb = work.back();
-            work.pop_back();
-            if (!done.insert(bb).second)
-                continue;
-            bool ieee = in[bb];
+        forwardModes(f, entryIeee, [&](BasicBlock *bb, bool &ieee) {
             for (Instruction &i : *bb)
             {
-                auto *ci = dyn_cast<CallInst>(&i);
-                if (ci && ci->getCalledFunction() && ci->getCalledFunction()->getName() == "llvm.amdgcn.s.setreg")
+                if (auto w = setReg(i))
                 {
-                    auto *hw = dyn_cast<ConstantInt>(ci->getArgOperand(0));
-                    auto *v = dyn_cast<ConstantInt>(ci->getArgOperand(1));
-                    if (hw && v && hw->getZExtValue() == 6401)
-                        ieee = (v->getZExtValue() & 3) != 0;
+                    if (w->hw == MODE_DENORM)
+                        ieee = (w->value & 3) != 0;
                     continue;
                 }
                 if (!i.getType()->isFloatTy() || (ieee && !g_fp_ftz))
@@ -621,13 +690,7 @@ static void explicitFtzIdentities(Module &m)
                 else if (op == Instruction::FSub && isNegZero(b))
                     flushes.push_back({&i, a, true});
             }
-            for (BasicBlock *s : successors(bb))
-                if (!in.count(s))
-                {
-                    in[s] = ieee;
-                    work.push_back(s);
-                }
-        }
+        });
         for (auto &[i, x, posZero] : flushes)
         {
             IRBuilder<> ib(i);
@@ -693,10 +756,7 @@ static void canonicalizeFoldedNaNs(Module &m)
             keeps.push_back(&f);
     for (Function *fn : keeps)
     {
-        std::vector<CallInst *> calls;
-        for (User *u : fn->users())
-            if (auto *ci = dyn_cast<CallInst>(u))
-                calls.push_back(ci);
+        std::vector<CallInst *> calls = callsTo(fn);
         for (CallInst *ci : calls)
         {
             auto *bits = cast<ConstantInt>(ci->getArgOperand(0));
@@ -804,10 +864,7 @@ static void resolveLocalStack(Module &m)
     {
         if (!ph)
             continue;
-        std::vector<CallInst *> calls;
-        for (User *u : ph->users())
-            if (auto *ci = dyn_cast<CallInst>(u))
-                calls.push_back(ci);
+        std::vector<CallInst *> calls = callsTo(ph);
         for (CallInst *ci : calls)
         {
             Function *f = ci->getFunction();
@@ -879,7 +936,6 @@ static void resolveGenericWindows(Module &m)
         {
             Value *src = asc->getPointerOperand();
             bool sh = asc->getSrcAddressSpace() == amd::Shared;
-            Value *base = sh ? shBase : loBase;
             IRBuilder<> b(asc);
             // a shared address is its 32-bit offset; a local one its distance from the function's first escaping
             // private object (biased to the window's middle): private addresses need not fit 32 bits (the Linux
@@ -982,10 +1038,7 @@ static void resolveIsSpacep(Module &m)
     for (GlobalVariable &gv : m.globals())
         if (gv.getAddressSpace() == amd::Constant && !gv.isDeclaration() && g_ptxVars.count(gv.getName().str()))
             hasConst = true;
-    std::vector<CallInst *> calls;
-    for (User *u : f->users())
-        if (auto *ci = dyn_cast<CallInst>(u))
-            calls.push_back(ci);
+    std::vector<CallInst *> calls = callsTo(f);
     for (CallInst *ci : calls)
     {
         Value *p = ci->getArgOperand(0);
@@ -1037,8 +1090,6 @@ static void resolveIsSpacep(Module &m)
         bool r = kind == 5 ? space == 1 : kind == 0 ? space == 0 || space == 4 : (uint64_t)space == kind;
         Value *arg = ci->getArgOperand(0);
         bool unknown = space == 0 && !isa<GlobalValue>(p) && !isa<Argument>(p);
-        if (space == 3)
-            r = kind == 3;
         if (unknown && hasConst && (kind == 0 || kind == 3))
         {
             // an address of unknown origin: the module's .const variables are a range of the device-globals buffer
@@ -1058,7 +1109,7 @@ static void resolveIsSpacep(Module &m)
             ci->eraseFromParent();
             continue;
         }
-        if (space == 0 && !isa<GlobalValue>(p) && !isa<Argument>(p) && g_windowed.count(ci->getFunction()) && kind <= 2)
+        if (unknown && g_windowed.count(ci->getFunction()) && kind <= 2)
         {
             // an address of unknown origin in a function with generic windows: test the windows
             IRBuilder<> b(ci);
@@ -1280,12 +1331,7 @@ private:
         } guard(depth);
         if (Value *x = identityAnd(v))
             return baseAddressSpace(x, visiting);
-        if (Value *x = addressZExt(v))
-        {
-            unsigned a = baseAddressSpace(x, visiting);
-            return a == amd::Shared || a == amd::Private || a == ~1u ? a : ~0u;
-        }
-        if (Value *x = addressTrunc(v))
+        if (Value *x = addressResize(v))
         {
             unsigned a = baseAddressSpace(x, visiting);
             return a == amd::Shared || a == amd::Private || a == ~1u ? a : ~0u;
@@ -1342,26 +1388,17 @@ private:
         return ~0u;
     }
 
-    // `zext i32 x`: threadgroup and thread addresses are 32-bit (PTX's .shared / .local addresses, `mov.u32 %r,
-    // sdata`), widened for a 64-bit inttoptr; on every address in the window the widening is the identity (the
-    // checks of the caller keep it to those address spaces)
-    static Value *addressZExt(Value *v)
+    // Threadgroup and thread addresses are 32-bit, so on them these resizes are the identity (the checks of the
+    // callers keep it to those address spaces): `zext i32 x` (PTX's .shared / .local addresses, `mov.u32 %r,
+    // sdata`, widened for a 64-bit inttoptr) and `trunc i64 x to i32` (ptrtoint of a computed pointer, as the
+    // per-CTA copies of resolveCluster give, kept in a 32-bit register). Returns x.
+    static Value *addressResize(Value *v)
     {
-        auto *z = dyn_cast<ZExtInst>(v);
-        if (!z || !z->getSrcTy()->isIntegerTy(32))
-            return nullptr;
-        return z->getOperand(0);
-    }
-
-    // `trunc i64 x to i32`: a threadgroup or thread address taken as a 64-bit integer (ptrtoint of a computed
-    // pointer, as the per-CTA copies of resolveCluster give) and kept in a 32-bit register; the truncation is the
-    // identity on those addresses (the checks of the caller keep it to those address spaces)
-    static Value *addressTrunc(Value *v)
-    {
-        auto *t = dyn_cast<TruncInst>(v);
-        if (!t || !t->getDestTy()->isIntegerTy(32) || !t->getSrcTy()->isIntegerTy(64))
-            return nullptr;
-        return t->getOperand(0);
+        if (auto *z = dyn_cast<ZExtInst>(v); z && z->getSrcTy()->isIntegerTy(32))
+            return z->getOperand(0);
+        if (auto *t = dyn_cast<TruncInst>(v); t && t->getDestTy()->isIntegerTy(32) && t->getSrcTy()->isIntegerTy(64))
+            return t->getOperand(0);
+        return nullptr;
     }
 
     // `x & C` that keeps every bit x can have (a 32-bit pointer zero-extended, known alignment): x
@@ -1419,14 +1456,7 @@ private:
         {
             result = recover(x);
         }
-        else if (Value *x = addressZExt(v))
-        {
-            SmallPtrSet<Value *, 16> visiting;
-            unsigned as = baseAddressSpace(v, visiting);
-            if (as == amd::Shared || as == amd::Private)
-                result = recover(x);
-        }
-        else if (Value *x = addressTrunc(v))
+        else if (Value *x = addressResize(v))
         {
             SmallPtrSet<Value *, 16> visiting;
             unsigned as = baseAddressSpace(v, visiting);
@@ -1568,7 +1598,7 @@ static void spillShared(Module &m)
     {
         if (gv.getAddressSpace() != amd::Shared || gv.use_empty())
             continue;
-        if (auto *at = dyn_cast<ArrayType>(gv.getValueType()); at && at->getNumElements() == 0)
+        if (isUnsized(gv))
         {
             dyn.push_back(&gv);
             continue;
@@ -1856,6 +1886,19 @@ const char *atomicSpace(unsigned as)
 
 unsigned atomicScope(unsigned as) { return as == air::Threadgroup ? SCOPE_THREADGROUP : SCOPE_DEVICE; }
 
+// air.atomic.<space>.<op>.<type of valTy>(ptr, args..., relaxed order x `orders`, scope, volatile)
+Value *callAtomic(IRBuilder<> &b, StringRef op, Type *valTy, Type *ret, Value *ptr, ArrayRef<Value *> args,
+                  unsigned orders = 1)
+{
+    unsigned as = ptr->getType()->getPointerAddressSpace();
+    SmallVector<Value *, 8> a{ptr};
+    a.append(args.begin(), args.end());
+    a.append(orders, b.getInt32(MEMORY_ORDER_RELAXED));
+    a.push_back(b.getInt32(atomicScope(as)));
+    a.push_back(b.getTrue());
+    return callAir(b, ("air.atomic." + Twine(atomicSpace(as)) + "." + op + "." + airTypeSuffix(valTy)).str(), ret, a);
+}
+
 // CAS-based emulation of an atomic read-modify-write that AIR has no intrinsic for
 Value *emitCasLoop(IRBuilder<> &b, Value *ptr, Type *valTy, function_ref<Value *(IRBuilder<> &, Value *)> op);
 
@@ -1863,19 +1906,10 @@ Value *emitCmpXchgStrong(IRBuilder<> &b, Value *ptr, Value *cmp, Value *desired,
 {
     if (cmp->getType()->isIntegerTy(8) || cmp->getType()->isIntegerTy(16))
     {
-        // no 8 / 16-bit compare-exchange: a 32-bit one on the containing word
-        Type *t = cmp->getType();
-        Value *off = b.CreateAnd(b.CreatePtrToInt(ptr, b.getInt64Ty()), 3);
-        Value *base = b.CreateGEP(b.getInt8Ty(), ptr, b.CreateNeg(off));
-        Value *shift = b.CreateTrunc(b.CreateShl(off, 3), b.getInt32Ty());
-        Value *mask = b.CreateShl(b.getInt32((1u << t->getIntegerBitWidth()) - 1), shift);
-        Value *old32 = emitCasLoop(b, base, b.getInt32Ty(), [&](IRBuilder<> &lb, Value *old) -> Value * {
-            Value *cur = lb.CreateTrunc(lb.CreateLShr(old, shift), t);
-            Value *upd = lb.CreateOr(lb.CreateAnd(old, lb.CreateNot(mask)),
-                                     lb.CreateShl(lb.CreateZExt(desired, lb.getInt32Ty()), shift));
-            return lb.CreateSelect(lb.CreateICmpEQ(cur, cmp), upd, old);
+        // no 8 / 16-bit compare-exchange: a CAS loop on the containing word that stores desired where it finds cmp
+        Value *observed = emitCasLoop(b, ptr, cmp->getType(), [&](IRBuilder<> &lb, Value *cur) -> Value * {
+            return lb.CreateSelect(lb.CreateICmpEQ(cur, cmp), desired, cur);
         });
-        Value *observed = b.CreateTrunc(b.CreateLShr(old32, shift), t);
         if (successOut)
             *successOut = b.CreateICmpEQ(observed, cmp);
         return observed;
@@ -1888,14 +1922,10 @@ Value *emitCmpXchgStrong(IRBuilder<> &b, Value *ptr, Value *cmp, Value *desired,
     // one call is the strong compare-exchange.
     Function *f = b.GetInsertBlock()->getParent();
     Type *t = cmp->getType();
-    unsigned as = ptr->getType()->getPointerAddressSpace();
     IRBuilder<> entryB(&*f->getEntryBlock().getFirstInsertionPt());
     AllocaInst *expected = entryB.CreateAlloca(t, nullptr, "cmpxchg.expected");
     b.CreateStore(cmp, expected);
-    std::string name = std::string("air.atomic.") + atomicSpace(as) + ".cmpxchg.weak." + airTypeSuffix(t);
-    Value *observed = callAir(b, name, t,
-                              {ptr, expected, desired, b.getInt32(MEMORY_ORDER_RELAXED), b.getInt32(MEMORY_ORDER_RELAXED),
-                               b.getInt32(atomicScope(as)), b.getTrue()});
+    Value *observed = callAtomic(b, "cmpxchg.weak", t, t, ptr, {expected, desired}, 2);
     if (successOut)
         *successOut = b.CreateICmpEQ(observed, cmp);
     return observed;
@@ -1920,9 +1950,7 @@ Value *emitCasLoop(IRBuilder<> &b, Value *ptr, Type *valTy, function_ref<Value *
         });
         return b.CreateBitCast(b.CreateTrunc(b.CreateLShr(old32, shift), intTy), valTy);
     }
-    unsigned as = ptr->getType()->getPointerAddressSpace();
-    Value *initial = callAir(b, std::string("air.atomic.") + atomicSpace(as) + ".load." + airTypeSuffix(intTy), intTy,
-                             {ptr, b.getInt32(MEMORY_ORDER_RELAXED), b.getInt32(atomicScope(as)), b.getTrue()});
+    Value *initial = callAtomic(b, "load", intTy, intTy, ptr, {});
     BasicBlock *pre = b.GetInsertBlock();
     BasicBlock *rest = pre->splitBasicBlock(b.GetInsertPoint(), "atomic.end");
     pre->getTerminator()->eraseFromParent();
@@ -1952,7 +1980,6 @@ Value *emitCasLoop(IRBuilder<> &b, Value *ptr, Type *valTy, function_ref<Value *
     old->addIncoming(observed, loopEnd);
     b.CreateCondBr(success, done, loop);
     b.SetInsertPoint(done, done->begin());
-    (void)rest;
     return b.CreateBitCast(old, valTy);
 }
 
@@ -2009,7 +2036,43 @@ static void ieeeF32Compare(FCmpInst *fc)
     fc->replaceAllUsesWith(r);
     fc->eraseFromParent();
 }
-static Value *flushF32(IRBuilder<> &b, Value *x);
+// min / max m of a and c with signed zeros ordered (-0 < +0): equal operands, which only +0 / -0 tell apart in
+// their bits, are combined explicitly: min ORs the bits (-0 wins), max ANDs them (+0 wins)
+static Value *zeroAwareMinMax(IRBuilder<> &b, bool isMax, Value *a, Value *c, Value *m)
+{
+    Type *t = a->getType();
+    Type *it = t->getWithNewType(IntegerType::get(t->getContext(), t->getScalarSizeInBits()));
+    Value *ai = b.CreateBitCast(a, it), *ci = b.CreateBitCast(c, it);
+    Value *bits = isMax ? b.CreateAnd(ai, ci) : b.CreateOr(ai, ci);
+    return b.CreateSelect(b.CreateFCmpOEQ(a, c), b.CreateBitCast(bits, t), m);
+}
+
+// The new value of an integer atomicrmw (or Xchg) applied to `old`, as a compare-exchange loop computes it;
+// nullptr for the floating point operations
+static Value *applyIntRMW(IRBuilder<> &b, AtomicRMWInst::BinOp op, Value *old, Value *v)
+{
+    Type *t = old->getType();
+    switch (op)
+    {
+    case AtomicRMWInst::Xchg: return v;
+    case AtomicRMWInst::Add: return b.CreateAdd(old, v);
+    case AtomicRMWInst::Sub: return b.CreateSub(old, v);
+    case AtomicRMWInst::And: return b.CreateAnd(old, v);
+    case AtomicRMWInst::Nand: return b.CreateNot(b.CreateAnd(old, v));
+    case AtomicRMWInst::Or: return b.CreateOr(old, v);
+    case AtomicRMWInst::Xor: return b.CreateXor(old, v);
+    case AtomicRMWInst::Max: return b.CreateSelect(b.CreateICmpSGT(old, v), old, v);
+    case AtomicRMWInst::Min: return b.CreateSelect(b.CreateICmpSLT(old, v), old, v);
+    case AtomicRMWInst::UMax: return b.CreateSelect(b.CreateICmpUGT(old, v), old, v);
+    case AtomicRMWInst::UMin: return b.CreateSelect(b.CreateICmpULT(old, v), old, v);
+    case AtomicRMWInst::UIncWrap:
+        return b.CreateSelect(b.CreateICmpUGE(old, v), ConstantInt::get(t, 0), b.CreateAdd(old, ConstantInt::get(t, 1)));
+    case AtomicRMWInst::UDecWrap:
+        return b.CreateSelect(b.CreateOr(b.CreateICmpEQ(old, ConstantInt::get(t, 0)), b.CreateICmpUGT(old, v)), v,
+                              b.CreateSub(old, ConstantInt::get(t, 1)));
+    default: return nullptr;
+    }
+}
 
 void lowerAtomicRMW(AtomicRMWInst *rmw)
 {
@@ -2018,61 +2081,15 @@ void lowerAtomicRMW(AtomicRMWInst *rmw)
     Value *val = rmw->getValOperand();
     Type *t = val->getType();
     unsigned as = rmw->getPointerAddressSpace();
-    std::string prefix = std::string("air.atomic.") + atomicSpace(as) + ".";
-    std::string op;
-    std::string sign;
-    switch (rmw->getOperation())
-    {
-    case AtomicRMWInst::Xchg:
-        op = "xchg";
-        break;
-    case AtomicRMWInst::Add:
-        op = "add";
-        sign = "u.";
-        break;
-    case AtomicRMWInst::Sub:
-        op = "sub";
-        sign = "u.";
-        break;
-    case AtomicRMWInst::And:
-        op = "and";
-        sign = "u.";
-        break;
-    case AtomicRMWInst::Or:
-        op = "or";
-        sign = "u.";
-        break;
-    case AtomicRMWInst::Xor:
-        op = "xor";
-        sign = "u.";
-        break;
-    case AtomicRMWInst::Max:
-        op = "max";
-        sign = "s.";
-        break;
-    case AtomicRMWInst::Min:
-        op = "min";
-        sign = "s.";
-        break;
-    case AtomicRMWInst::UMax:
-        op = "max";
-        sign = "u.";
-        break;
-    case AtomicRMWInst::UMin:
-        op = "min";
-        sign = "u.";
-        break;
-    case AtomicRMWInst::FAdd:
-        op = "add";
-        break;
-    case AtomicRMWInst::FSub:
-        op = "sub";
-        break;
-    default:
-        break;
-    }
+    // AIR's native read-modify-writes (with the signedness of the integer ones)
+    static const std::map<AtomicRMWInst::BinOp, StringRef> airOps = {
+        {AtomicRMWInst::Xchg, "xchg"}, {AtomicRMWInst::Add, "add.u"},  {AtomicRMWInst::Sub, "sub.u"},
+        {AtomicRMWInst::And, "and.u"}, {AtomicRMWInst::Or, "or.u"},    {AtomicRMWInst::Xor, "xor.u"},
+        {AtomicRMWInst::Max, "max.s"}, {AtomicRMWInst::Min, "min.s"},  {AtomicRMWInst::UMax, "max.u"},
+        {AtomicRMWInst::UMin, "min.u"}, {AtomicRMWInst::FAdd, "add"}, {AtomicRMWInst::FSub, "sub"}};
+    auto op = airOps.find(rmw->getOperation());
     Value *result = nullptr;
-    bool native = !op.empty() && (t->isIntegerTy(32) || t->isIntegerTy(64) || t->isFloatTy());
+    bool native = op != airOps.end() && (t->isIntegerTy(32) || t->isIntegerTy(64) || t->isFloatTy());
     // the hardware's float atomic add flushes subnormals; PTX's atom / red .shared.add.f32 keeps them (only the
     // .global form without .noftz flushes): a compare-exchange loop with an IEEE add
     bool keepDenormals = t->isFloatTy() && as == air::Threadgroup &&
@@ -2086,28 +2103,18 @@ void lowerAtomicRMW(AtomicRMWInst *rmw)
                      (rmw->getOperation() == AtomicRMWInst::FAdd || rmw->getOperation() == AtomicRMWInst::FSub);
     if (flushLoop)
         native = false;
-    if (native && t->isFloatTy() && rmw->getOperation() == AtomicRMWInst::Xchg)
-        native = true;
     if (native)
     {
-        std::string name = prefix + op + "." + sign + airTypeSuffix(t);
-        result = callAir(b, name, t, {ptr, val, b.getInt32(MEMORY_ORDER_RELAXED), b.getInt32(atomicScope(as)), b.getTrue()});
+        result = callAtomic(b, op->second, t, t, ptr, {val});
     }
     else
     {
         auto opcode = rmw->getOperation();
         result = emitCasLoop(b, ptr, t, [&](IRBuilder<> &lb, Value *old) -> Value * {
+            if (Value *nv = applyIntRMW(lb, opcode, old, val))
+                return nv;
             switch (opcode)
             {
-            case AtomicRMWInst::Nand:
-                return lb.CreateNot(lb.CreateAnd(old, val));
-            case AtomicRMWInst::UIncWrap:
-                return lb.CreateSelect(lb.CreateICmpUGE(old, val), ConstantInt::get(t, 0),
-                                       lb.CreateAdd(old, ConstantInt::get(t, 1)));
-            case AtomicRMWInst::UDecWrap:
-                return lb.CreateSelect(
-                    lb.CreateOr(lb.CreateICmpEQ(old, ConstantInt::get(t, 0)), lb.CreateICmpUGT(old, val)), val,
-                    lb.CreateSub(old, ConstantInt::get(t, 1)));
             case AtomicRMWInst::FMax:
             case AtomicRMWInst::FMin:
             {
@@ -2134,10 +2141,7 @@ void lowerAtomicRMW(AtomicRMWInst *rmw)
                         if (auto *mi = dyn_cast<Instruction>(m))
                             mi->setMetadata("agx.keep-denormals", MDNode::get(mi->getContext(), {}));
                 }
-                Type *it = t->getWithNewType(IntegerType::get(t->getContext(), st->getScalarSizeInBits()));
-                Value *ai = lb.CreateBitCast(old, it), *bi = lb.CreateBitCast(val, it);
-                Value *bits = isMax ? lb.CreateAnd(ai, bi) : lb.CreateOr(ai, bi);
-                return lb.CreateSelect(lb.CreateFCmpOEQ(old, val), lb.CreateBitCast(bits, t), m);
+                return zeroAwareMinMax(lb, isMax, old, val, m);
             }
             case AtomicRMWInst::FAdd:
             case AtomicRMWInst::FSub:
@@ -2154,10 +2158,7 @@ void lowerAtomicRMW(AtomicRMWInst *rmw)
                         ri->setMetadata("agx.keep-denormals", MDNode::get(ri->getContext(), {}));
                     return lb.CreateFPTrunc(r, t);
                 }
-                auto ftz = [&](Value *x) -> Value * {
-                    Value *tiny = lb.CreateFCmpOLT(lb.CreateUnaryIntrinsic(Intrinsic::fabs, x), ConstantFP::get(t, 0x1p-126));
-                    return lb.CreateSelect(tiny, lb.CreateBinaryIntrinsic(Intrinsic::copysign, ConstantFP::get(t, 0.0), x), x);
-                };
+                auto ftz = [&](Value *x) { return flushSubnormal(lb, x); };
                 Value *a = flushLoop ? ftz(old) : old, *v = flushLoop ? ftz(val) : val;
                 Value *r = opcode == AtomicRMWInst::FAdd ? lb.CreateFAdd(a, v) : lb.CreateFSub(a, v);
                 if (flushLoop)
@@ -2167,26 +2168,6 @@ void lowerAtomicRMW(AtomicRMWInst *rmw)
                         ri->setMetadata("agx.keep-denormals", MDNode::get(ri->getContext(), {}));
                 return r;
             }
-            case AtomicRMWInst::Add:
-                return lb.CreateAdd(old, val);
-            case AtomicRMWInst::Sub:
-                return lb.CreateSub(old, val);
-            case AtomicRMWInst::And:
-                return lb.CreateAnd(old, val);
-            case AtomicRMWInst::Or:
-                return lb.CreateOr(old, val);
-            case AtomicRMWInst::Xor:
-                return lb.CreateXor(old, val);
-            case AtomicRMWInst::Xchg:
-                return val;
-            case AtomicRMWInst::Max:
-                return lb.CreateSelect(lb.CreateICmpSGT(old, val), old, val);
-            case AtomicRMWInst::Min:
-                return lb.CreateSelect(lb.CreateICmpSLT(old, val), old, val);
-            case AtomicRMWInst::UMax:
-                return lb.CreateSelect(lb.CreateICmpUGT(old, val), old, val);
-            case AtomicRMWInst::UMin:
-                return lb.CreateSelect(lb.CreateICmpULT(old, val), old, val);
             default:
                 fail("unsupported atomicrmw operation");
             }
@@ -2227,9 +2208,7 @@ void lowerAtomicLoadStore(Instruction *i)
             return;
         }
         Type *it = t->isFloatTy() ? b.getInt32Ty() : t;
-        Value *v = callAir(b, std::string("air.atomic.") + atomicSpace(as) + ".load." + airTypeSuffix(it), it,
-                           {ld->getPointerOperand(), b.getInt32(MEMORY_ORDER_RELAXED), b.getInt32(atomicScope(as)),
-                            b.getTrue()});
+        Value *v = callAtomic(b, "load", it, it, ld->getPointerOperand(), {});
         if (it != t)
             v = b.CreateBitCast(v, t);
         ld->replaceAllUsesWith(v);
@@ -2246,15 +2225,11 @@ void lowerAtomicLoadStore(Instruction *i)
         }
         if (v->getType()->isFloatTy())
             v = b.CreateBitCast(v, b.getInt32Ty());
-        callAir(b, std::string("air.atomic.") + atomicSpace(as) + ".store." + airTypeSuffix(v->getType()),
-                b.getVoidTy(),
-                {st->getPointerOperand(), v, b.getInt32(MEMORY_ORDER_RELAXED), b.getInt32(atomicScope(as)), b.getTrue()});
+        callAtomic(b, "store", v->getType(), b.getVoidTy(), st->getPointerOperand(), {v});
         st->eraseFromParent();
     }
 }
 
-// Metal path: the module's binary32 denormal mode (!air.compile_options), see metalDenormalModes
-static bool g_metal_denorms_enable = false;
 
 // Maps an LLVM / AMDGPU intrinsic call onto AIR. Returns true when handled.
 bool lowerIntrinsic(CallInst *ci)
@@ -2303,7 +2278,6 @@ bool lowerIntrinsic(CallInst *ci)
     case Intrinsic::experimental_noalias_scope_decl:
     case Intrinsic::sideeffect:
     case Intrinsic::donothing:
-        return replace(nullptr);
     case Intrinsic::trap: // its unreachable is a return (Phase 4)
         return replace(nullptr);
     case Intrinsic::expect:
@@ -2327,11 +2301,7 @@ bool lowerIntrinsic(CallInst *ci)
         bool isMax = id == Intrinsic::maximum;
         Value *a = arg(0), *c = arg(1);
         Value *m = callAir(b, (std::string(isMax ? "air.fmax." : "air.fmin.") + airTypeSuffix(rt)), rt, {a, c});
-        Type *it = rt->getWithNewType(IntegerType::get(rt->getContext(), rt->getScalarSizeInBits()));
-        Value *ai = b.CreateBitCast(a, it), *ci2 = b.CreateBitCast(c, it);
-        Value *bits = isMax ? b.CreateAnd(ai, ci2) : b.CreateOr(ai, ci2);
-        Value *eq = b.CreateFCmpOEQ(a, c);
-        m = b.CreateSelect(eq, b.CreateBitCast(bits, rt), m);
+        m = zeroAwareMinMax(b, isMax, a, c, m);
         Value *nan = b.CreateFCmpUNO(a, c);
         m = b.CreateSelect(nan, b.CreateFAdd(a, c), m);
         return replace(m);
@@ -2368,11 +2338,11 @@ bool lowerIntrinsic(CallInst *ci)
     case Intrinsic::pow:
         return airMath("pow", 2);
     case Intrinsic::ctpop:
-        return replace(callAir(b, "air.popcount." + airTypeSuffix(rt), rt, {arg(0)}));
+        return airMath("popcount", 1);
     case Intrinsic::ctlz:
-        return replace(callAir(b, "air.clz." + airTypeSuffix(rt), rt, {arg(0)}));
+        return airMath("clz", 1);
     case Intrinsic::cttz:
-        return replace(callAir(b, "air.ctz." + airTypeSuffix(rt), rt, {arg(0)}));
+        return airMath("ctz", 1);
     case Intrinsic::bitreverse:
         return replace(callAir(b, "air.reverse_bits." + airTypeSuffix(rt), rt, {arg(0)}));
     case Intrinsic::smin:
@@ -2506,97 +2476,53 @@ bool lowerIntrinsic(CallInst *ci)
                 return true;
             }
         }
-        Value *res = nullptr;
         switch (cfp->getIntrinsicID())
         {
-        case Intrinsic::experimental_constrained_fadd:
-            res = b.CreateFAdd(arg(0), arg(1));
-            break;
-        case Intrinsic::experimental_constrained_fsub:
-            res = b.CreateFSub(arg(0), arg(1));
-            break;
-        case Intrinsic::experimental_constrained_fmul:
-            res = b.CreateFMul(arg(0), arg(1));
-            break;
-        case Intrinsic::experimental_constrained_fdiv:
-            res = b.CreateFDiv(arg(0), arg(1));
-            break;
-        case Intrinsic::experimental_constrained_frem:
-            res = b.CreateFRem(arg(0), arg(1));
-            break;
+        case Intrinsic::experimental_constrained_fadd: return replace(b.CreateFAdd(arg(0), arg(1)));
+        case Intrinsic::experimental_constrained_fsub: return replace(b.CreateFSub(arg(0), arg(1)));
+        case Intrinsic::experimental_constrained_fmul: return replace(b.CreateFMul(arg(0), arg(1)));
+        case Intrinsic::experimental_constrained_fdiv: return replace(b.CreateFDiv(arg(0), arg(1)));
+        case Intrinsic::experimental_constrained_frem: return replace(b.CreateFRem(arg(0), arg(1)));
         case Intrinsic::experimental_constrained_fma:
-        case Intrinsic::experimental_constrained_fmuladd:
-            res = callAir(b, "air.fma." + airTypeSuffix(rt), rt, {arg(0), arg(1), arg(2)});
-            break;
-        case Intrinsic::experimental_constrained_sqrt:
-            res = callAir(b, "air.sqrt." + airTypeSuffix(rt), rt, {arg(0)});
-            break;
-        case Intrinsic::experimental_constrained_fptosi:
-            res = b.CreateFPToSI(arg(0), rt);
-            break;
-        case Intrinsic::experimental_constrained_fptoui:
-            res = b.CreateFPToUI(arg(0), rt);
-            break;
-        case Intrinsic::experimental_constrained_sitofp:
-            res = b.CreateSIToFP(arg(0), rt);
-            break;
-        case Intrinsic::experimental_constrained_uitofp:
-            res = b.CreateUIToFP(arg(0), rt);
-            break;
-        case Intrinsic::experimental_constrained_fptrunc:
-            res = b.CreateFPTrunc(arg(0), rt);
-            break;
-        case Intrinsic::experimental_constrained_fpext:
-            res = b.CreateFPExt(arg(0), rt);
-            break;
+        case Intrinsic::experimental_constrained_fmuladd: return airMath("fma", 3);
+        case Intrinsic::experimental_constrained_sqrt: return airMath("sqrt", 1);
+        case Intrinsic::experimental_constrained_fptosi: return replace(b.CreateFPToSI(arg(0), rt));
+        case Intrinsic::experimental_constrained_fptoui: return replace(b.CreateFPToUI(arg(0), rt));
+        case Intrinsic::experimental_constrained_sitofp: return replace(b.CreateSIToFP(arg(0), rt));
+        case Intrinsic::experimental_constrained_uitofp: return replace(b.CreateUIToFP(arg(0), rt));
+        case Intrinsic::experimental_constrained_fptrunc: return replace(b.CreateFPTrunc(arg(0), rt));
+        case Intrinsic::experimental_constrained_fpext: return replace(b.CreateFPExt(arg(0), rt));
         case Intrinsic::experimental_constrained_fcmp:
         case Intrinsic::experimental_constrained_fcmps:
-            res = b.CreateFCmp(cast<ConstrainedFPCmpIntrinsic>(cfp)->getPredicate(), arg(0), arg(1));
-            break;
+            return replace(b.CreateFCmp(cast<ConstrainedFPCmpIntrinsic>(cfp)->getPredicate(), arg(0), arg(1)));
         case Intrinsic::experimental_constrained_rint:
         case Intrinsic::experimental_constrained_nearbyint:
-        case Intrinsic::experimental_constrained_roundeven:
-            res = callAir(b, "air.rint." + airTypeSuffix(rt), rt, {arg(0)});
-            break;
-        case Intrinsic::experimental_constrained_floor:
-            res = callAir(b, "air.floor." + airTypeSuffix(rt), rt, {arg(0)});
-            break;
-        case Intrinsic::experimental_constrained_ceil:
-            res = callAir(b, "air.ceil." + airTypeSuffix(rt), rt, {arg(0)});
-            break;
-        case Intrinsic::experimental_constrained_trunc:
-            res = callAir(b, "air.trunc." + airTypeSuffix(rt), rt, {arg(0)});
-            break;
+        case Intrinsic::experimental_constrained_roundeven: return airMath("rint", 1);
+        case Intrinsic::experimental_constrained_floor: return airMath("floor", 1);
+        case Intrinsic::experimental_constrained_ceil: return airMath("ceil", 1);
+        case Intrinsic::experimental_constrained_trunc: return airMath("trunc", 1);
         case Intrinsic::experimental_constrained_minnum:
-        case Intrinsic::experimental_constrained_minimum:
-            res = callAir(b, "air.fmin." + airTypeSuffix(rt), rt, {arg(0), arg(1)});
-            break;
+        case Intrinsic::experimental_constrained_minimum: return airMath("fmin", 2);
         case Intrinsic::experimental_constrained_maxnum:
-        case Intrinsic::experimental_constrained_maximum:
-            res = callAir(b, "air.fmax." + airTypeSuffix(rt), rt, {arg(0), arg(1)});
-            break;
-        default:
-            fail("unsupported constrained FP intrinsic: " + name);
+        case Intrinsic::experimental_constrained_maximum: return airMath("fmax", 2);
+        default: fail("unsupported constrained FP intrinsic: " + name);
         }
-        return replace(res);
     }
 
     if (name.starts_with("llvm.amdgcn."))
     {
         StringRef rest = name.drop_front(strlen("llvm.amdgcn."));
-        if (rest.consume_front("constrained."))
-        {
-        }
+        rest.consume_front("constrained.");
         if (rest.starts_with("rsq"))
-            return replace(callAir(b, "air.rsqrt." + airTypeSuffix(rt), rt, {arg(0)}));
+            return airMath("rsqrt", 1);
         if (rest.starts_with("sqrt"))
-            return replace(callAir(b, "air.sqrt." + airTypeSuffix(rt), rt, {arg(0)}));
+            return airMath("sqrt", 1);
         if (rest.starts_with("rcp"))
             return replace(b.CreateFDiv(ConstantFP::get(rt, 1.0), arg(0)));
         if (rest.starts_with("exp2"))
-            return replace(callAir(b, "air.exp2." + airTypeSuffix(rt), rt, {arg(0)}));
+            return airMath("exp2", 1);
         if (rest.starts_with("log"))
-            return replace(callAir(b, "air.log2." + airTypeSuffix(rt), rt, {arg(0)}));
+            return airMath("log2", 1);
         if (rest == "wave.barrier")
         {
             callAir(b, "air.simdgroup.barrier", b.getVoidTy(), {b.getInt32(3), b.getInt32(4)});
@@ -2644,15 +2570,11 @@ bool lowerIntrinsic(CallInst *ci)
     if (name.starts_with("llvm.minimumnum.") || name.starts_with("llvm.maximumnum."))
     {
         // PTX min / max (PTX ISA 9.7.3.11-12, 9.7.4.7-8): a NaN operand is ignored, and "+0.0 > -0.0". AIR's
-        // fmin / fmax ignore NaNs but may return either zero, so equal operands (only +0 / -0 differ in their bits)
-        // are combined explicitly: min ORs the bits (-0 wins), max ANDs them (+0 wins).
+        // fmin / fmax ignore NaNs but may return either zero.
         bool isMax = name.starts_with("llvm.maximumnum.");
         Value *a = arg(0), *c = arg(1);
         Value *m = callAir(b, (std::string(isMax ? "air.fmax." : "air.fmin.") + airTypeSuffix(rt)), rt, {a, c});
-        Type *it = rt->getWithNewType(IntegerType::get(rt->getContext(), rt->getScalarSizeInBits()));
-        Value *ai = b.CreateBitCast(a, it), *ci = b.CreateBitCast(c, it);
-        Value *bits = isMax ? b.CreateAnd(ai, ci) : b.CreateOr(ai, ci);
-        return replace(b.CreateSelect(b.CreateFCmpOEQ(a, c), b.CreateBitCast(bits, rt), m));
+        return replace(zeroAwareMinMax(b, isMax, a, c, m));
     }
     // lifetime markers of a newer clang (one pointer operand) that LLVM 18 does not recognize
     if (name.starts_with("llvm.lifetime."))
@@ -2665,16 +2587,6 @@ bool lowerIntrinsic(CallInst *ci)
 // ---------------------------------------------------------------------------
 // Kernel wrappers
 // ---------------------------------------------------------------------------
-enum Builtin
-{
-    TidInTg,
-    TgInGrid,
-    TgSize,
-    GridInTg,
-    SimdLane,
-    BuiltinCount
-};
-
 struct KernelParam
 {
     uint64_t offset;
@@ -2893,15 +2805,7 @@ DeviceGlobals collectDeviceGlobals(Module &m)
 MDString *mds(LLVMContext &c, StringRef s) { return MDString::get(c, s); }
 Metadata *mdi(LLVMContext &c, uint32_t v) { return ConstantAsMetadata::get(ConstantInt::get(Type::getInt32Ty(c), v)); }
 
-bool isDynamicSharedGlobal(const GlobalVariable &gv)
-{
-    if (gv.getAddressSpace() != air::Threadgroup)
-        return false;
-    Type *t = gv.getValueType();
-    if (auto *at = dyn_cast<ArrayType>(t))
-        return at->getNumElements() == 0;
-    return false;
-}
+bool isDynamicSharedGlobal(const GlobalVariable &gv) { return gv.getAddressSpace() == air::Threadgroup && isUnsized(gv); }
 
 // `u` uses a pointer of another address space than `p` (a .const variable moved to the device-globals buffer): use
 // `p` instead, rebuilding the address computations above the accesses in p's address space
@@ -3078,6 +2982,13 @@ static void mapThreadgroupAddresses(Module &m, Function *w, Value *dynArg)
     }
 }
 
+// The linear index x + nx * (y + ny * z) of a thread or CTA `idx` among `dims` (both <3 x i32>)
+static Value *linearIndex(IRBuilder<> &b, Value *idx, Value *dims)
+{
+    auto el = [&](Value *v, unsigned k) { return b.CreateExtractElement(v, (uint64_t)k); };
+    return b.CreateAdd(el(idx, 0), b.CreateMul(el(dims, 0), b.CreateAdd(el(idx, 1), b.CreateMul(el(dims, 1), el(idx, 2)))));
+}
+
 KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &globals)
 {
     LLVMContext &c = m.getContext();
@@ -3203,7 +3114,8 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
             info.spillBytes = bytes;
         }
     }
-    SmallVector<CallInst *, 4> perCtaCalls;
+    // (after the spills above, which become per-CTA memory too)
+    bool hasPerCta = false;
     uint64_t perCtaBytes = 0;
     for (Instruction &i : instructions(body))
         if (auto *ci = dyn_cast<CallInst>(&i))
@@ -3213,12 +3125,12 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
                 if (!n)
                     fail("__zluda_metal_percta_memory with a non-constant size in " + info.name);
                 perCtaBytes = std::max<uint64_t>(perCtaBytes, n->getZExtValue());
-                perCtaCalls.push_back(ci);
+                hasPerCta = true;
             }
     perCtaBytes = alignTo(perCtaBytes, 1024);
     info.perCtaBytes = perCtaBytes;
     // portable AIR: llvm-air2agx's hidden argument; Metal: the parameter
-    const bool perCtaArgument = !perCtaCalls.empty() && g_portable_air;
+    const bool perCtaArgument = hasPerCta && g_portable_air;
 
     Type *i32 = Type::getInt32Ty(c);
     Type *v3 = FixedVectorType::get(i32, 3);
@@ -3305,7 +3217,7 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         {
             Value *tid = w->getArg(1), *ntid = w->getArg(3);
             auto el = [&](Value *v, unsigned k) { return b.CreateExtractElement(v, (uint64_t)k); };
-            Value *flat = b.CreateAdd(el(tid, 0), b.CreateMul(el(ntid, 0), b.CreateAdd(el(tid, 1), b.CreateMul(el(ntid, 1), el(tid, 2)))));
+            Value *flat = linearIndex(b, tid, ntid);
             Value *count = b.CreateMul(el(ntid, 0), b.CreateMul(el(ntid, 1), el(ntid, 2)));
             for (const Range &rg : state)
             {
@@ -3412,10 +3324,7 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         Function *ph = m.getFunction(name);
         if (!ph)
             continue;
-        SmallVector<CallInst *, 4> calls;
-        for (User *u : ph->users())
-            if (auto *ci = dyn_cast<CallInst>(u); ci && ci->getFunction() == w)
-                calls.push_back(ci);
+        std::vector<CallInst *> calls = callsTo(ph, w);
         if (calls.empty())
             continue;
         Value *v;
@@ -3491,21 +3400,11 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         ci->replaceAllUsesWith(v);
         ci->eraseFromParent();
     }
-    if (!perCtaCalls.empty())
+    if (hasPerCta)
     {
         // CTA c = x + nx * (y + ny * z) has the bytes from c * size
-        SmallVector<CallInst *, 4> pc;
-        for (Instruction &i : instructions(w))
-            if (auto *ci = dyn_cast<CallInst>(&i))
-                if (Function *f = ci->getCalledFunction(); f && f->getName() == "__zluda_metal_percta_memory")
-                    pc.push_back(ci);
         IRBuilder<> pb(&*w->getEntryBlock().getFirstInsertionPt());
-        Value *ct = w->getArg(2), *nct = w->getArg(4);
-        Value *lin = pb.CreateAdd(pb.CreateExtractElement(ct, (uint64_t)0),
-                                  pb.CreateMul(pb.CreateExtractElement(nct, (uint64_t)0),
-                                               pb.CreateAdd(pb.CreateExtractElement(ct, 1),
-                                                            pb.CreateMul(pb.CreateExtractElement(nct, 1),
-                                                                         pb.CreateExtractElement(ct, 2)))));
+        Value *lin = linearIndex(pb, w->getArg(2), w->getArg(4));
         Value *region = perCtaArgument
                             ? pb.CreatePtrToInt(w->getArg(perCtaArg), pb.getInt64Ty())
                             : (Value *)pb.CreateLoad(pb.getInt64Ty(),
@@ -3514,7 +3413,7 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         Value *base = pb.CreateAdd(region,
                                    pb.CreateMul(pb.CreateZExt(lin, pb.getInt64Ty()), pb.getInt64(perCtaBytes)),
                                    "zluda_percta_base");
-        for (CallInst *ci : pc)
+        for (CallInst *ci : callsTo(m.getFunction("__zluda_metal_percta_memory"), w))
         {
             ci->replaceAllUsesWith(base);
             ci->eraseFromParent();
@@ -3539,10 +3438,7 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
                     break;
                 }
             }
-        SmallVector<CallInst *, 4> calls;
-        for (User *u : ph->users())
-            if (auto *ci = dyn_cast<CallInst>(u); ci && ci->getFunction() == w)
-                calls.push_back(ci);
+        std::vector<CallInst *> calls = callsTo(ph, w);
         for (CallInst *ci : calls)
         {
             auto *k = dyn_cast<ConstantInt>(ci->getArgOperand(0));
@@ -3572,12 +3468,17 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
         mapThreadgroupAddresses(m, w, dynShared ? w->getArg(6) : nullptr);
 
     // !air.kernel metadata
+    auto bufferArg = [&](unsigned idx, unsigned location, StringRef access, unsigned as, uint64_t size,
+                         uint64_t align, StringRef type, StringRef name) {
+        return MDNode::get(c, {mdi(c, idx), mds(c, "air.buffer"), mds(c, "air.location_index"), mdi(c, location),
+                               mdi(c, 1), mds(c, access), mds(c, "air.address_space"), mdi(c, as),
+                               mds(c, "air.arg_type_size"), mdi(c, (uint32_t)size), mds(c, "air.arg_type_align_size"),
+                               mdi(c, (uint32_t)align), mds(c, "air.arg_type_name"), mds(c, type),
+                               mds(c, "air.arg_name"), mds(c, name)});
+    };
     std::vector<Metadata *> argMd;
-    argMd.push_back(MDNode::get(
-        c, {mdi(c, 0), mds(c, "air.buffer"), mds(c, "air.location_index"), mdi(c, 0), mdi(c, 1), mds(c, "air.read"),
-            mds(c, "air.address_space"), mdi(c, air::Constant), mds(c, "air.arg_type_size"),
-            mdi(c, (uint32_t)std::max<uint64_t>(info.paramsSize, 1)), mds(c, "air.arg_type_align_size"), mdi(c, 1),
-            mds(c, "air.arg_type_name"), mds(c, "zluda_params_t"), mds(c, "air.arg_name"), mds(c, "zluda_params")}));
+    argMd.push_back(bufferArg(0, 0, "air.read", air::Constant, std::max<uint64_t>(info.paramsSize, 1), 1,
+                              "zluda_params_t", "zluda_params"));
     const char *builtinMd[] = {"air.thread_position_in_threadgroup", "air.threadgroup_position_in_grid",
                                "air.threads_per_threadgroup", "air.threadgroups_per_grid"};
     for (unsigned i = 0; i < 4; i++)
@@ -3588,18 +3489,10 @@ KernelInfo buildKernelWrapper(Module &m, Function *body, const DeviceGlobals &gl
     if (dynShared)
     {
         uint64_t align = std::max<uint64_t>(16, dynShared->getAlign().valueOrOne().value());
-        argMd.push_back(MDNode::get(
-            c, {mdi(c, 6), mds(c, "air.buffer"), mds(c, "air.location_index"), mdi(c, 0), mdi(c, 1),
-                mds(c, "air.read_write"), mds(c, "air.address_space"), mdi(c, air::Threadgroup),
-                mds(c, "air.arg_type_size"), mdi(c, 1), mds(c, "air.arg_type_align_size"), mdi(c, (uint32_t)align),
-                mds(c, "air.arg_type_name"), mds(c, "uchar"), mds(c, "air.arg_name"), mds(c, argNames[6])}));
+        argMd.push_back(bufferArg(6, 0, "air.read_write", air::Threadgroup, 1, align, "uchar", argNames[6]));
     }
     if (perCtaArgument)
-        argMd.push_back(MDNode::get(
-            c, {mdi(c, perCtaArg), mds(c, "air.buffer"), mds(c, "air.location_index"), mdi(c, 1), mdi(c, 1),
-                mds(c, "air.read_write"), mds(c, "air.address_space"), mdi(c, air::Device), mds(c, "air.arg_type_size"),
-                mdi(c, 4), mds(c, "air.arg_type_align_size"), mdi(c, 4), mds(c, "air.arg_type_name"), mds(c, "uint"),
-                mds(c, "air.arg_name"), mds(c, "zluda_percta")}));
+        argMd.push_back(bufferArg(perCtaArg, 1, "air.read_write", air::Device, 4, 4, "uint", "zluda_percta"));
     MDNode *kernelMd =
         MDNode::get(c, {ValueAsMetadata::get(w), MDNode::get(c, {}), MDNode::get(c, argMd)});
     m.getOrInsertNamedMetadata("air.kernel")->addOperand(kernelMd);
@@ -3727,16 +3620,11 @@ static Value *adaptValue(IRBuilder<> &b, Value *v, Type *to)
 
 static void adaptHelperCalls(Module &m)
 {
-    std::vector<CallInst *> calls;
-    for (Function &f : m)
-        for (Instruction &i : instructions(f))
-            if (auto *ci = dyn_cast<CallInst>(&i))
-                if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()))
-                    if (!callee->isDeclaration() && ci->getFunctionType() != callee->getFunctionType())
-                        calls.push_back(ci);
-    for (CallInst *ci : calls)
+    auto calls = callsWhere(m, [](CallInst *ci, Function *callee) {
+        return !callee->isDeclaration() && ci->getFunctionType() != callee->getFunctionType();
+    });
+    for (auto [ci, callee] : calls)
     {
-        auto *callee = cast<Function>(ci->getCalledOperand()->stripPointerCasts());
         FunctionType *ft = callee->getFunctionType();
         if (ft->getNumParams() != ci->arg_size())
             continue;
@@ -4211,6 +4099,35 @@ struct FRangeAnalysis
     }
 };
 
+// The constrained intrinsic of a plain floating point add, sub, mul, div, sqrt or fma (not_intrinsic for anything
+// else), and its value operands
+static Intrinsic::ID constrainedForm(Instruction &i, SmallVectorImpl<Value *> &args)
+{
+    if (auto *bo = dyn_cast<BinaryOperator>(&i))
+    {
+        args.append(bo->op_begin(), bo->op_end());
+        switch (bo->getOpcode())
+        {
+        case Instruction::FAdd: return Intrinsic::experimental_constrained_fadd;
+        case Instruction::FSub: return Intrinsic::experimental_constrained_fsub;
+        case Instruction::FMul: return Intrinsic::experimental_constrained_fmul;
+        case Instruction::FDiv: return Intrinsic::experimental_constrained_fdiv;
+        default: return Intrinsic::not_intrinsic;
+        }
+    }
+    auto *ci = dyn_cast<CallInst>(&i);
+    if (!ci || isa<ConstrainedFPIntrinsic>(ci))
+        return Intrinsic::not_intrinsic;
+    args.append(ci->arg_begin(), ci->arg_end());
+    switch (ci->getIntrinsicID())
+    {
+    case Intrinsic::sqrt: return Intrinsic::experimental_constrained_sqrt;
+    case Intrinsic::fma:
+    case Intrinsic::fmuladd: return Intrinsic::experimental_constrained_fma;
+    default: return Intrinsic::not_intrinsic;
+    }
+}
+
 static bool resolveFPModes(Function &f)
 {
     if (f.isDeclaration())
@@ -4227,43 +4144,26 @@ static bool resolveFPModes(Function &f)
         entry.ieee32 = a.getValueAsString().starts_with("ieee");
     if (Attribute a = f.getFnAttribute("denormal-fp-math"); a.isValid())
         entry.ieee16 = a.getValueAsString().starts_with("ieee") || a.getValueAsString().starts_with("dynamic");
-    std::map<BasicBlock *, FPMode> in;
-    std::vector<BasicBlock *> work{&f.getEntryBlock()};
-    in[&f.getEntryBlock()] = entry;
     MDNode *keep = MDNode::get(c, {});
-    std::set<BasicBlock *> done;
     std::vector<std::pair<Instruction *, Value *>> pendingErase;
     FRangeAnalysis ranges(f);
     static const bool noRange = getenv("ZLUDA_AGX_NO_FRANGE") != nullptr; // (every IEEE operation tagged)
-    while (!work.empty())
-    {
-        BasicBlock *bb = work.back();
-        work.pop_back();
-        if (!done.insert(bb).second)
-            continue;
-        FPMode m = in[bb];
+    forwardModes(f, entry, [&](BasicBlock *bb, FPMode &m) {
         for (Instruction &i : *bb)
         {
             if (auto *ci = dyn_cast<CallInst>(&i))
             {
-                Function *callee = ci->getCalledFunction();
-                if (callee && callee->getName() == "llvm.amdgcn.s.setreg")
+                if (auto w = setReg(i))
                 {
-                    auto *hw = dyn_cast<ConstantInt>(ci->getArgOperand(0));
-                    auto *v = dyn_cast<ConstantInt>(ci->getArgOperand(1));
-                    if (hw && v)
+                    if (w->hw == MODE_ROUND)
                     {
-                        uint64_t val = v->getZExtValue();
-                        if (hw->getZExtValue() == 6145) // rounding field
-                        {
-                            m.r32 = val & 3;
-                            m.r16 = (val >> 2) & 3;
-                        }
-                        else if (hw->getZExtValue() == 6401) // denormal field
-                        {
-                            m.ieee32 = (val & 3) != 0;
-                            m.ieee16 = ((val >> 2) & 3) != 0;
-                        }
+                        m.r32 = w->value & 3;
+                        m.r16 = (w->value >> 2) & 3;
+                    }
+                    else if (w->hw == MODE_DENORM)
+                    {
+                        m.ieee32 = (w->value & 3) != 0;
+                        m.ieee16 = ((w->value >> 2) & 3) != 0;
                     }
                     continue;
                 }
@@ -4292,69 +4192,28 @@ static bool resolveFPModes(Function &f)
                 !i.hasMetadata("agx.keep-denormals"))
                 i.setMetadata("zluda.ftz", MDNode::get(c, {}));
             i.setMetadata("zluda.flush.ok", nullptr);
-            // plain operations in a directed-rounding region (the helper library's) round in it too
-            if (auto *bo = dyn_cast<BinaryOperator>(&i))
-            {
-                Type *t = bo->getType()->getScalarType();
-                int r = t->isFloatTy() ? m.r32 : m.r16;
-                Intrinsic::ID cid = Intrinsic::not_intrinsic;
-                switch (bo->getOpcode())
-                {
-                case Instruction::FAdd: cid = Intrinsic::experimental_constrained_fadd; break;
-                case Instruction::FSub: cid = Intrinsic::experimental_constrained_fsub; break;
-                case Instruction::FMul: cid = Intrinsic::experimental_constrained_fmul; break;
-                case Instruction::FDiv: cid = Intrinsic::experimental_constrained_fdiv; break;
-                default: break;
-                }
-                if (r != 0 && cid != Intrinsic::not_intrinsic && t->isFloatingPointTy() && !bo->getType()->isVectorTy())
-                {
-                    IRBuilder<> b(bo);
-                    Function *cf = Intrinsic::getDeclaration(f.getParent(), cid, {bo->getType()});
-                    Value *nv = b.CreateCall(cf, {bo->getOperand(0), bo->getOperand(1),
-                                                  MetadataAsValue::get(c, MDString::get(c, roundingName(r))),
-                                                  MetadataAsValue::get(c, MDString::get(c, "fpexcept.ignore"))});
-                    if (MDNode *md = bo->getMetadata("agx.keep-denormals"))
-                        cast<Instruction>(nv)->setMetadata("agx.keep-denormals", md);
-                    if (MDNode *md = bo->getMetadata("zluda.ftz"))
-                        cast<Instruction>(nv)->setMetadata("zluda.ftz", md);
-                    pendingErase.push_back({bo, nv});
-                }
-            }
-            // and so do square roots and fused multiply-adds, which ZLUDA emits as the plain intrinsics where the
+            // plain operations in a directed-rounding region (the helper library's) round in it too, and so do
+            // square roots and fused multiply-adds, which ZLUDA emits as the plain intrinsics where the
             // instruction's rounding is the region's (sqrt.rz.f64 in a kernel whose mode is rz was rounded to
             // nearest)
-            if (auto *ci = dyn_cast<CallInst>(&i); ci && !isa<ConstrainedFPIntrinsic>(ci))
+            SmallVector<Value *, 5> args;
+            Intrinsic::ID cid = constrainedForm(i, args);
+            Type *t = i.getType()->getScalarType();
+            int r = t->isFloatTy() ? m.r32 : m.r16;
+            if (r != 0 && cid != Intrinsic::not_intrinsic && t->isFloatingPointTy() && !i.getType()->isVectorTy())
             {
-                Intrinsic::ID id = ci->getIntrinsicID(), cid = Intrinsic::not_intrinsic;
-                if (id == Intrinsic::sqrt)
-                    cid = Intrinsic::experimental_constrained_sqrt;
-                else if (id == Intrinsic::fma || id == Intrinsic::fmuladd)
-                    cid = Intrinsic::experimental_constrained_fma;
-                Type *t = ci->getType()->getScalarType();
-                int r = t->isFloatTy() ? m.r32 : m.r16;
-                if (r != 0 && cid != Intrinsic::not_intrinsic && t->isFloatingPointTy() && !ci->getType()->isVectorTy())
-                {
-                    IRBuilder<> b(ci);
-                    Function *cf = Intrinsic::getDeclaration(f.getParent(), cid, {ci->getType()});
-                    SmallVector<Value *, 5> args(ci->args());
-                    args.push_back(MetadataAsValue::get(c, MDString::get(c, roundingName(r))));
-                    args.push_back(MetadataAsValue::get(c, MDString::get(c, "fpexcept.ignore")));
-                    Value *nv = b.CreateCall(cf, args);
-                    if (MDNode *md = ci->getMetadata("agx.keep-denormals"))
-                        cast<Instruction>(nv)->setMetadata("agx.keep-denormals", md);
-                    if (MDNode *md = ci->getMetadata("zluda.ftz"))
-                        cast<Instruction>(nv)->setMetadata("zluda.ftz", md);
-                    pendingErase.push_back({ci, nv});
-                }
+                IRBuilder<> b(&i);
+                Function *cf = Intrinsic::getDeclaration(f.getParent(), cid, {i.getType()});
+                args.push_back(MetadataAsValue::get(c, MDString::get(c, roundingName(r))));
+                args.push_back(MetadataAsValue::get(c, MDString::get(c, "fpexcept.ignore")));
+                auto *nv = b.CreateCall(cf, args);
+                for (const char *md : {"agx.keep-denormals", "zluda.ftz"})
+                    if (MDNode *n = i.getMetadata(md))
+                        nv->setMetadata(md, n);
+                pendingErase.push_back({&i, nv});
             }
         }
-        for (BasicBlock *s : successors(bb))
-            if (!in.count(s))
-            {
-                in[s] = m;
-                work.push_back(s);
-            }
-    }
+    });
     for (auto &[old, nv] : pendingErase)
     {
         old->replaceAllUsesWith(nv);
@@ -4442,14 +4301,10 @@ static void fastFPHelpers(Module &m)
     // calls, approximated below like the others
     if (Function *one = m.getFunction("__zluda_ptx_impl_fsincos_f32"))
     {
-        std::vector<CallInst *> pairs;
-        for (Function &f : m)
-            for (Instruction &i : instructions(f))
-                if (auto *ci = dyn_cast<CallInst>(&i))
-                    if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()))
-                        if (callee->getName() == "__zluda_ptx_impl_fsincos2_f32" && ci->arg_size() == 2)
-                            pairs.push_back(ci);
-        for (CallInst *ci : pairs)
+        auto pairs = callsWhere(m, [](CallInst *ci, Function *callee) {
+            return callee->getName() == "__zluda_ptx_impl_fsincos2_f32" && ci->arg_size() == 2;
+        });
+        for (auto [ci, _] : pairs)
         {
             IRBuilder<> b(ci);
             Value *a = ci->getArgOperand(0), *k = ci->getArgOperand(1);
@@ -4461,16 +4316,11 @@ static void fastFPHelpers(Module &m)
             ci->eraseFromParent();
         }
     }
-    std::vector<CallInst *> calls;
-    for (Function &f : m)
-        for (Instruction &i : instructions(f))
-            if (auto *ci = dyn_cast<CallInst>(&i))
-                if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()))
-                    if (callee->getName().starts_with("__zluda_ptx_impl_"))
-                        calls.push_back(ci);
-    for (CallInst *ci : calls)
+    auto calls = callsWhere(m, [](CallInst *, Function *callee) { return callee->getName().starts_with("__zluda_ptx_impl_"); });
+    for (auto &call : calls)
     {
-        StringRef n = cast<Function>(ci->getCalledOperand()->stripPointerCasts())->getName().drop_front(strlen("__zluda_ptx_impl_"));
+        CallInst *ci = call.first;
+        StringRef n = call.second->getName().drop_front(strlen("__zluda_ptx_impl_"));
         auto ctrlAt = [&](unsigned k) -> int64_t {
             auto *k_ = k < ci->arg_size() ? dyn_cast<ConstantInt>(ci->getArgOperand(k)) : nullptr;
             return k_ ? (int64_t)k_->getZExtValue() : -1;
@@ -4548,11 +4398,7 @@ static void flushFtzRegions(Module &m)
     {
         i->setMetadata(kind, nullptr);
         IRBuilder<> b(i);
-        auto ftz = [&](Value *x) -> Value * {
-            Type *t = x->getType();
-            Value *tiny = b.CreateFCmpOLT(b.CreateUnaryIntrinsic(Intrinsic::fabs, x), ConstantFP::get(t, 0x1p-126));
-            return b.CreateSelect(tiny, b.CreateBinaryIntrinsic(Intrinsic::copysign, ConstantFP::get(t, 0.0), x), x);
-        };
+        auto ftz = [&](Value *x) { return flushSubnormal(b, x); };
         auto *ci = dyn_cast<CallInst>(i);
         unsigned n = ci ? ci->arg_size() : i->getNumOperands();
         for (unsigned k = 0; k < n; k++)
@@ -4699,7 +4545,7 @@ static void exposeThreadgroupGlobals(Module &m)
         {
             if (gv.getAddressSpace() != amd::Shared || !usedIn(&gv, &f))
                 continue;
-            if (auto *at = dyn_cast<ArrayType>(gv.getValueType()); at && at->getNumElements() == 0)
+            if (isUnsized(gv))
                 continue;
             if (!sink)
                 sink = b.CreateAlloca(b.getInt32Ty(), amd::Private, nullptr, "zluda_tg_expose");
@@ -4708,38 +4554,49 @@ static void exposeThreadgroupGlobals(Module &m)
     }
 }
 
+// The calls of the functions declared with this prefix (the helper operations of zluda_ptx_metal_impl.cpp)
+static std::vector<CallInst *> helperCalls(Module &m, StringRef prefix)
+{
+    std::vector<CallInst *> calls;
+    for (Function &f : m)
+        if (f.isDeclaration() && f.getName().starts_with(prefix))
+            for (CallInst *ci : callsTo(&f))
+                calls.push_back(ci);
+    return calls;
+}
+
+// A helper's binary32 operation (fadd, fsub, fmul, fdiv, sqrt, fma: `op` is its name after the prefix) as the
+// plain LLVM operation; nullptr for another name
+static Value *plainF32Op(IRBuilder<> &b, StringRef op, CallInst *ci)
+{
+    auto x = [&](unsigned i) { return ci->getArgOperand(i); };
+    if (op == "fadd_f32")
+        return b.CreateFAdd(x(0), x(1));
+    if (op == "fsub_f32")
+        return b.CreateFSub(x(0), x(1));
+    if (op == "fmul_f32")
+        return b.CreateFMul(x(0), x(1));
+    if (op == "fdiv_f32")
+        return b.CreateFDiv(x(0), x(1));
+    if (op == "sqrt_f32")
+        return b.CreateUnaryIntrinsic(Intrinsic::sqrt, x(0));
+    if (op == "fma_f32")
+        return b.CreateIntrinsic(Intrinsic::fma, {x(0)->getType()}, {x(0), x(1), x(2)});
+    return nullptr;
+}
+
 // Helpers that need IEEE binary32 operations whatever the kernel's denormal mode call
 // __zluda_ieee_{fadd,fsub,fmul,fdiv,sqrt,fma}_f32 (declared in zluda_ptx_metal_impl.cpp): the LLVM
 // operation, tagged !agx.keep-denormals for llvm-air2agx (subnormals kept, correctly rounded).
 static void lowerIEEEHelperCalls(Module &m)
 {
-    LLVMContext &c = m.getContext();
-    MDNode *keep = MDNode::get(c, {});
-    std::vector<CallInst *> calls;
-    for (Function &f : m)
-        if (f.isDeclaration() && f.getName().starts_with("__zluda_ieee_"))
-            for (User *u : f.users())
-                if (auto *ci = dyn_cast<CallInst>(u))
-                    calls.push_back(ci);
-    for (CallInst *ci : calls)
+    MDNode *keep = MDNode::get(m.getContext(), {});
+    for (CallInst *ci : helperCalls(m, "__zluda_ieee_"))
     {
         StringRef n = ci->getCalledFunction()->getName().drop_front(strlen("__zluda_ieee_"));
         IRBuilder<> b(ci);
-        Value *a0 = ci->getArgOperand(0);
-        Value *r = nullptr;
-        if (n == "fadd_f32")
-            r = b.CreateFAdd(a0, ci->getArgOperand(1));
-        else if (n == "fsub_f32")
-            r = b.CreateFSub(a0, ci->getArgOperand(1));
-        else if (n == "fmul_f32")
-            r = b.CreateFMul(a0, ci->getArgOperand(1));
-        else if (n == "fdiv_f32")
-            r = b.CreateFDiv(a0, ci->getArgOperand(1));
-        else if (n == "sqrt_f32")
-            r = b.CreateUnaryIntrinsic(Intrinsic::sqrt, a0);
-        else if (n == "fma_f32")
-            r = b.CreateIntrinsic(Intrinsic::fma, {a0->getType()}, {a0, ci->getArgOperand(1), ci->getArgOperand(2)});
-        else
+        Value *r = plainF32Op(b, n, ci);
+        if (!r)
             fail("unknown IEEE helper operation " + n.str());
         if (auto *ri = dyn_cast<Instruction>(r))
         {
@@ -4764,40 +4621,33 @@ static const bool g_nd_recip = [] {
     const char *v = getenv("ZLUDA_ND_RECIP");
     return !v || strcmp(v, "0") != 0;
 }();
+
+// 1 / d with d and 1 / d never subnormal: y0 = rcp(d) (an afn division: agx-lower-air's llvm.agx.rcp), then the
+// Newton step y = y0 + y0 (1 - d y0). The backend's correctly rounded division takes the same step on d's mantissa
+// scaled to [2, 4) and scales the result back; rcp's result scales exactly with its operand's exponent (both normal),
+// so the two agree. Returns (y0, y).
+static std::pair<Value *, Value *> ndRecip(IRBuilder<> &b, Value *d)
+{
+    Type *f = d->getType();
+    Value *y0 = b.CreateFDiv(ConstantFP::get(f, 1.0), d);
+    if (auto *yi = dyn_cast<Instruction>(y0))
+        yi->setHasApproxFunc(true);
+    Value *e = b.CreateIntrinsic(Intrinsic::fma, {f}, {b.CreateFNeg(d), y0, ConstantFP::get(f, 1.0)});
+    return {y0, b.CreateIntrinsic(Intrinsic::fma, {f}, {e, y0, y0})};
+}
+
 static void lowerNoDenormalHelperCalls(Module &m)
 {
-    std::vector<CallInst *> calls;
-    for (Function &f : m)
-        if (f.isDeclaration() && f.getName().starts_with("__zluda_nd_"))
-            for (User *u : f.users())
-                if (auto *ci = dyn_cast<CallInst>(u))
-                    calls.push_back(ci);
-    for (CallInst *ci : calls)
+    for (CallInst *ci : helperCalls(m, "__zluda_nd_"))
     {
         StringRef n = ci->getCalledFunction()->getName().drop_front(strlen("__zluda_nd_"));
         IRBuilder<> b(ci);
         Value *a0 = ci->getArgOperand(0);
         Value *r = nullptr;
-        if (n == "fadd_f32")
-            r = b.CreateFAdd(a0, ci->getArgOperand(1));
-        else if (n == "fsub_f32")
-            r = b.CreateFSub(a0, ci->getArgOperand(1));
-        else if (n == "fmul_f32")
-            r = b.CreateFMul(a0, ci->getArgOperand(1));
-        else if (n == "fdiv_f32" && g_nd_recip && isa<ConstantFP>(a0) && cast<ConstantFP>(a0)->isExactlyValue(1.0))
+        if (n == "fdiv_f32" && g_nd_recip && isa<ConstantFP>(a0) && cast<ConstantFP>(a0)->isExactlyValue(1.0))
         {
-            // 1 / d with d and 1 / d never subnormal: y0 = rcp(d) (an afn division: agx-lower-air's llvm.agx.rcp),
-            // then the Newton step y = y0 + y0 (1 - d y0). The backend's correctly rounded division takes the same
-            // step on d's mantissa scaled to [2, 4) and scales the result back; rcp's result scales exactly with its
-            // operand's exponent (both normal), so the two agree. For d = +-0 or +-inf the step is a NaN (0 * inf)
-            // and y0 is the quotient; a NaN d gives a NaN either way.
-            Value *d = ci->getArgOperand(1);
-            Type *f = a0->getType();
-            Value *y0 = b.CreateFDiv(ConstantFP::get(f, 1.0), d);
-            if (auto *yi = dyn_cast<Instruction>(y0))
-                yi->setHasApproxFunc(true);
-            Value *e = b.CreateIntrinsic(Intrinsic::fma, {f}, {b.CreateFNeg(d), y0, ConstantFP::get(f, 1.0)});
-            Value *y = b.CreateIntrinsic(Intrinsic::fma, {f}, {e, y0, y0});
+            // for d = +-0 or +-inf the step is a NaN (0 * inf) and y0 is the quotient; a NaN d gives a NaN either way
+            auto [y0, y] = ndRecip(b, ci->getArgOperand(1));
             r = b.CreateSelect(b.CreateFCmpUNO(y, y), y0, y);
         }
         else if (n == "fdivq_f32" && g_nd_recip)
@@ -4808,24 +4658,14 @@ static void lowerNoDenormalHelperCalls(Module &m)
             // quotient back; here every intermediate, the remainder (about 2^-24 |a|) included, is a normal float,
             // so the steps scale exactly and the two agree, without the scaling, zero, infinity and NaN cases.
             Value *d = ci->getArgOperand(1);
-            Type *f = a0->getType();
-            Value *nd = b.CreateFNeg(d);
-            Value *y0 = b.CreateFDiv(ConstantFP::get(f, 1.0), d);
-            if (auto *yi = dyn_cast<Instruction>(y0))
-                yi->setHasApproxFunc(true);
-            Value *e = b.CreateIntrinsic(Intrinsic::fma, {f}, {nd, y0, ConstantFP::get(f, 1.0)});
-            Value *y = b.CreateIntrinsic(Intrinsic::fma, {f}, {e, y0, y0});
+            Value *y = ndRecip(b, d).second;
             Value *q0 = b.CreateFMul(a0, y);
-            Value *rr = b.CreateIntrinsic(Intrinsic::fma, {f}, {nd, q0, a0});
-            r = b.CreateIntrinsic(Intrinsic::fma, {f}, {rr, y, q0});
+            Value *rr = b.CreateIntrinsic(Intrinsic::fma, {a0->getType()}, {b.CreateFNeg(d), q0, a0});
+            r = b.CreateIntrinsic(Intrinsic::fma, {a0->getType()}, {rr, y, q0});
         }
-        else if (n == "fdiv_f32" || n == "fdivq_f32")
-            r = b.CreateFDiv(a0, ci->getArgOperand(1));
-        else if (n == "fma_f32")
-            r = b.CreateIntrinsic(Intrinsic::fma, {a0->getType()}, {a0, ci->getArgOperand(1), ci->getArgOperand(2)});
-        else if (n == "sqrt_f32")
-            r = b.CreateUnaryIntrinsic(Intrinsic::sqrt, a0);
         else
+            r = plainF32Op(b, n == "fdivq_f32" ? "fdiv_f32" : n, ci);
+        if (!r)
             fail("unknown no-denormal helper operation " + n.str());
         ci->replaceAllUsesWith(r);
         ci->eraseFromParent();
@@ -4905,28 +4745,15 @@ static void metalDenormalModes(Module &m)
         if (Attribute a = f.getFnAttribute("denormal-fp-math-f32"); a.isValid())
             entry = !a.getValueAsString().starts_with("preserve-sign") &&
                     !a.getValueAsString().starts_with("positive-zero");
-        std::map<BasicBlock *, bool> in;
-        std::vector<BasicBlock *> work{&f.getEntryBlock()};
-        in[&f.getEntryBlock()] = entry;
-        std::set<BasicBlock *> done;
-        while (!work.empty())
-        {
-            BasicBlock *bb = work.back();
-            work.pop_back();
-            if (!done.insert(bb).second)
-                continue;
-            bool ieee = in[bb];
+        forwardModes(f, entry, [&](BasicBlock *bb, bool &ieee) {
             for (Instruction &i : *bb)
             {
-                if (auto *ci = dyn_cast<CallInst>(&i))
-                    if (Function *callee = ci->getCalledFunction(); callee && callee->getName() == "llvm.amdgcn.s.setreg")
-                    {
-                        auto *hw = dyn_cast<ConstantInt>(ci->getArgOperand(0));
-                        auto *v = dyn_cast<ConstantInt>(ci->getArgOperand(1));
-                        if (hw && v && hw->getZExtValue() == 6401) // denormal field
-                            ieee = (v->getZExtValue() & 3) != 0;
-                        continue;
-                    }
+                if (auto w = setReg(i))
+                {
+                    if (w->hw == MODE_DENORM)
+                        ieee = (w->value & 3) != 0;
+                    continue;
+                }
                 if (isBF16Arith(i))
                 {
                     all.ieee = true;
@@ -4939,15 +4766,8 @@ static void metalDenormalModes(Module &m)
                 else
                     all.ftz.push_back(&i);
             }
-            for (BasicBlock *s : successors(bb))
-                if (!in.count(s))
-                {
-                    in[s] = ieee;
-                    work.push_back(s);
-                }
-        }
+        });
     }
-    g_metal_denorms_enable = all.ieee;
     if (!all.ieee)
         return; // every binary32 operation flushes: the module's denorms_disable does it
     for (Instruction *i : all.ftz)
@@ -5329,17 +5149,8 @@ static void eliminateRecursion(Module &m)
 // then returns (agx-codegen-prepare: an unreachable after llvm.trap returns), as on the formal model's fault.
 static void faultReporting(Module &m)
 {
-    std::vector<CallInst *> traps, asserts;
-    for (Function &f : m)
-        for (Instruction &i : instructions(f))
-            if (auto *ci = dyn_cast<CallInst>(&i))
-                if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()))
-                {
-                    if (callee->getIntrinsicID() == Intrinsic::trap)
-                        traps.push_back(ci);
-                    else if (callee->getName() == "__zluda_ptx_impl___assertfail")
-                        asserts.push_back(ci);
-                }
+    auto traps = callsWhere(m, [](CallInst *, Function *callee) { return callee->getIntrinsicID() == Intrinsic::trap; });
+    auto asserts = callsWhere(m, [](CallInst *, Function *callee) { return callee->getName() == "__zluda_ptx_impl___assertfail"; });
     if (traps.empty() && asserts.empty())
         return;
     LLVMContext &c = m.getContext();
@@ -5356,12 +5167,12 @@ static void faultReporting(Module &m)
             return b.CreatePtrToInt(v, i64);
         return b.CreateZExtOrTrunc(v, i64);
     };
-    for (CallInst *ci : traps)
+    for (auto [ci, _] : traps)
     {
         IRBuilder<> b(ci);
         flag(b, 1);
     }
-    for (CallInst *ci : asserts)
+    for (auto [ci, _] : asserts)
     {
         IRBuilder<> b(ci);
         // the first assert's arguments: the flag word's previous value tells whether another was first
@@ -5425,10 +5236,7 @@ static void lowerThreadExit(Module &m)
     Function *marker = m.getFunction("__zluda_ptx_exit");
     if (!marker)
         return;
-    std::vector<CallInst *> calls;
-    for (User *u : marker->users())
-        if (auto *ci = dyn_cast<CallInst>(u))
-            calls.push_back(ci);
+    std::vector<CallInst *> calls = callsTo(marker);
     for (CallInst *ci : calls)
     {
         Function *f = ci->getFunction();
@@ -5611,30 +5419,14 @@ static void lowerWideAtomics(Module &m)
                 Value *v = rmw->getValOperand();
                 switch (rmw->getOperation())
                 {
-                case AtomicRMWInst::Xchg: nv = v; break;
-                case AtomicRMWInst::Add: nv = b.CreateAdd(old, v); break;
-                case AtomicRMWInst::Sub: nv = b.CreateSub(old, v); break;
-                case AtomicRMWInst::And: nv = b.CreateAnd(old, v); break;
-                case AtomicRMWInst::Nand: nv = b.CreateNot(b.CreateAnd(old, v)); break;
-                case AtomicRMWInst::Or: nv = b.CreateOr(old, v); break;
-                case AtomicRMWInst::Xor: nv = b.CreateXor(old, v); break;
-                case AtomicRMWInst::Max: nv = b.CreateSelect(b.CreateICmpSGT(old, v), old, v); break;
-                case AtomicRMWInst::Min: nv = b.CreateSelect(b.CreateICmpSLT(old, v), old, v); break;
-                case AtomicRMWInst::UMax: nv = b.CreateSelect(b.CreateICmpUGT(old, v), old, v); break;
-                case AtomicRMWInst::UMin: nv = b.CreateSelect(b.CreateICmpULT(old, v), old, v); break;
                 case AtomicRMWInst::FAdd: nv = b.CreateFAdd(old, v); break;
                 case AtomicRMWInst::FSub: nv = b.CreateFSub(old, v); break;
                 case AtomicRMWInst::FMax: nv = b.CreateMaxNum(old, v); break;
                 case AtomicRMWInst::FMin: nv = b.CreateMinNum(old, v); break;
-                case AtomicRMWInst::UIncWrap:
-                    nv = b.CreateSelect(b.CreateICmpUGE(old, v), ConstantInt::get(vt, 0), b.CreateAdd(old, ConstantInt::get(vt, 1)));
-                    break;
-                case AtomicRMWInst::UDecWrap:
-                    nv = b.CreateSelect(b.CreateOr(b.CreateICmpEQ(old, ConstantInt::get(vt, 0)), b.CreateICmpUGT(old, v)), v,
-                                        b.CreateSub(old, ConstantInt::get(vt, 1)));
-                    break;
                 default:
-                    fail("unsupported 64-bit atomicrmw operation");
+                    nv = applyIntRMW(b, rmw->getOperation(), old, v);
+                    if (!nv)
+                        fail("unsupported 64-bit atomicrmw operation");
                 }
             }
             else if (auto *cx = dyn_cast<AtomicCmpXchgInst>(i))
@@ -5761,36 +5553,14 @@ struct SF64Modes
     }
     explicit SF64Modes(Function &f)
     {
-        std::map<BasicBlock *, std::pair<int, int>> in;
-        std::vector<BasicBlock *> work{&f.getEntryBlock()};
-        in[&f.getEntryBlock()] = {0, 0};
-        std::set<BasicBlock *> done;
-        while (!work.empty())
-        {
-            BasicBlock *bb = work.back();
-            work.pop_back();
-            if (!done.insert(bb).second)
-                continue;
-            auto mode = in[bb];
+        forwardModes(f, std::pair<int, int>{0, 0}, [&](BasicBlock *bb, std::pair<int, int> &mode) {
             for (Instruction &i : *bb)
             {
-                if (auto *ci = dyn_cast<CallInst>(&i))
-                    if (Function *callee = ci->getCalledFunction(); callee && callee->getName() == "llvm.amdgcn.s.setreg")
-                    {
-                        auto *hw = dyn_cast<ConstantInt>(ci->getArgOperand(0));
-                        auto *v = dyn_cast<ConstantInt>(ci->getArgOperand(1));
-                        if (hw && v && hw->getZExtValue() == 6145)
-                            mode = {fromAmd(v->getZExtValue() >> 2), fromAmd(v->getZExtValue())};
-                    }
+                if (auto w = setReg(i); w && w->hw == MODE_ROUND)
+                    mode = {fromAmd(w->value >> 2), fromAmd(w->value)};
                 at[&i] = mode;
             }
-            for (BasicBlock *s : successors(bb))
-                if (!in.count(s))
-                {
-                    in[s] = mode;
-                    work.push_back(s);
-                }
-        }
+        });
     }
     int f64(const Instruction *i) const { auto it = at.find(i); return it == at.end() ? 0 : it->second.first; }
     int f32(const Instruction *i) const { auto it = at.find(i); return it == at.end() ? 0 : it->second.second; }
@@ -5907,7 +5677,7 @@ static void softF64Function(Function &f)
 {
     Module &m = *f.getParent();
     LLVMContext &c = m.getContext();
-    Type *dbl = Type::getDoubleTy(c), *i64 = Type::getInt64Ty(c), *i32 = Type::getInt32Ty(c);
+    Type *i64 = Type::getInt64Ty(c);
     sf64Atomics(f);
     SF64Modes modes(f);
     auto helper = [&](const char *n) {
@@ -5917,10 +5687,7 @@ static void softF64Function(Function &f)
     std::vector<std::pair<PHINode *, PHINode *>> phis;
     std::vector<Instruction *> old;
     auto bad = [&](Value *v) {
-        std::string s;
-        raw_string_ostream os(s);
-        v->print(os);
-        fail("kernel " + f.getName() + " uses a binary64 operation the Metal path does not emulate: " + os.str());
+        fail("kernel " + f.getName() + " uses a binary64 operation the Metal path does not emulate: " + toString(v));
     };
     std::function<Value *(Value *)> I = [&](Value *v) -> Value * {
         if (auto it = nv.find(v); it != nv.end())
@@ -6145,7 +5912,6 @@ static void softF64Function(Function &f)
                 if (!callee || !callee->isIntrinsic())
                     bad(i);
                 Intrinsic::ID id = callee->getIntrinsicID();
-                unsigned n = ci->arg_size();
                 auto A = [&](unsigned k) { return typeHasDouble(ci->getArgOperand(k)->getType()) ? I(ci->getArgOperand(k)) : ci->getArgOperand(k); };
                 Type *rt = ci->getType();
                 Type *it = sf64Retype(rt);
@@ -6270,7 +6036,6 @@ static void softF64Function(Function &f)
                 case Intrinsic::canonicalize: r = A(0); break; // (no subnormal flushing in binary64)
                 default: bad(i);
                 }
-                (void)n;
             }
             else
                 bad(i);
@@ -6291,8 +6056,6 @@ static void softF64Function(Function &f)
             i->replaceAllUsesWith(PoisonValue::get(i->getType()));
     for (auto it = old.rbegin(); it != old.rend(); ++it)
         (*it)->eraseFromParent();
-    (void)dbl;
-    (void)i32;
 }
 
 // the helpers stay only where a kernel calls them (internal: the cleanup removes the rest)
@@ -6457,7 +6220,7 @@ static bool mayVary(Instruction *i, unsigned op)
 {
     if (isa<BinaryOperator>(i) || isa<ICmpInst>(i) || isa<SelectInst>(i) || isa<CastInst>(i))
         return true;
-    if (auto *gep = dyn_cast<GetElementPtrInst>(i))
+    if (isa<GetElementPtrInst>(i))
         return op == 1;
     if (auto *cb = dyn_cast<CallBase>(i))
     {
@@ -6730,18 +6493,17 @@ static bool runBlock(BasicBlock &bb, Weights &w, unsigned minWeight, unsigned mi
             callee = cb->getCalledOperand();
         sg[i] = hash_combine(v[i]->getOpcode(), v[i]->getType(), callee, v[i]->getNumOperands());
     }
-    auto sig = [&](unsigned i) { return sg[i]; };
     const unsigned maxP = 1024;
     for (unsigned s = 0; s + 6 <= n; s++)
     {
         if (!wt[s])
             continue;
-        auto s0 = sig(s);
+        uint64_t s0 = sg[s];
         Match best;
         uint64_t bestSave = 0;
         for (unsigned p = 2; p <= maxP && s + 2 * p <= n; p++)
         {
-            if (sig(s + p) != s0)
+            if (sg[s + p] != s0)
                 continue;
             // copies with equal signatures
             unsigned f = 1;
@@ -6749,7 +6511,7 @@ static bool runBlock(BasicBlock &bb, Weights &w, unsigned minWeight, unsigned mi
             {
                 bool ok = true;
                 for (unsigned i = 0; i < p && ok; i++)
-                    ok = sig(s + f * p + i) == sig(s + i);
+                    ok = sg[s + f * p + i] == sg[s + i];
                 if (!ok)
                     break;
                 f++;
@@ -6852,45 +6614,16 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
 {
     // __zluda_no_f64() (zluda_ptx_metal_impl.cpp): Metal has no binary64, the AGX path emulates it. A constant before
     // inlining, so the helpers' binary64 branches are removed on the Metal path.
-    if (Function *nf = m.getFunction("__zluda_no_f64"))
-    {
-        // (the AIR writer's route and the Linux shim keep doubles too: g_keep_f64)
-        Constant *v = ConstantInt::get(nf->getReturnType(), (g_portable_air || g_keep_f64) ? 0 : 1);
-        for (User *u : make_early_inc_range(nf->users()))
-            if (auto *ci = dyn_cast<CallInst>(u))
-            {
-                ci->replaceAllUsesWith(v);
-                ci->eraseFromParent();
-            }
-    }
+    // (the AIR writer's route and the Linux shim keep doubles too: g_keep_f64)
+    foldCalls(m, "__zluda_no_f64", !(g_portable_air || g_keep_f64));
     // __zluda_simd_concurrent(): SIMD groups run concurrently on the Metal path (the AGX model runs them in turn)
-    if (Function *sc = m.getFunction("__zluda_simd_concurrent"))
-    {
-        Constant *v = ConstantInt::get(sc->getReturnType(), g_portable_air ? 0 : 1);
-        for (User *u : make_early_inc_range(sc->users()))
-            if (auto *ci = dyn_cast<CallInst>(u))
-            {
-                ci->replaceAllUsesWith(v);
-                ci->eraseFromParent();
-            }
-    }
+    foldCalls(m, "__zluda_simd_concurrent", !g_portable_air);
     // __zluda_bar_arrive(): whether a kernel of the module arrives at a barrier without waiting (bar.arrive)
-    if (Function *ba = m.getFunction("__zluda_bar_arrive"))
-    {
-        Function *arrive = m.getFunction("__zluda_ptx_impl_nbar_arrive");
-        bool used = false;
-        if (arrive)
-            for (User *u : arrive->users())
-                if (auto *ci = dyn_cast<CallInst>(u))
-                    used |= !ci->getFunction()->getName().starts_with("__zluda_ptx_impl_");
-        Constant *v = ConstantInt::get(ba->getReturnType(), used ? 1 : 0);
-        for (User *u : make_early_inc_range(ba->users()))
-            if (auto *ci = dyn_cast<CallInst>(u))
-            {
-                ci->replaceAllUsesWith(v);
-                ci->eraseFromParent();
-            }
-    }
+    bool arrives = false;
+    if (Function *arrive = m.getFunction("__zluda_ptx_impl_nbar_arrive"))
+        for (CallInst *ci : callsTo(arrive))
+            arrives |= !ci->getFunction()->getName().starts_with("__zluda_ptx_impl_");
+    foldCalls(m, "__zluda_bar_arrive", arrives);
     lowerIEEEHelperCalls(m);
     // a PTX body that falls off its end returns
     for (Function &f : m)
@@ -6939,7 +6672,7 @@ void lowerModuleToAir(Module &m, std::vector<KernelInfo> &kernels, DeviceGlobals
         {
             // PTX .shared variables have no initial value (the helper library's zero
             // initializers are only C++ syntax)
-            if (auto *at = dyn_cast<ArrayType>(gv.getValueType()); at && at->getNumElements() == 0)
+            if (isUnsized(gv))
                 continue; // dynamic shared memory, bound as a kernel argument
             gv.setInitializer(UndefValue::get(gv.getValueType()));
             gv.setLinkage(GlobalValue::InternalLinkage);

@@ -369,31 +369,28 @@ impl<'a, 'input> ModuleEmitContext<'a, 'input> {
                     t: LLVMTypeRef,
                     elem_type: LLVMTypeRef,
                     elements: &mut impl Iterator<Item = LLVMValueRef>,
-                ) -> Result<LLVMValueRef, TranslateError> {
+                ) -> LLVMValueRef {
                     // packed element types (.f16x2: <2 x half>) are one value each
                     if t == elem_type {
-                        return Ok(elements.next().unwrap_or_else(|| LLVMConstNull(t)));
+                        return elements.next().unwrap_or_else(|| LLVMConstNull(t));
                     }
-                    match LLVMGetTypeKind(t) {
-                        LLVMTypeKind::LLVMArrayTypeKind => {
-                            let et = LLVMGetElementType(t);
-                            let mut v = (0..LLVMGetArrayLength2(t))
-                                .map(|_| build(et, elem_type, elements))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            Ok(LLVMConstArray2(et, v.as_mut_ptr(), v.len() as u64))
-                        }
-                        LLVMTypeKind::LLVMVectorTypeKind => {
-                            let et = LLVMGetElementType(t);
-                            let mut v = (0..LLVMGetVectorSize(t))
-                                .map(|_| build(et, elem_type, elements))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            Ok(LLVMConstVector(v.as_mut_ptr(), v.len() as u32))
-                        }
-                        _ => Ok(elements.next().unwrap_or_else(|| LLVMConstNull(t))),
+                    let (len, is_array) = match LLVMGetTypeKind(t) {
+                        LLVMTypeKind::LLVMArrayTypeKind => (LLVMGetArrayLength2(t), true),
+                        LLVMTypeKind::LLVMVectorTypeKind => (LLVMGetVectorSize(t) as u64, false),
+                        _ => return elements.next().unwrap_or_else(|| LLVMConstNull(t)),
+                    };
+                    let et = LLVMGetElementType(t);
+                    let mut v = (0..len)
+                        .map(|_| build(et, elem_type, elements))
+                        .collect::<Vec<_>>();
+                    if is_array {
+                        LLVMConstArray2(et, v.as_mut_ptr(), len)
+                    } else {
+                        LLVMConstVector(v.as_mut_ptr(), len as u32)
                     }
                 }
                 let llvm_type = get_type(self.context, type_)?;
-                unsafe { build(llvm_type, elem_type, &mut elements)? }
+                unsafe { build(llvm_type, elem_type, &mut elements) }
             }
             ast::Type::Scalar(scalar) => {
                 let t = get_scalar_type(self.context, *scalar);
@@ -599,20 +596,15 @@ fn get_input_argument_type(
     state_space: ast::StateSpace,
 ) -> Result<LLVMTypeRef, TranslateError> {
     match state_space {
-        // pointers; helper functions (ast::Instruction::Helper) also take .global / generic ones
+        ast::StateSpace::Reg => get_type(context, v_type),
+        // pointers: kernel parameters, .shared, texture / surface references, and the .global / .const / .local /
+        // generic pointer arguments of helper functions (ast::Instruction::Helper)
         ast::StateSpace::ParamEntry
         | ast::StateSpace::Shared
         | ast::StateSpace::Global
         | ast::StateSpace::Const
+        | ast::StateSpace::Local
         | ast::StateSpace::Generic => {
-            Ok(unsafe { LLVMPointerTypeInContext(context, get_state_space(state_space)?) })
-        }
-        ast::StateSpace::Reg => get_type(context, v_type),
-        // .local pointer arguments of helper functions
-        ast::StateSpace::Local => Ok(unsafe { LLVMPointerTypeInContext(context, get_state_space(state_space)?) }),
-        ast::StateSpace::Global | ast::StateSpace::Const
-            if matches!(v_type, ast::Type::Texref | ast::Type::Surfref) =>
-        {
             Ok(unsafe { LLVMPointerTypeInContext(context, get_state_space(state_space)?) })
         }
         _ => return Err(error_unreachable()),
@@ -872,24 +864,14 @@ impl<'a> MethodEmitContext<'a> {
         {
             let src = self.resolver.value(arguments.src)?;
             let el_type = get_scalar_type(self.context, *scalar);
-            let size = scalar.size_of() as u64;
             let mut vec = unsafe { LLVMGetPoison(underlying_type) };
             for k in 0..*n as u64 {
                 unsafe {
-                    let i64t = LLVMInt64TypeInContext(self.context);
-                    let mut off = LLVMConstInt(i64t, k * size, 0);
-                    let i8t = get_scalar_type(self.context, ast::ScalarType::B8);
-                    let p = LLVMBuildInBoundsGEP2(builder, i8t, src, &mut off, 1, LLVM_UNNAMED.as_ptr());
+                    let p = self.vector_element_pointer(src, *scalar, k);
                     let el = LLVMBuildLoad2(builder, el_type, p, LLVM_UNNAMED.as_ptr());
                     apply_qualifier(el, data.qualifier)?;
-                    LLVMSetAlignment(el, size as u32);
-                    vec = LLVMBuildInsertElement(
-                        builder,
-                        vec,
-                        el,
-                        LLVMConstInt(LLVMInt32TypeInContext(self.context), k, 0),
-                        LLVM_UNNAMED.as_ptr(),
-                    );
+                    LLVMSetAlignment(el, scalar.size_of() as u32);
+                    vec = LLVMBuildInsertElement(builder, vec, el, self.const_i32(k), LLVM_UNNAMED.as_ptr());
                 }
             }
             self.resolver.register(arguments.dst, vec);
@@ -1329,10 +1311,8 @@ impl<'a> MethodEmitContext<'a> {
         data: ast::CarryDetails,
         arguments: ast::SubExtendedArgs<SpirvWord>,
     ) -> Result<(), TranslateError> {
-        // CC.CF is the borrow after sub.cc / subc.cc, which subc subtracts and addc adds (PTX
-        // ISA 9.7.1.x; ZLUDA's hardware-validated subc_cc_s32): no inversion
         self.emit_extended_arithmetic(
-            false,
+            true,
             LLVMOpcode::LLVMSub,
             "usub",
             data,
@@ -1381,23 +1361,13 @@ impl<'a> MethodEmitContext<'a> {
             (&data.typ, matches!(data.qualifier, ast::LdStQualifier::Weak))
         {
             let value = self.resolver.value(arguments.src2)?;
-            let size = scalar.size_of() as u64;
             for k in 0..*n as u64 {
                 unsafe {
-                    let i64t = LLVMInt64TypeInContext(self.context);
-                    let mut off = LLVMConstInt(i64t, k * size, 0);
-                    let i8t = get_scalar_type(self.context, ast::ScalarType::B8);
-                    let p =
-                        LLVMBuildInBoundsGEP2(self.builder, i8t, ptr, &mut off, 1, LLVM_UNNAMED.as_ptr());
-                    let el = LLVMBuildExtractElement(
-                        self.builder,
-                        value,
-                        LLVMConstInt(LLVMInt32TypeInContext(self.context), k, 0),
-                        LLVM_UNNAMED.as_ptr(),
-                    );
+                    let p = self.vector_element_pointer(ptr, *scalar, k);
+                    let el = LLVMBuildExtractElement(self.builder, value, self.const_i32(k), LLVM_UNNAMED.as_ptr());
                     let store = LLVMBuildStore(self.builder, el, p);
                     apply_qualifier(store, data.qualifier)?;
-                    LLVMSetAlignment(store, size as u32);
+                    LLVMSetAlignment(store, scalar.size_of() as u32);
                 }
             }
             return Ok(());
@@ -1892,6 +1862,12 @@ impl<'a> MethodEmitContext<'a> {
         let src1 = self.resolver.value(arguments.src1)?;
         let src2 = self.resolver.value(arguments.src2)?;
         let signed = matches!(data, ptx_parser::DivDetails::Signed(_));
+        if unsafe { defined_divisor(src2, signed) } {
+            self.resolver.with_result(arguments.dst, |dst| unsafe {
+                integer_div(self.builder, src1, src2, dst)
+            });
+            return Ok(());
+        }
         let (src2, zero) = unsafe { self.safe_divisor(src1, src2, signed) };
         let q = unsafe { integer_div(self.builder, src1, src2, LLVM_UNNAMED.as_ptr()) };
         // PTX: a quotient by zero is all ones
@@ -1900,6 +1876,18 @@ impl<'a> MethodEmitContext<'a> {
             LLVMBuildSelect(self.builder, zero, ones, q, dst)
         });
         Ok(())
+    }
+
+    /// the address of element `k` of a vector of `scalar` at `base` (the per-element accesses of a vector
+    /// ld / st with a memory order)
+    unsafe fn vector_element_pointer(&self, base: LLVMValueRef, scalar: ast::ScalarType, k: u64) -> LLVMValueRef {
+        let mut offset = LLVMConstInt(LLVMInt64TypeInContext(self.context), k * scalar.size_of() as u64, 0);
+        let i8_type = LLVMInt8TypeInContext(self.context);
+        LLVMBuildInBoundsGEP2(self.builder, i8_type, base, &mut offset, 1, LLVM_UNNAMED.as_ptr())
+    }
+
+    unsafe fn const_i32(&self, v: u64) -> LLVMValueRef {
+        LLVMConstInt(LLVMInt32TypeInContext(self.context), v, 0)
     }
 
     /// A divisor LLVM's division is defined for, as PTX's integer division needs (PTX
@@ -3135,6 +3123,12 @@ impl<'a> MethodEmitContext<'a> {
         let src1 = self.resolver.value(arguments.src1)?;
         let src2 = self.resolver.value(arguments.src2)?;
         let signed = matches!(data.kind(), ptx_parser::ScalarKind::Signed);
+        if unsafe { defined_divisor(src2, signed) } {
+            self.resolver.with_result(arguments.dst, |dst| unsafe {
+                llvm_fn(self.builder, src1, src2, dst)
+            });
+            return Ok(());
+        }
         let (src2, zero) = unsafe { self.safe_divisor(src1, src2, signed) };
         let r = unsafe { llvm_fn(self.builder, src1, src2, LLVM_UNNAMED.as_ptr()) };
         // PTX: a remainder by zero is the dividend
@@ -4846,4 +4840,12 @@ fn emit_intrinsic(
             dst,
         )
     }))
+}
+
+/// A constant divisor other than 0 (and, signed, -1): LLVM's division is defined for every dividend, so
+/// `safe_divisor`'s guards are not needed
+unsafe fn defined_divisor(src2: LLVMValueRef, signed: bool) -> bool {
+    !LLVMIsAConstantInt(src2).is_null()
+        && LLVMConstIntGetZExtValue(src2) != 0
+        && !(signed && LLVMConstIntGetSExtValue(src2) == -1)
 }

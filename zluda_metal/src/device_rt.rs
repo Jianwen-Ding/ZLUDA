@@ -12,30 +12,24 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::backend;
-use crate::cuda::{CUresult, CUDA_ERROR_INVALID_VALUE, CUDA_SUCCESS};
+use crate::cuda::{CUerror, CUresult};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
-pub const CU_LIMIT_STACK_SIZE: c_int = 0;
-pub const CU_LIMIT_PRINTF_FIFO_SIZE: c_int = 1;
-pub const CU_LIMIT_MALLOC_HEAP_SIZE: c_int = 2;
-pub const CU_LIMIT_DEV_RUNTIME_SYNC_DEPTH: c_int = 3;
-pub const CU_LIMIT_DEV_RUNTIME_PENDING_LAUNCH_COUNT: c_int = 4;
-pub const CU_LIMIT_MAX_L2_FETCH_GRANULARITY: c_int = 5;
-pub const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_int = 6;
+use crate::cuda::CUlimit;
+
 const LIMITS: usize = 7;
 /// CUDA's defaults (documented): 1 KiB of stack per thread, a 1 MiB printf FIFO, an 8 MiB heap, sync depth 2,
 /// 2048 pending launches, 64-byte L2 fetches, no persisting L2
 const DEFAULT_LIMITS: [u64; LIMITS] = [1024, 1 << 20, 8 << 20, 2, 2048, 64, 0];
-pub const CUDA_ERROR_UNSUPPORTED_LIMIT: CUresult = 215;
 
 /// devrt.inc: the heap's header (bump offset, size, the free lists) before the arena
 const HEAP_ARENA: u64 = 1280;
 /// devrt.inc: the FIFO's header
 const FIFO_HEADER: u64 = 16;
 /// the clock rate the device reports (cuDeviceGetAttribute CLOCK_RATE, kHz)
-const CLOCK_KHZ: u64 = 1_398_000;
+const CLOCK_KHZ: u64 = crate::cuda::CLOCK_KHZ as u64;
 /// the multiprocessors the device reports: a launch's instructions are spread over them for %clock64
 const SMS: u64 = crate::agx::CORES as u64;
 
@@ -111,14 +105,14 @@ fn now_ns() -> u64 {
 
 /// Before a launch: the previous launches' printf output, then the FIFO, heap and clock of the kernel's module.
 /// Returns the token [`after_launch`] takes; Err: the FIFO or heap could not be allocated.
-pub fn before_launch(b: &Bindings) -> Result<usize, String> {
+pub fn before_launch(b: &Bindings) -> Result<u64, String> {
     flush();
-    let token = crate::agx::last_stats().lock().unwrap().len();
+    let token = crate::agx::INSTRUCTIONS.load(std::sync::atomic::Ordering::Relaxed);
     with_state(|s| unsafe {
         s.grids += 1;
         if let Some(v) = b.printf {
             if s.fifo == 0 {
-                let cap = s.limits[CU_LIMIT_PRINTF_FIFO_SIZE as usize].clamp(64, u32::MAX as u64 - 64) & !7;
+                let cap = s.limits[CUlimit::CU_LIMIT_PRINTF_FIFO_SIZE.0 as usize].clamp(64, u32::MAX as u64 - 64) & !7;
                 let a = backend::alloc(FIFO_HEADER + cap)?;
                 write_u64(a, cap << 32);
                 s.fifo = a;
@@ -127,7 +121,7 @@ pub fn before_launch(b: &Bindings) -> Result<usize, String> {
         }
         if let Some(v) = b.heap {
             if s.heap == 0 {
-                let size = HEAP_ARENA + s.limits[CU_LIMIT_MALLOC_HEAP_SIZE as usize];
+                let size = HEAP_ARENA + s.limits[CUlimit::CU_LIMIT_MALLOC_HEAP_SIZE.0 as usize];
                 let a = backend::alloc(size)?;
                 write_u64(a, HEAP_ARENA);
                 write_u64(a + 8, size);
@@ -148,8 +142,8 @@ pub fn before_launch(b: &Bindings) -> Result<usize, String> {
 
 /// After a launch: the clocks move on by the launch's instructions (the functional model's count, none on the Metal
 /// backend)
-pub fn after_launch(b: &Bindings, token: usize) {
-    let instructions: u64 = crate::agx::last_stats().lock().unwrap().get(token..).map_or(0, |v| v.iter().map(|x| x.1).sum());
+pub fn after_launch(b: &Bindings, token: u64) {
+    let instructions = crate::agx::INSTRUCTIONS.load(std::sync::atomic::Ordering::Relaxed) - token;
     with_state(|s| unsafe {
         if let Some(c) = b.clock {
             let end = read_u64(c);
@@ -216,24 +210,21 @@ fn parse_spec(p: &[u8]) -> Spec {
     while matches!(at(i), b'-' | b'+' | b' ' | b'#' | b'0' | b'\'') {
         i += 1;
     }
-    if at(i) == b'*' {
-        stars += 1;
-        i += 1;
-    } else {
-        while at(i).is_ascii_digit() {
-            i += 1;
-        }
-    }
-    if at(i) == b'.' {
-        i += 1;
-        if at(i) == b'*' {
+    // a width or precision: `*` (an argument) or digits
+    let mut star_or_digits = |i: &mut usize| {
+        if at(*i) == b'*' {
             stars += 1;
-            i += 1;
+            *i += 1;
         } else {
-            while at(i).is_ascii_digit() {
-                i += 1;
+            while at(*i).is_ascii_digit() {
+                *i += 1;
             }
         }
+    };
+    star_or_digits(&mut i);
+    if at(i) == b'.' {
+        i += 1;
+        star_or_digits(&mut i);
     }
     let fwp = String::from_utf8_lossy(&p[..i.min(p.len())]).into_owned();
     let mut wide = false;
@@ -336,23 +327,23 @@ fn format_record(fmt: &[u8], slot: &dyn Fn(usize) -> u64, string: &dyn Fn(usize,
             let n = buf.len();
             let bp = buf.as_mut_ptr() as *mut c_char;
             let f = cspec.as_ptr();
+            // the '*' widths and precisions, then the value
+            macro_rules! sprint {
+                ($x:expr) => {
+                    match nstar {
+                        0 => snprintf(bp, n, f, $x),
+                        1 => snprintf(bp, n, f, star[0], $x),
+                        _ => snprintf(bp, n, f, star[0], star[1], $x),
+                    }
+                };
+            }
             let r = unsafe {
-                match (kind, nstar) {
-                    ('s', 0) => snprintf(bp, n, f, if v == u64::MAX { std::ptr::null() } else { str_bytes.as_ptr() as *const c_char }),
-                    ('s', 1) => snprintf(bp, n, f, star[0], if v == u64::MAX { std::ptr::null() } else { str_bytes.as_ptr() as *const c_char }),
-                    ('s', _) => snprintf(bp, n, f, star[0], star[1], if v == u64::MAX { std::ptr::null() } else { str_bytes.as_ptr() as *const c_char }),
-                    ('p', 0) => snprintf(bp, n, f, v as usize as *const c_void),
-                    ('p', 1) => snprintf(bp, n, f, star[0], v as usize as *const c_void),
-                    ('p', _) => snprintf(bp, n, f, star[0], star[1], v as usize as *const c_void),
-                    ('f', 0) => snprintf(bp, n, f, f64::from_bits(v)),
-                    ('f', 1) => snprintf(bp, n, f, star[0], f64::from_bits(v)),
-                    ('f', _) => snprintf(bp, n, f, star[0], star[1], f64::from_bits(v)),
-                    ('l', 0) => snprintf(bp, n, f, v as i64),
-                    ('l', 1) => snprintf(bp, n, f, star[0], v as i64),
-                    ('l', _) => snprintf(bp, n, f, star[0], star[1], v as i64),
-                    (_, 0) => snprintf(bp, n, f, v as u32 as c_int),
-                    (_, 1) => snprintf(bp, n, f, star[0], v as u32 as c_int),
-                    (_, _) => snprintf(bp, n, f, star[0], star[1], v as u32 as c_int),
+                match kind {
+                    's' => sprint!(if v == u64::MAX { std::ptr::null() } else { str_bytes.as_ptr() as *const c_char }),
+                    'p' => sprint!(v as usize as *const c_void),
+                    'f' => sprint!(f64::from_bits(v)),
+                    'l' => sprint!(v as i64),
+                    _ => sprint!(v as u32 as c_int),
                 }
             };
             if r < 0 {
@@ -419,62 +410,39 @@ unsafe fn print_fifo(fifo: u64) {
 /// FIFO; CU_LIMIT_MALLOC_HEAP_SIZE cannot change once a kernel that allocates has run in the context (the heap's
 /// blocks stay valid across launches); the stack size is recorded (ZLUDA's per-thread stack is the kernel's own:
 /// a kernel that needs more faults with CUDA_ERROR_HARDWARE_STACK_ERROR).
-pub fn set_limit(limit: c_int, value: u64) -> CUresult {
-    if !(0..LIMITS as c_int).contains(&limit) {
-        return CUDA_ERROR_UNSUPPORTED_LIMIT;
-    }
-    if limit == CU_LIMIT_PRINTF_FIFO_SIZE {
+pub fn set_limit(limit: CUlimit, value: u64) -> CUresult {
+    let i = limit_index(limit)?;
+    if limit == CUlimit::CU_LIMIT_PRINTF_FIFO_SIZE {
         flush();
     }
     with_state(|s| {
         match limit {
-            CU_LIMIT_PRINTF_FIFO_SIZE => {
+            CUlimit::CU_LIMIT_PRINTF_FIFO_SIZE => {
                 if s.fifo != 0 {
                     backend::free(s.fifo);
                     s.fifo = 0;
                 }
             }
-            CU_LIMIT_MALLOC_HEAP_SIZE if s.heap != 0 && value != s.limits[limit as usize] => {
-                return CUDA_ERROR_INVALID_VALUE;
+            CUlimit::CU_LIMIT_MALLOC_HEAP_SIZE if s.heap != 0 && value != s.limits[i] => {
+                return Err(CUerror::INVALID_VALUE);
             }
-            CU_LIMIT_MAX_L2_FETCH_GRANULARITY if value > 128 => return CUDA_ERROR_INVALID_VALUE,
+            CUlimit::CU_LIMIT_MAX_L2_FETCH_GRANULARITY if value > 128 => return Err(CUerror::INVALID_VALUE),
             _ => {}
         }
-        s.limits[limit as usize] = value;
-        CUDA_SUCCESS
+        s.limits[i] = value;
+        Ok(())
     })
 }
 
-pub fn get_limit(limit: c_int) -> Result<u64, CUresult> {
-    if !(0..LIMITS as c_int).contains(&limit) {
-        return Err(CUDA_ERROR_UNSUPPORTED_LIMIT);
-    }
-    Ok(with_state(|s| s.limits[limit as usize]))
+pub fn get_limit(limit: CUlimit) -> Result<u64, CUerror> {
+    let i = limit_index(limit)?;
+    Ok(with_state(|s| s.limits[i]))
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cuCtxSetLimit(limit: c_int, value: usize) -> CUresult {
-    if let Err(e) = crate::cuda::check_current() {
-        return e;
-    }
-    set_limit(limit, value as u64)
-}
-
-#[no_mangle]
-pub unsafe extern "system" fn cuCtxGetLimit(value: *mut usize, limit: c_int) -> CUresult {
-    if let Err(e) = crate::cuda::check_current() {
-        return e;
-    }
-    if value.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    match get_limit(limit) {
-        Ok(v) => {
-            *value = v as usize;
-            CUDA_SUCCESS
-        }
-        Err(e) => e,
-    }
+/// The limits are CUlimit 0 to 6 (stack size to persisting L2 cache size)
+fn limit_index(limit: CUlimit) -> Result<usize, CUerror> {
+    let i = limit.0 as usize;
+    if i < LIMITS { Ok(i) } else { Err(CUerror::UNSUPPORTED_LIMIT) }
 }
 
 /// The blocks a cooperative launch may have: a grid-wide barrier needs every block resident at once, and the AGX

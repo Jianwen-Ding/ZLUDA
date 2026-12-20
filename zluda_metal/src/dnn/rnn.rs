@@ -17,54 +17,52 @@
 
 use super::*;
 
-const MODE_RELU: c_int = 0;
-const MODE_TANH: c_int = 1;
-const MODE_LSTM: c_int = 2;
-const MODE_GRU: c_int = 3;
-const BIAS_SINGLE_INP: c_int = 1;
-const BIAS_DOUBLE: c_int = 2;
-const BIAS_SINGLE_REC: c_int = 3;
-const DIR_BI: c_int = 1;
-const INPUT_LINEAR: c_int = 0;
-const LAYOUT_SEQ_UNPACKED: c_int = 0;
-const LAYOUT_SEQ_PACKED: c_int = 1;
-const LAYOUT_BATCH_UNPACKED: c_int = 2;
-const FWD_TRAINING: c_int = 1;
-const WGRAD_ADD: c_int = 0;
-const CLIP_MINMAX: c_int = 1;
+const MODE_RELU: cudnnRNNMode_t = cudnnRNNMode_t::CUDNN_RNN_RELU;
+const MODE_TANH: cudnnRNNMode_t = cudnnRNNMode_t::CUDNN_RNN_TANH;
+const MODE_LSTM: cudnnRNNMode_t = cudnnRNNMode_t::CUDNN_LSTM;
+const MODE_GRU: cudnnRNNMode_t = cudnnRNNMode_t::CUDNN_GRU;
+const BIAS_SINGLE_INP: cudnnRNNBiasMode_t = cudnnRNNBiasMode_t::CUDNN_RNN_SINGLE_INP_BIAS;
+const BIAS_DOUBLE: cudnnRNNBiasMode_t = cudnnRNNBiasMode_t::CUDNN_RNN_DOUBLE_BIAS;
+const BIAS_SINGLE_REC: cudnnRNNBiasMode_t = cudnnRNNBiasMode_t::CUDNN_RNN_SINGLE_REC_BIAS;
+const DIR_BI: cudnnDirectionMode_t = cudnnDirectionMode_t::CUDNN_BIDIRECTIONAL;
+const INPUT_LINEAR: cudnnRNNInputMode_t = cudnnRNNInputMode_t::CUDNN_LINEAR_INPUT;
+const LAYOUT_SEQ_UNPACKED: cudnnRNNDataLayout_t = cudnnRNNDataLayout_t::CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED;
+const LAYOUT_SEQ_PACKED: cudnnRNNDataLayout_t = cudnnRNNDataLayout_t::CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_PACKED;
+const LAYOUT_BATCH_UNPACKED: cudnnRNNDataLayout_t = cudnnRNNDataLayout_t::CUDNN_RNN_DATA_LAYOUT_BATCH_MAJOR_UNPACKED;
+const FWD_TRAINING: cudnnForwardMode_t = cudnnForwardMode_t::CUDNN_FWD_MODE_TRAINING;
+const WGRAD_ADD: cudnnWgradMode_t = cudnnWgradMode_t::CUDNN_WGRAD_MODE_ADD;
+const CLIP_MINMAX: cudnnRNNClipMode_t = cudnnRNNClipMode_t::CUDNN_RNN_CLIP_MINMAX;
 
 pub struct Rnn {
-    algo: c_int,
-    mode: c_int,
-    bias: c_int,
-    dir: c_int,
-    input_mode: c_int,
-    dt: c_int,
-    math_prec: c_int,
-    math_type: c_int,
+    algo: cudnnRNNAlgo_t,
+    mode: cudnnRNNMode_t,
+    bias: cudnnRNNBiasMode_t,
+    dir: cudnnDirectionMode_t,
+    input_mode: cudnnRNNInputMode_t,
+    dt: cudnnDataType_t,
+    math_prec: cudnnDataType_t,
+    math_type: cudnnMathType_t,
     input: i32,
     hidden: i32,
     proj: i32,
     layers: i32,
     dropout: cudnnDropoutDescriptor_t,
     aux: c_uint,
-    clip: c_int,
-    clip_nan: c_int,
+    clip: cudnnRNNClipMode_t,
+    clip_nan: cudnnNanPropagation_t,
     lclip: f64,
     rclip: f64,
 }
-pub type cudnnRNNDescriptor_t = *mut Rnn;
 
 pub struct RnnData {
-    dt: c_int,
-    layout: c_int,
+    dt: cudnnDataType_t,
+    layout: cudnnRNNDataLayout_t,
     max_t: i32,
     batch: i32,
     vec: i32,
     lens: Vec<i32>,
     fill: Option<f64>,
 }
-pub type cudnnRNNDataDescriptor_t = *mut RnnData;
 
 /// Weight-space offsets of a pseudo-layer, in elements: W, R, input-side bias, recurrent-side bias (None: absent)
 struct WOff {
@@ -89,26 +87,35 @@ impl Rnn {
     fn in_size(&self, l: i32) -> i32 {
         if l == 0 { self.input } else { self.hidden * self.dirs() }
     }
-    fn ty(&self) -> Result<Ty, cudnnStatus_t> {
-        if !(MODE_RELU..=MODE_GRU).contains(&self.mode) || !(0..=3).contains(&self.bias) || !(0..=1).contains(&self.dir) {
-            return Err(fail("RNN: bad cell, bias or direction mode", CUDNN_STATUS_BAD_PARAM));
+    fn ty(&self) -> Result<Ty, cudnnError_t> {
+        if self.mode.0 > MODE_GRU.0 || self.bias.0 > 3 || self.dir.0 > 1 {
+            return Err(fail("RNN: bad cell, bias or direction mode", cudnnError_t::BAD_PARAM));
         }
         if self.input <= 0 || self.hidden <= 0 || self.layers <= 0 {
-            return Err(fail("RNN: sizes must be positive", CUDNN_STATUS_BAD_PARAM));
+            return Err(fail("RNN: sizes must be positive", cudnnError_t::BAD_PARAM));
         }
         if self.proj != self.hidden {
-            return Err(fail("RNN: projection (projSize below hiddenSize) is not supported", CUDNN_STATUS_NOT_SUPPORTED));
+            return Err(fail("RNN: projection (projSize below hiddenSize) is not supported", cudnnError_t::NOT_SUPPORTED));
         }
         if self.input_mode != INPUT_LINEAR {
-            return Err(fail("RNN: skip input is not supported", CUDNN_STATUS_NOT_SUPPORTED));
+            return Err(fail("RNN: skip input is not supported", cudnnError_t::NOT_SUPPORTED));
         }
         let t = Ty::of(self.dt)?;
         if t == Ty::F16 || self.math_prec != self.dt {
-            return Err(fail("RNN: float and double data (with the same math precision) are supported", CUDNN_STATUS_NOT_SUPPORTED));
+            return Err(fail("RNN: float and double data (with the same math precision) are supported", cudnnError_t::NOT_SUPPORTED));
         }
         Ok(t)
     }
     /// each pseudo-layer's offsets and the total, in elements
+    /// the weight layout, if a weight space of `wsize` bytes holds it (elements of `es` bytes)
+    fn weights_in(&self, wsize: usize, es: u64) -> Result<Vec<WOff>, cudnnError_t> {
+        let (wl, wtotal) = self.wlayout();
+        if (wsize as u64) < wtotal * es {
+            return Err(fail("RNN: weight space too small", cudnnError_t::BAD_PARAM));
+        }
+        Ok(wl)
+    }
+
     fn wlayout(&self) -> (Vec<WOff>, u64) {
         let (gh, h) = ((self.gates() * self.hidden) as u64, self.hidden as u64);
         let mut v = Vec::new();
@@ -130,7 +137,7 @@ impl Rnn {
 
 /// Where a step's rows are in the user's x / y: (time t, batch b) is row r0(t) + b rs(t)
 struct Rows {
-    layout: c_int,
+    layout: cudnnRNNDataLayout_t,
     t: i32,
     b: i32,
     offs: Vec<i32>,
@@ -139,12 +146,12 @@ struct Rows {
 }
 
 impl Rows {
-    fn of(d: &RnnData) -> Result<Rows, cudnnStatus_t> {
+    fn of(d: &RnnData) -> Result<Rows, cudnnError_t> {
         let (t, b) = (d.max_t, d.batch);
         let mut offs = vec![0; t as usize + 1];
         if d.layout == LAYOUT_SEQ_PACKED {
             if d.lens.windows(2).any(|w| w[0] < w[1]) {
-                return Err(fail("RNN: a packed layout needs sequences sorted by decreasing length", CUDNN_STATUS_BAD_PARAM));
+                return Err(fail("RNN: a packed layout needs sequences sorted by decreasing length", cudnnError_t::BAD_PARAM));
             }
             for s in 0..t as usize {
                 offs[s + 1] = offs[s] + d.lens.iter().filter(|&&l| l > s as i32).count() as i32;
@@ -194,12 +201,13 @@ fn res_layout(r: &Rnn, t: i32, b: i32, rows0: i32) -> Res {
     Res { p, outs, total: at }
 }
 
-unsafe fn rnn<'a>(d: cudnnRNNDescriptor_t) -> Result<&'a mut Rnn, cudnnStatus_t> {
-    d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)
+unsafe fn rnn<'a>(d: cudnnRNNDescriptor_t) -> Result<&'a mut Rnn, cudnnError_t> {
+    desc_mut(d)
 }
 
-unsafe fn rdata<'a>(d: cudnnRNNDataDescriptor_t) -> Result<&'a RnnData, cudnnStatus_t> {
-    d.as_ref().filter(|d| d.batch > 0).ok_or(CUDNN_STATUS_BAD_PARAM)
+unsafe fn rdata<'a>(d: cudnnRNNDataDescriptor_t) -> Result<&'a RnnData, cudnnError_t> {
+    let d: &RnnData = desc_mut(d)?;
+    if d.batch > 0 { Ok(d) } else { Err(cudnnError_t::BAD_PARAM) }
 }
 
 fn gemm(t: Ty, ta: c_int, tb: c_int, m: i32, n: i32, k: i32, a: u64, lda: i32, b: u64, ldb: i32, beta: f64, c: u64,
@@ -211,15 +219,15 @@ fn gemm(t: Ty, ta: c_int, tb: c_int, m: i32, n: i32, k: i32, a: u64, lda: i32, b
 }
 
 /// x's and y's descriptors against the RNN: (type, x rows, steps, batch)
-unsafe fn check_io(r: &Rnn, xd: &RnnData, yd: &RnnData) -> Result<(Ty, Rows), cudnnStatus_t> {
+unsafe fn check_io(r: &Rnn, xd: &RnnData, yd: &RnnData) -> Result<(Ty, Rows), cudnnError_t> {
     let t = r.ty()?;
     if xd.dt != r.dt || yd.dt != r.dt || xd.vec != r.input || yd.vec != r.hidden * r.dirs() || xd.batch != yd.batch
         || xd.max_t != yd.max_t || xd.layout != yd.layout || xd.lens != yd.lens
     {
-        return Err(fail("RNN: x / y descriptors do not match the RNN or each other", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("RNN: x / y descriptors do not match the RNN or each other", cudnnError_t::BAD_PARAM));
     }
     if xd.max_t <= 0 || xd.lens.iter().any(|&l| l < 0 || l > xd.max_t) {
-        return Err(fail("RNN: sequence lengths outside [0, maxSeqLength]", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("RNN: sequence lengths outside [0, maxSeqLength]", cudnnError_t::BAD_PARAM));
     }
     Ok((t, Rows::of(xd)?))
 }
@@ -232,27 +240,27 @@ unsafe fn check_state(r: &Rnn, d: cudnnTensorDescriptor_t, b: i32, needed: bool)
     let s = tensor(d)?;
     if s.dims() != [r.layers * r.dirs(), b, r.hidden] || !s.packed() || s.dt != r.dt {
         return Err(fail(format!("RNN: h / c descriptor {:?} for [{}, {b}, {}]", s.dims(), r.layers * r.dirs(), r.hidden),
-                        CUDNN_STATUS_BAD_PARAM));
+                        cudnnError_t::BAD_PARAM));
     }
     Ok(())
 }
 
 /// a device buffer of zeros of n elements (no launch)
-fn zeros_of(t: Ty, n: u64) -> Result<Tmp, cudnnStatus_t> {
+fn zeros_of(t: Ty, n: u64) -> Result<Tmp, cudnnError_t> {
     Tmp::with(&vec![0u8; (n * t.size()).max(16) as usize])
-        .map_err(|e| fail(format!("cannot allocate: {e}"), CUDNN_STATUS_ALLOC_FAILED))
+        .map_err(|e| fail(format!("cannot allocate: {e}"), cudnnError_t::ALLOC_FAILED))
 }
 
-fn ones_of(t: Ty, n: u64) -> Result<Tmp, cudnnStatus_t> {
+fn ones_of(t: Ty, n: u64) -> Result<Tmp, cudnnError_t> {
     let r = match t {
         Ty::F64 => Tmp::with(&vec![1.0f64; n.max(1) as usize]),
         _ => Tmp::with(&vec![1.0f32; n.max(1) as usize]),
     };
-    r.map_err(|e| fail(format!("cannot allocate: {e}"), CUDNN_STATUS_ALLOC_FAILED))
+    r.map_err(|e| fail(format!("cannot allocate: {e}"), cudnnError_t::ALLOC_FAILED))
 }
 
-fn lens_of(d: &RnnData) -> Result<Tmp, cudnnStatus_t> {
-    Tmp::with(&d.lens).map_err(|e| fail(format!("cannot allocate: {e}"), CUDNN_STATUS_ALLOC_FAILED))
+fn lens_of(d: &RnnData) -> Result<Tmp, cudnnError_t> {
+    Tmp::with(&d.lens).map_err(|e| fail(format!("cannot allocate: {e}"), cudnnError_t::ALLOC_FAILED))
 }
 
 unsafe fn dcopy(t: Ty, n: u64, src: u64, dst: u64) -> R {
@@ -260,10 +268,10 @@ unsafe fn dcopy(t: Ty, n: u64, src: u64, dst: u64) -> R {
 }
 
 /// the reserve: the caller's (checked against the size), or a temporary (inference)
-fn reserve_at(need: u64, given: u64, size: usize, keep: &mut Vec<Tmp>) -> Result<u64, cudnnStatus_t> {
+fn reserve_at(need: u64, given: u64, size: usize, keep: &mut Vec<Tmp>) -> Result<u64, cudnnError_t> {
     if given != 0 {
         if (size as u64) < need {
-            return Err(fail(format!("RNN: reserve space of {size} bytes, {need} needed"), CUDNN_STATUS_BAD_PARAM));
+            return Err(fail(format!("RNN: reserve space of {size} bytes, {need} needed"), cudnnError_t::BAD_PARAM));
         }
         return Ok(given);
     }
@@ -277,14 +285,11 @@ fn reserve_at(need: u64, given: u64, size: usize, keep: &mut Vec<Tmp>) -> Result
 unsafe fn forward(r: &Rnn, train: bool, xd: &RnnData, x: u64, yd: &RnnData, y: u64, hx: u64, hy: u64, cx: u64, cy: u64,
                   w: u64, wsize: usize, reserve: u64, rsize: usize) -> R {
     let (t, xr) = check_io(r, xd, yd)?;
-    if train && r.layers > 1 && r.dropout.as_ref().is_some_and(|d| d.p > 0.0) {
-        return Err(fail("RNN: dropout between layers in training is not supported", CUDNN_STATUS_NOT_SUPPORTED));
+    if train && r.layers > 1 && r.dropout.cast::<Dropout>().as_ref().is_some_and(|d| d.p > 0.0) {
+        return Err(fail("RNN: dropout between layers in training is not supported", cudnnError_t::NOT_SUPPORTED));
     }
     let es = t.size();
-    let (wl, wtotal) = r.wlayout();
-    if (wsize as u64) < wtotal * es {
-        return Err(fail("RNN: weight space too small", CUDNN_STATUS_BAD_PARAM));
-    }
+    let wl = r.weights_in(wsize, es)?;
     let (tt, b, h, g) = (xr.t, xr.b, r.hidden, r.gates());
     let gh = g * h;
     let lstm = r.mode == MODE_LSTM;
@@ -323,7 +328,7 @@ unsafe fn forward(r: &Rnn, train: bool, xd: &RnnData, x: u64, yd: &RnnData, y: u
                 let (yr0, yrs) = orows.at(s);
                 let n = i32n(bh)?;
                 launch1(&format!("rnn_fwd_{}", t.sfx()), bh, &[
-                    i32a(n), i32a(h), i32a(r.mode), ptr(xw.0), i32a(xr0), i32a(xrs), ptr(rh.0),
+                    i32a(n), i32a(h), i32a(r.mode.0 as i32), ptr(xw.0), i32a(xr0), i32a(xrs), ptr(rh.0),
                     ptr(o.bw.map_or(zero.0, |v| w + v * es)), ptr(o.br.map_or(zero.0, |v| w + v * es)), ptr(hp), ptr(cp),
                     ptr(hn), ptr(cn), ptr(at(gates + s as u64 * b as u64 * gh as u64)), ptr(out), i32a(yr0), i32a(yrs),
                     i32a(h * r.dirs()), i32a(d * h), i32a(fill.is_some() as i32), t.arg(fill.unwrap_or(0.0)), ptr(lens.0),
@@ -347,16 +352,13 @@ unsafe fn backward_data(r: &Rnn, yd: &RnnData, dy: u64, xd: &RnnData, dx: u64, h
                         dcy: u64, dcx: u64, w: u64, wsize: usize, reserve: u64, rsize: usize) -> R {
     let (t, xr) = check_io(r, xd, yd)?;
     let es = t.size();
-    let (wl, wtotal) = r.wlayout();
-    if (wsize as u64) < wtotal * es {
-        return Err(fail("RNN: weight space too small", CUDNN_STATUS_BAD_PARAM));
-    }
+    let wl = r.weights_in(wsize, es)?;
     let (tt, b, h, g) = (xr.t, xr.b, r.hidden, r.gates());
     let gh = g * h;
     let lstm = r.mode == MODE_LSTM;
     let res = res_layout(r, tt, b, xr.n);
     if reserve == 0 || (rsize as u64) < res.total * es {
-        return Err(fail("RNN: backward needs the training forward's reserve space", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("RNN: backward needs the training forward's reserve space", cudnnError_t::BAD_PARAM));
     }
     let at = |e: u64| reserve + e * es;
     let bh = b as u64 * h as u64;
@@ -395,7 +397,7 @@ unsafe fn backward_data(r: &Rnn, yd: &RnnData, dy: u64, xd: &RnnData, dx: u64, h
                 let drg_s = at(drg + s as u64 * b as u64 * gh as u64);
                 let n = i32n(bh)?;
                 launch1(&format!("rnn_bwd_{}", t.sfx()), bh, &[
-                    i32a(n), i32a(h), i32a(r.mode), ptr(cur), i32a(dr0), i32a(drs), i32a(h * r.dirs()), i32a(d * h),
+                    i32a(n), i32a(h), i32a(r.mode.0 as i32), ptr(cur), i32a(dr0), i32a(drs), i32a(h * r.dirs()), i32a(d * h),
                     ptr(dh), ptr(dc.0), ptr(at(gates + s as u64 * b as u64 * gh as u64)), ptr(at(hs + s as u64 * bh)),
                     ptr(hp), ptr(at(cs + s as u64 * bh)), ptr(cp), ptr(at(dwg)), i32a(wr0), i32a(wrs),
                     i32a(wrows.full() as i32), ptr(drg_s), ptr(dhp), ptr(lens.0), i32a(s), i32a(clip as i32), t.arg(lo),
@@ -435,15 +437,12 @@ unsafe fn backward_weights(r: &Rnn, add: bool, xd: &RnnData, x: u64, hx: u64, yd
                            reserve: u64, rsize: usize) -> R {
     let (t, xr) = check_io(r, xd, yd)?;
     let es = t.size();
-    let (wl, wtotal) = r.wlayout();
-    if (wsize as u64) < wtotal * es {
-        return Err(fail("RNN: weight space too small", CUDNN_STATUS_BAD_PARAM));
-    }
+    let wl = r.weights_in(wsize, es)?;
     let (tt, b, h, g) = (xr.t, xr.b, r.hidden, r.gates());
     let gh = g * h;
     let res = res_layout(r, tt, b, xr.n);
     if reserve == 0 || (rsize as u64) < res.total * es {
-        return Err(fail("RNN: backward needs the training forward's reserve space", CUDNN_STATUS_BAD_PARAM));
+        return Err(fail("RNN: backward needs the training forward's reserve space", cudnnError_t::BAD_PARAM));
     }
     let at = |e: u64| reserve + e * es;
     let bh = b as u64 * h as u64;
@@ -487,7 +486,7 @@ unsafe fn backward_weights(r: &Rnn, add: bool, xd: &RnnData, x: u64, hx: u64, yd
     Ok(())
 }
 
-unsafe fn host_scalar(dt: c_int, p: *const c_void) -> Result<Option<f64>, cudnnStatus_t> {
+unsafe fn host_scalar(dt: cudnnDataType_t, p: *const c_void) -> Result<Option<f64>, cudnnError_t> {
     if p.is_null() {
         return Ok(None);
     }
@@ -498,198 +497,219 @@ unsafe fn host_scalar(dt: c_int, p: *const c_void) -> Result<Option<f64>, cudnnS
     }))
 }
 
-entry! {
-    fn cudnnCreateRNNDescriptor(d: *mut cudnnRNNDescriptor_t) {
-        create(d, Rnn { algo: 0, mode: MODE_LSTM, bias: BIAS_DOUBLE, dir: 0, input_mode: INPUT_LINEAR, dt: DATA_FLOAT,
-                        math_prec: DATA_FLOAT, math_type: 0, input: 0, hidden: 0, proj: 0, layers: 0,
-                        dropout: std::ptr::null_mut(), aux: 0, clip: 0, clip_nan: 0, lclip: 0.0, rclip: 0.0 })
+pub(crate) unsafe fn create_r_n_n_descriptor(d: &mut cudnnRNNDescriptor_t) -> R {
+    new_desc(d, Rnn { algo: cudnnRNNAlgo_t::CUDNN_RNN_ALGO_STANDARD, mode: MODE_LSTM, bias: BIAS_DOUBLE,
+                    dir: cudnnDirectionMode_t::CUDNN_UNIDIRECTIONAL, input_mode: INPUT_LINEAR, dt: DATA_FLOAT,
+                    math_prec: DATA_FLOAT, math_type: cudnnMathType_t::CUDNN_DEFAULT_MATH, input: 0, hidden: 0, proj: 0, layers: 0,
+                    dropout: std::ptr::null_mut(), aux: 0, clip: cudnnRNNClipMode_t::CUDNN_RNN_CLIP_NONE,
+                    clip_nan: cudnnNanPropagation_t::CUDNN_NOT_PROPAGATE_NAN, lclip: 0.0, rclip: 0.0 })
+}
+
+pub(crate) unsafe fn destroy_r_n_n_descriptor(d: cudnnRNNDescriptor_t) -> R {
+    drop_desc::<Rnn, _>(d)
+}
+
+pub(crate) unsafe fn set_r_n_n_descriptor_v8(d: cudnnRNNDescriptor_t, algo: cudnnRNNAlgo_t, mode: cudnnRNNMode_t, bias: cudnnRNNBiasMode_t, dir: cudnnDirectionMode_t, input_mode: cudnnRNNInputMode_t, dt: cudnnDataType_t, math_prec: cudnnDataType_t, math_type: cudnnMathType_t, input: i32, hidden: i32, proj: i32, layers: i32, dropout: cudnnDropoutDescriptor_t, aux: u32) -> R {
+    let r = rnn(d)?;
+    if mode.0 > MODE_GRU.0 || bias.0 > 3 || dir.0 > 1
+        || input_mode.0 > 1 || input <= 0 || hidden <= 0 || proj <= 0 || proj > hidden || layers <= 0
+        || algo.0 > 3
+    {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnDestroyRNNDescriptor(d: cudnnRNNDescriptor_t) {
-        destroy(d)
+    Ty::of(dt)?;
+    let (clip, clip_nan, lclip, rclip) = (r.clip, r.clip_nan, r.lclip, r.rclip);
+    *r = Rnn { algo, mode, bias, dir, input_mode, dt, math_prec, math_type, input, hidden, proj, layers, dropout, aux,
+               clip, clip_nan, lclip, rclip };
+    Ok(())
+}
+
+pub(crate) unsafe fn get_r_n_n_descriptor_v8(d: cudnnRNNDescriptor_t, algo: Option<&mut cudnnRNNAlgo_t>, mode: Option<&mut cudnnRNNMode_t>, bias: Option<&mut cudnnRNNBiasMode_t>, dir: Option<&mut cudnnDirectionMode_t>, input_mode: Option<&mut cudnnRNNInputMode_t>, dt: Option<&mut cudnnDataType_t>, math_prec: Option<&mut cudnnDataType_t>, math_type: Option<&mut cudnnMathType_t>, input: Option<&mut i32>, hidden: Option<&mut i32>, proj: Option<&mut i32>, layers: Option<&mut i32>, dropout: Option<&mut cudnnDropoutDescriptor_t>, aux: Option<&mut u32>) -> R {
+    let r = rnn(d)?;
+    macro_rules! put { ($($p:ident = $v:expr),*) => {$( if let Some(p) = $p { *p = $v; } )*} }
+    put!(algo = r.algo, mode = r.mode, bias = r.bias, dir = r.dir, input_mode = r.input_mode, dt = r.dt,
+         math_prec = r.math_prec, math_type = r.math_type, input = r.input, hidden = r.hidden, proj = r.proj,
+         layers = r.layers, dropout = r.dropout, aux = r.aux);
+    Ok(())
+}
+
+pub(crate) unsafe fn r_n_n_set_clip_v8(d: cudnnRNNDescriptor_t, mode: cudnnRNNClipMode_t, nan: cudnnNanPropagation_t, lclip: f64, rclip: f64) -> R {
+    let r = rnn(d)?;
+    if mode.0 > 1 || (mode == CLIP_MINMAX && lclip > rclip) {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnSetRNNDescriptor_v8(d: cudnnRNNDescriptor_t, algo: c_int, mode: c_int, bias: c_int, dir: c_int, input_mode: c_int, dt: c_int, math_prec: c_int, math_type: c_int, input: i32, hidden: i32, proj: i32, layers: i32, dropout: cudnnDropoutDescriptor_t, aux: c_uint) {
-        let r = rnn(d)?;
-        if !(MODE_RELU..=MODE_GRU).contains(&mode) || !(0..=3).contains(&bias) || !(0..=1).contains(&dir)
-            || !(0..=1).contains(&input_mode) || input <= 0 || hidden <= 0 || proj <= 0 || proj > hidden || layers <= 0
-            || !(0..=3).contains(&algo)
-        {
-            return Err(CUDNN_STATUS_BAD_PARAM);
+    (r.clip, r.clip_nan, r.lclip, r.rclip) = (mode, nan, lclip, rclip);
+    Ok(())
+}
+
+pub(crate) unsafe fn r_n_n_set_clip_v9(d: cudnnRNNDescriptor_t, mode: cudnnRNNClipMode_t, lclip: f64, rclip: f64) -> R {
+    let r = rnn(d)?;
+    if mode.0 > 1 || (mode == CLIP_MINMAX && lclip > rclip) {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    (r.clip, r.lclip, r.rclip) = (mode, lclip, rclip);
+    Ok(())
+}
+
+pub(crate) unsafe fn r_n_n_get_clip_v8(d: cudnnRNNDescriptor_t, mode: &mut cudnnRNNClipMode_t, nan: &mut cudnnNanPropagation_t, lclip: &mut f64, rclip: &mut f64) -> R {
+    let r = rnn(d)?;
+    *mode = r.clip;
+    *nan = r.clip_nan;
+    *lclip = r.lclip;
+    *rclip = r.rclip;
+    Ok(())
+}
+
+pub(crate) unsafe fn r_n_n_get_clip_v9(d: cudnnRNNDescriptor_t, mode: &mut cudnnRNNClipMode_t, lclip: &mut f64, rclip: &mut f64) -> R {
+    let r = rnn(d)?;
+    *mode = r.clip;
+    *lclip = r.lclip;
+    *rclip = r.rclip;
+    Ok(())
+}
+
+pub(crate) unsafe fn build_r_n_n_dynamic(h: cudnnHandle_t, d: cudnnRNNDescriptor_t, _mini_batch: c_int) -> R {
+    handle(h)?;
+    rnn(d)?;
+    Ok(())
+}
+
+pub(crate) unsafe fn create_r_n_n_data_descriptor(d: &mut cudnnRNNDataDescriptor_t) -> R {
+    new_desc(d, RnnData { dt: DATA_FLOAT, layout: LAYOUT_SEQ_UNPACKED, max_t: 0, batch: 0, vec: 0, lens: vec![], fill: None })
+}
+
+pub(crate) unsafe fn destroy_r_n_n_data_descriptor(d: cudnnRNNDataDescriptor_t) -> R {
+    drop_desc::<RnnData, _>(d)
+}
+
+pub(crate) unsafe fn set_r_n_n_data_descriptor(d: cudnnRNNDataDescriptor_t, dt: cudnnDataType_t, layout: cudnnRNNDataLayout_t, max_t: c_int, batch: c_int, vec: c_int, lens: *const c_int, fill: *mut c_void) -> R {
+    let dd = desc_mut::<RnnData, _>(d)?;
+    Ty::of(dt)?;
+    if layout.0 > 2 || max_t <= 0 || batch <= 0 || vec <= 0 || lens.is_null() {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    let l = std::slice::from_raw_parts(lens, batch as usize).to_vec();
+    if l.iter().any(|&v| v < 0 || v > max_t) {
+        return Err(cudnnError_t::BAD_PARAM);
+    }
+    *dd = RnnData { dt, layout, max_t, batch, vec, lens: l, fill: host_scalar(dt, fill)? };
+    Ok(())
+}
+
+pub(crate) unsafe fn get_r_n_n_data_descriptor(d: cudnnRNNDataDescriptor_t, dt: &mut cudnnDataType_t, layout: &mut cudnnRNNDataLayout_t, max_t: &mut c_int, batch: &mut c_int, vec: &mut c_int, requested: c_int, lens: *mut c_int, fill: *mut c_void) -> R {
+    let dd = rdata(d)?;
+    *dt = dd.dt;
+    *layout = dd.layout;
+    *max_t = dd.max_t;
+    *batch = dd.batch;
+    *vec = dd.vec;
+    if !lens.is_null() {
+        for (j, &v) in dd.lens.iter().take(requested.max(0) as usize).enumerate() {
+            *lens.add(j) = v;
         }
-        Ty::of(dt)?;
-        let (clip, clip_nan, lclip, rclip) = (r.clip, r.clip_nan, r.lclip, r.rclip);
-        *r = Rnn { algo, mode, bias, dir, input_mode, dt, math_prec, math_type, input, hidden, proj, layers, dropout, aux,
-                   clip, clip_nan, lclip, rclip };
-        Ok(())
     }
-    fn cudnnGetRNNDescriptor_v8(d: cudnnRNNDescriptor_t, algo: *mut c_int, mode: *mut c_int, bias: *mut c_int, dir: *mut c_int, input_mode: *mut c_int, dt: *mut c_int, math_prec: *mut c_int, math_type: *mut c_int, input: *mut i32, hidden: *mut i32, proj: *mut i32, layers: *mut i32, dropout: *mut cudnnDropoutDescriptor_t, aux: *mut c_uint) {
-        let r = rnn(d)?;
-        macro_rules! put { ($($p:ident = $v:expr),*) => {$( if !$p.is_null() { *$p = $v; } )*} }
-        put!(algo = r.algo, mode = r.mode, bias = r.bias, dir = r.dir, input_mode = r.input_mode, dt = r.dt,
-             math_prec = r.math_prec, math_type = r.math_type, input = r.input, hidden = r.hidden, proj = r.proj,
-             layers = r.layers, dropout = r.dropout, aux = r.aux);
-        Ok(())
-    }
-    fn cudnnRNNSetClip_v8(d: cudnnRNNDescriptor_t, mode: c_int, nan: c_int, lclip: c_double, rclip: c_double) {
-        let r = rnn(d)?;
-        if !(0..=1).contains(&mode) || (mode == CLIP_MINMAX && lclip > rclip) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
+    if !fill.is_null() {
+        let v = dd.fill.unwrap_or(0.0);
+        match Ty::of(dd.dt)? {
+            Ty::F32 => *(fill as *mut f32) = v as f32,
+            Ty::F64 => *(fill as *mut f64) = v,
+            Ty::F16 => *(fill as *mut u16) = 0,
         }
-        (r.clip, r.clip_nan, r.lclip, r.rclip) = (mode, nan, lclip, rclip);
-        Ok(())
     }
-    fn cudnnRNNSetClip_v9(d: cudnnRNNDescriptor_t, mode: c_int, lclip: c_double, rclip: c_double) {
-        let r = rnn(d)?;
-        if !(0..=1).contains(&mode) || (mode == CLIP_MINMAX && lclip > rclip) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        (r.clip, r.lclip, r.rclip) = (mode, lclip, rclip);
-        Ok(())
+    Ok(())
+}
+
+pub(crate) unsafe fn get_r_n_n_weight_space_size(h: cudnnHandle_t, d: cudnnRNNDescriptor_t, size: &mut usize) -> R {
+    handle(h)?;
+    let r = rnn(d)?;
+    let t = r.ty()?;
+    *size = (r.wlayout().1 * t.size()) as usize;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_r_n_n_temp_space_sizes(h: cudnnHandle_t, d: cudnnRNNDescriptor_t, mode: cudnnForwardMode_t, xd: cudnnRNNDataDescriptor_t, ws: &mut usize, rs: *mut usize) -> R {
+    handle(h)?;
+    let r = rnn(d)?;
+    let t = r.ty()?;
+    let x = rdata(xd)?;
+    let rows = Rows::of(x)?;
+    let need = res_layout(r, rows.t, rows.b, rows.n).total * t.size();
+    // (the work space is the library's own: none is asked for)
+    *ws = 16;
+    if !rs.is_null() {
+        *rs = if mode == FWD_TRAINING { need as usize } else { 0 };
     }
-    fn cudnnRNNGetClip_v8(d: cudnnRNNDescriptor_t, mode: *mut c_int, nan: *mut c_int, lclip: *mut c_double, rclip: *mut c_double) {
-        let r = rnn(d)?;
-        out(mode, r.clip)?;
-        out(nan, r.clip_nan)?;
-        out(lclip, r.lclip)?;
-        out(rclip, r.rclip)
+    Ok(())
+}
+
+pub(crate) unsafe fn get_r_n_n_weight_params(h: cudnnHandle_t, d: cudnnRNNDescriptor_t, layer: i32, wsize: usize, w: *const c_void, lin: i32, md: cudnnTensorDescriptor_t, maddr: *mut *mut c_void, bd: cudnnTensorDescriptor_t, baddr: *mut *mut c_void) -> R {
+    handle(h)?;
+    let r = rnn(d)?;
+    let t = r.ty()?;
+    let (wl, total) = r.wlayout();
+    let g = r.gates();
+    if layer < 0 || layer as usize >= wl.len() || lin < 0 || lin >= 2 * g || (!w.is_null() && (wsize as u64) < total * t.size()) {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnRNNGetClip_v9(d: cudnnRNNDescriptor_t, mode: *mut c_int, lclip: *mut c_double, rclip: *mut c_double) {
-        let r = rnn(d)?;
-        out(mode, r.clip)?;
-        out(lclip, r.lclip)?;
-        out(rclip, r.rclip)
+    let o = &wl[layer as usize];
+    let (rec, gi) = (lin >= g, (lin % g) as u64);
+    let hh = r.hidden;
+    let cols = if rec { hh } else { r.in_size(layer / r.dirs()) };
+    let es = t.size();
+    let base = w as u64;
+    let m = (if rec { o.r } else { o.w }) + gi * hh as u64 * cols as u64;
+    if !md.is_null() {
+        *tensor(md)? = Tensor { dt: r.dt, nd: 3, dims: dims3(1, hh, cols), strides: dims3(hh * cols, cols, 1) };
     }
-    fn cudnnBuildRNNDynamic(h: *mut Handle, d: cudnnRNNDescriptor_t, _mini_batch: c_int) {
-        handle(h)?;
-        rnn(d)?;
-        Ok(())
+    if !maddr.is_null() {
+        *maddr = (base + m * es) as *mut c_void;
     }
-    fn cudnnCreateRNNDataDescriptor(d: *mut cudnnRNNDataDescriptor_t) {
-        create(d, RnnData { dt: DATA_FLOAT, layout: 0, max_t: 0, batch: 0, vec: 0, lens: vec![], fill: None })
+    let bo = if rec { o.br } else { o.bw };
+    if !bd.is_null() {
+        let bt = tensor(bd)?;
+        *bt = match bo {
+            Some(_) => Tensor { dt: r.dt, nd: 3, dims: dims3(1, hh, 1), strides: dims3(hh, 1, 1) },
+            None => Tensor { dt: r.dt, nd: 0, dims: [1; DIM_MAX], strides: [1; DIM_MAX] },
+        };
     }
-    fn cudnnDestroyRNNDataDescriptor(d: cudnnRNNDataDescriptor_t) {
-        destroy(d)
+    if !baddr.is_null() {
+        *baddr = bo.map_or(std::ptr::null_mut(), |b| (base + (b + gi * hh as u64) * es) as *mut c_void);
     }
-    fn cudnnSetRNNDataDescriptor(d: cudnnRNNDataDescriptor_t, dt: c_int, layout: c_int, max_t: c_int, batch: c_int, vec: c_int, lens: *const c_int, fill: *const c_void) {
-        let dd = d.as_mut().ok_or(CUDNN_STATUS_BAD_PARAM)?;
-        Ty::of(dt)?;
-        if !(0..=2).contains(&layout) || max_t <= 0 || batch <= 0 || vec <= 0 || lens.is_null() {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let l = std::slice::from_raw_parts(lens, batch as usize).to_vec();
-        if l.iter().any(|&v| v < 0 || v > max_t) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        *dd = RnnData { dt, layout, max_t, batch, vec, lens: l, fill: host_scalar(dt, fill)? };
-        Ok(())
+    Ok(())
+}
+
+pub(crate) unsafe fn r_n_n_forward(h: cudnnHandle_t, d: cudnnRNNDescriptor_t, mode: cudnnForwardMode_t, _dev_lens: *const i32, xd: cudnnRNNDataDescriptor_t, x: *const c_void, yd: cudnnRNNDataDescriptor_t, y: *mut c_void, hd: cudnnTensorDescriptor_t, hx: *const c_void, hy: *mut c_void, cd: cudnnTensorDescriptor_t, cx: *const c_void, cy: *mut c_void, wsize: usize, w: *const c_void, _wss: usize, _ws: *mut c_void, rsize: usize, reserve: *mut c_void) -> R {
+    handle(h)?;
+    let r = rnn(d)?;
+    let (xd, yd) = (rdata(xd)?, rdata(yd)?);
+    check_state(r, hd, xd.batch, !hx.is_null() || !hy.is_null())?;
+    check_state(r, cd, xd.batch, r.mode == MODE_LSTM && (!cx.is_null() || !cy.is_null()))?;
+    forward(r, mode == FWD_TRAINING, xd, x as u64, yd, y as u64, hx as u64, hy as u64, cx as u64, cy as u64, w as u64,
+            wsize, reserve as u64, rsize)
+}
+
+pub(crate) unsafe fn r_n_n_backward_data_v8(h: cudnnHandle_t, d: cudnnRNNDescriptor_t, _dev_lens: *const i32, yd: cudnnRNNDataDescriptor_t, _y: *const c_void, dy: *const c_void, xd: cudnnRNNDataDescriptor_t, dx: *mut c_void, hd: cudnnTensorDescriptor_t, hx: *const c_void, dhy: *const c_void, dhx: *mut c_void, cd: cudnnTensorDescriptor_t, cx: *const c_void, dcy: *const c_void, dcx: *mut c_void, wsize: usize, w: *const c_void, _wss: usize, _ws: *mut c_void, rsize: usize, reserve: *mut c_void) -> R {
+    handle(h)?;
+    let r = rnn(d)?;
+    let (xd, yd) = (rdata(xd)?, rdata(yd)?);
+    check_state(r, hd, xd.batch, !hx.is_null() || !dhy.is_null() || !dhx.is_null())?;
+    check_state(r, cd, xd.batch, r.mode == MODE_LSTM && (!cx.is_null() || !dcy.is_null() || !dcx.is_null()))?;
+    if dx.is_null() || dy.is_null() {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetRNNDataDescriptor(d: cudnnRNNDataDescriptor_t, dt: *mut c_int, layout: *mut c_int, max_t: *mut c_int, batch: *mut c_int, vec: *mut c_int, requested: c_int, lens: *mut c_int, fill: *mut c_void) {
-        let dd = rdata(d)?;
-        out(dt, dd.dt)?;
-        out(layout, dd.layout)?;
-        out(max_t, dd.max_t)?;
-        out(batch, dd.batch)?;
-        out(vec, dd.vec)?;
-        if !lens.is_null() {
-            for (j, &v) in dd.lens.iter().take(requested.max(0) as usize).enumerate() {
-                *lens.add(j) = v;
-            }
-        }
-        if !fill.is_null() {
-            let v = dd.fill.unwrap_or(0.0);
-            match Ty::of(dd.dt)? {
-                Ty::F32 => *(fill as *mut f32) = v as f32,
-                Ty::F64 => *(fill as *mut f64) = v,
-                Ty::F16 => *(fill as *mut u16) = 0,
-            }
-        }
-        Ok(())
+    backward_data(r, yd, dy as u64, xd, dx as u64, hx as u64, dhy as u64, dhx as u64, cx as u64, dcy as u64, dcx as u64,
+                  w as u64, wsize, reserve as u64, rsize)
+}
+
+pub(crate) unsafe fn r_n_n_backward_weights_v8(h: cudnnHandle_t, d: cudnnRNNDescriptor_t, add: cudnnWgradMode_t, _dev_lens: *const i32, xd: cudnnRNNDataDescriptor_t, x: *const c_void, hd: cudnnTensorDescriptor_t, hx: *const c_void, yd: cudnnRNNDataDescriptor_t, _y: *const c_void, wsize: usize, dw: *mut c_void, _wss: usize, _ws: *mut c_void, rsize: usize, reserve: *mut c_void) -> R {
+    handle(h)?;
+    let r = rnn(d)?;
+    let (xd, yd) = (rdata(xd)?, rdata(yd)?);
+    check_state(r, hd, xd.batch, !hx.is_null())?;
+    if dw.is_null() || x.is_null() {
+        return Err(cudnnError_t::BAD_PARAM);
     }
-    fn cudnnGetRNNWeightSpaceSize(h: *mut Handle, d: cudnnRNNDescriptor_t, size: *mut usize) {
-        handle(h)?;
-        let r = rnn(d)?;
-        let t = r.ty()?;
-        out(size, (r.wlayout().1 * t.size()) as usize)
-    }
-    fn cudnnGetRNNTempSpaceSizes(h: *mut Handle, d: cudnnRNNDescriptor_t, mode: c_int, xd: cudnnRNNDataDescriptor_t, ws: *mut usize, rs: *mut usize) {
-        handle(h)?;
-        let r = rnn(d)?;
-        let t = r.ty()?;
-        let x = rdata(xd)?;
-        let rows = Rows::of(x)?;
-        let need = res_layout(r, rows.t, rows.b, rows.n).total * t.size();
-        // (the work space is the library's own: none is asked for)
-        out(ws, 16)?;
-        if !rs.is_null() {
-            *rs = if mode == FWD_TRAINING { need as usize } else { 0 };
-        }
-        Ok(())
-    }
-    fn cudnnGetRNNWeightParams(h: *mut Handle, d: cudnnRNNDescriptor_t, layer: i32, wsize: usize, w: *const c_void, lin: i32, md: cudnnTensorDescriptor_t, maddr: *mut *mut c_void, bd: cudnnTensorDescriptor_t, baddr: *mut *mut c_void) {
-        handle(h)?;
-        let r = rnn(d)?;
-        let t = r.ty()?;
-        let (wl, total) = r.wlayout();
-        let g = r.gates();
-        if layer < 0 || layer as usize >= wl.len() || lin < 0 || lin >= 2 * g || (!w.is_null() && (wsize as u64) < total * t.size()) {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        let o = &wl[layer as usize];
-        let (rec, gi) = (lin >= g, (lin % g) as u64);
-        let hh = r.hidden;
-        let cols = if rec { hh } else { r.in_size(layer / r.dirs()) };
-        let es = t.size();
-        let base = w as u64;
-        let m = (if rec { o.r } else { o.w }) + gi * hh as u64 * cols as u64;
-        if !md.is_null() {
-            *tensor(md)? = Tensor { dt: r.dt, nd: 3, dims: dims3(1, hh, cols), strides: dims3(hh * cols, cols, 1) };
-        }
-        if !maddr.is_null() {
-            *maddr = (base + m * es) as *mut c_void;
-        }
-        let bo = if rec { o.br } else { o.bw };
-        if !bd.is_null() {
-            let bt = tensor(bd)?;
-            *bt = match bo {
-                Some(_) => Tensor { dt: r.dt, nd: 3, dims: dims3(1, hh, 1), strides: dims3(hh, 1, 1) },
-                None => Tensor { dt: r.dt, nd: 0, dims: [1; DIM_MAX], strides: [1; DIM_MAX] },
-            };
-        }
-        if !baddr.is_null() {
-            *baddr = bo.map_or(std::ptr::null_mut(), |b| (base + (b + gi * hh as u64) * es) as *mut c_void);
-        }
-        Ok(())
-    }
-    fn cudnnRNNForward(h: *mut Handle, d: cudnnRNNDescriptor_t, mode: c_int, _dev_lens: *const i32, xd: cudnnRNNDataDescriptor_t, x: *const c_void, yd: cudnnRNNDataDescriptor_t, y: *mut c_void, hd: cudnnTensorDescriptor_t, hx: *const c_void, hy: *mut c_void, cd: cudnnTensorDescriptor_t, cx: *const c_void, cy: *mut c_void, wsize: usize, w: *const c_void, _wss: usize, _ws: *mut c_void, rsize: usize, reserve: *mut c_void) {
-        handle(h)?;
-        let r = rnn(d)?;
-        let (xd, yd) = (rdata(xd)?, rdata(yd)?);
-        check_state(r, hd, xd.batch, !hx.is_null() || !hy.is_null())?;
-        check_state(r, cd, xd.batch, r.mode == MODE_LSTM && (!cx.is_null() || !cy.is_null()))?;
-        forward(r, mode == FWD_TRAINING, xd, x as u64, yd, y as u64, hx as u64, hy as u64, cx as u64, cy as u64, w as u64,
-                wsize, reserve as u64, rsize)
-    }
-    fn cudnnRNNBackwardData_v8(h: *mut Handle, d: cudnnRNNDescriptor_t, _dev_lens: *const i32, yd: cudnnRNNDataDescriptor_t, _y: *const c_void, dy: *const c_void, xd: cudnnRNNDataDescriptor_t, dx: *mut c_void, hd: cudnnTensorDescriptor_t, hx: *const c_void, dhy: *const c_void, dhx: *mut c_void, cd: cudnnTensorDescriptor_t, cx: *const c_void, dcy: *const c_void, dcx: *mut c_void, wsize: usize, w: *const c_void, _wss: usize, _ws: *mut c_void, rsize: usize, reserve: *mut c_void) {
-        handle(h)?;
-        let r = rnn(d)?;
-        let (xd, yd) = (rdata(xd)?, rdata(yd)?);
-        check_state(r, hd, xd.batch, !hx.is_null() || !dhy.is_null() || !dhx.is_null())?;
-        check_state(r, cd, xd.batch, r.mode == MODE_LSTM && (!cx.is_null() || !dcy.is_null() || !dcx.is_null()))?;
-        if dx.is_null() || dy.is_null() {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        backward_data(r, yd, dy as u64, xd, dx as u64, hx as u64, dhy as u64, dhx as u64, cx as u64, dcy as u64, dcx as u64,
-                      w as u64, wsize, reserve as u64, rsize)
-    }
-    fn cudnnRNNBackwardWeights_v8(h: *mut Handle, d: cudnnRNNDescriptor_t, add: c_int, _dev_lens: *const i32, xd: cudnnRNNDataDescriptor_t, x: *const c_void, hd: cudnnTensorDescriptor_t, hx: *const c_void, yd: cudnnRNNDataDescriptor_t, _y: *const c_void, wsize: usize, dw: *mut c_void, _wss: usize, _ws: *mut c_void, rsize: usize, reserve: *mut c_void) {
-        handle(h)?;
-        let r = rnn(d)?;
-        let (xd, yd) = (rdata(xd)?, rdata(yd)?);
-        check_state(r, hd, xd.batch, !hx.is_null())?;
-        if dw.is_null() || x.is_null() {
-            return Err(CUDNN_STATUS_BAD_PARAM);
-        }
-        backward_weights(r, add == WGRAD_ADD, xd, x as u64, hx as u64, yd, dw as u64, wsize, reserve as u64, rsize)
-    }
+    backward_weights(r, add == WGRAD_ADD, xd, x as u64, hx as u64, yd, dw as u64, wsize, reserve as u64, rsize)
 }
 
 fn dims3(a: i32, b: i32, c: i32) -> [i32; DIM_MAX] {

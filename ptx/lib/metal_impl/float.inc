@@ -612,6 +612,19 @@
 
     // ---------------------------------------------------------------- comparisons of half types
     // cmp code: 0 eq 1 ne 2 lt 3 le 4 gt 5 ge 6 equ 7 neu 8 ltu 9 leu 10 gtu 11 geu 12 num 13 nan
+    // whether c (-1, 0, 1: a <, ==, > b) satisfies comparison cmpc % 6: eq, ne, lt, le, gt, ge
+    static inline bool cmp_holds(uint32_t cmpc, int c)
+    {
+        switch (cmpc % 6)
+        {
+        case 0: return c == 0;
+        case 1: return c != 0;
+        case 2: return c < 0;
+        case 3: return c <= 0;
+        case 4: return c > 0;
+        default: return c >= 0;
+        }
+    }
     static inline bool f_cmp(uint32_t cmpc, uint32_t t, uint64_t a, uint64_t b, bool ftz)
     {
         if (t_int(t))
@@ -630,15 +643,7 @@
             }
             else
                 c = a < b ? -1 : a > b;
-            switch (cmpc % 6)
-            {
-            case 0: return c == 0;
-            case 1: return c != 0;
-            case 2: return c < 0;
-            case 3: return c <= 0;
-            case 4: return c > 0;
-            default: return c >= 0;
-            }
+            return cmp_holds(cmpc, c);
         }
         if (ftz)
         {
@@ -653,15 +658,7 @@
         if (n)
             return cmpc >= 6;
         int c = xf_cmp(xdec_t(a, t, false), xdec_t(b, t, false));
-        switch (cmpc % 6)
-        {
-        case 0: return c == 0;
-        case 1: return c != 0;
-        case 2: return c < 0;
-        case 3: return c <= 0;
-        case 4: return c > 0;
-        default: return c >= 0;
-        }
+        return cmp_holds(cmpc, c);
     }
     static inline bool bool_op(uint32_t bop, bool v, bool c)
     {

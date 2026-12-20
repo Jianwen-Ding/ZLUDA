@@ -23,8 +23,9 @@
 //! sizes are reported but the workspace is not used. Calls are synchronous; the stream is recorded only.
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
-use crate::blas::{self, cublasHandle_t, Elem};
+use crate::blas::{self, Elem};
 use crate::mlirlib::{grid1, i32a, ptr, read, read_slice, trace, write, write_slice, DevLib, Fault, Tmp};
+use cuda_types::cublas::{cuComplex, cuDoubleComplex, cublasError_t, cublasHandle_t, cublasOperation_t, cublasStatus_t};
 
 /// The solver's own kernels (solver/gen_kernels.py): LU panels, row interchanges, Cholesky diagonal blocks
 pub(crate) static LIB: DevLib = DevLib::new("cuSOLVER", include_bytes!(concat!(env!("OUT_DIR"), "/zluda_solver.agx.o")));
@@ -101,8 +102,9 @@ fn b(st: c_int) -> cusolverStatus_t {
 }
 
 /// a cuBLAS call's status as cuSOLVER's
-fn bl(r: Result<(), c_int>) -> R {
+fn bl(r: blas::R) -> R {
     r.map_err(|e| {
+        let e = e.0.get() as c_int;
         trace("solver", format!("cuBLAS status {e}"));
         b(e)
     })
@@ -118,7 +120,7 @@ unsafe fn hd<'a>(h: cusolverDnHandle_t) -> R<&'a mut Handle> {
 
 impl Handle {
     fn bh(&mut self) -> cublasHandle_t {
-        &mut *self.blas as *mut blas::Handle
+        self.blas.as_handle()
     }
 }
 
@@ -947,31 +949,12 @@ unsafe fn gesvd_opts<T: Elem>(h: &mut Handle, jobu: c_char, jobvt: c_char, m: c_
 
 // ------------------------------------------------------------------------------------------------- entry points
 
-fn status(r: R) -> cusolverStatus_t {
-    match r {
-        Ok(()) => CUSOLVER_STATUS_SUCCESS,
-        Err(e) => e,
-    }
-}
-
 macro_rules! entry {
-    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "system" fn $name($($a: $t),*) -> cusolverStatus_t {
-            if !crate::cuda::library_sync(stringify!($name)) {
-                return CUSOLVER_STATUS_NOT_SUPPORTED;
-            }
-            status((|| -> R { $body })())
-        }
-    )*};
+    ($($f:tt)*) => { library_entries!(cusolverStatus_t, CUSOLVER_STATUS_SUCCESS, CUSOLVER_STATUS_NOT_SUPPORTED; $($f)*); };
 }
 
 unsafe fn lwork(p: *mut c_int, v: c_int) -> R {
-    if p.is_null() {
-        return Err(CUSOLVER_STATUS_INVALID_VALUE);
-    }
-    *p = v.max(1);
-    Ok(())
+    crate::out(p, v.max(1), CUSOLVER_STATUS_INVALID_VALUE)
 }
 
 unsafe fn bytes(dev: *mut usize, host: *mut usize, v: usize) -> R {
@@ -1185,18 +1168,10 @@ entry! {
     }
     fn cusolverDnGetStream(handle: cusolverDnHandle_t, stream: *mut *mut c_void) {
         let h = hd(handle)?;
-        if stream.is_null() {
-            return Err(CUSOLVER_STATUS_INVALID_VALUE);
-        }
-        *stream = h.stream;
-        Ok(())
+        crate::out(stream, h.stream, CUSOLVER_STATUS_INVALID_VALUE)
     }
     fn cusolverGetVersion(version: *mut c_int) {
-        if version.is_null() {
-            return Err(CUSOLVER_STATUS_INVALID_VALUE);
-        }
-        *version = 11600;
-        Ok(())
+        crate::out(version, 11600, CUSOLVER_STATUS_INVALID_VALUE)
     }
     fn cusolverGetProperty(ty: c_int, value: *mut c_int) {
         if value.is_null() {
@@ -1649,18 +1624,18 @@ entry! {
 }
 
 // ----------------------------------------------- cuBLAS's batched LAPACK-style routines (on the same code)
+// (exported by src/blas.rs: cublasSgetrfBatched calls crate::blas::sgetrf_batched, from `cublas` below)
 
 /// a cuSOLVER status as cuBLAS's
-fn cublas_status(r: R) -> c_int {
-    match r {
-        Ok(()) => 0,
-        Err(CUSOLVER_STATUS_NOT_INITIALIZED) => 1,
-        Err(CUSOLVER_STATUS_ALLOC_FAILED) => 3,
-        Err(CUSOLVER_STATUS_INVALID_VALUE) => 7,
-        Err(CUSOLVER_STATUS_NOT_SUPPORTED) => 15,
-        Err(CUSOLVER_STATUS_EXECUTION_FAILED) => 13,
-        Err(_) => 14, // INTERNAL_ERROR
-    }
+fn cublas_status(r: R) -> cublasStatus_t {
+    r.map_err(|e| match e {
+        CUSOLVER_STATUS_NOT_INITIALIZED => cublasError_t::NOT_INITIALIZED,
+        CUSOLVER_STATUS_ALLOC_FAILED => cublasError_t::ALLOC_FAILED,
+        CUSOLVER_STATUS_INVALID_VALUE => cublasError_t::INVALID_VALUE,
+        CUSOLVER_STATUS_NOT_SUPPORTED => cublasError_t::NOT_SUPPORTED,
+        CUSOLVER_STATUS_EXECUTION_FAILED => cublasError_t::EXECUTION_FAILED,
+        _ => cublasError_t::INTERNAL_ERROR,
+    })
 }
 
 /// the matrices of a pointer array (device memory)
@@ -1674,7 +1649,7 @@ unsafe fn ptrs<T>(a: *const *mut T, batch: c_int) -> R<Vec<*mut T>> {
 
 /// cuBLAS's handle checked; the work runs on an internal handle (host pointer mode, whatever the caller's)
 unsafe fn internal(h: cublasHandle_t) -> R<Box<blas::Handle>> {
-    if h.is_null() {
+    if h.0.is_null() {
         return Err(CUSOLVER_STATUS_NOT_INITIALIZED);
     }
     Ok(Box::new(blas::internal_handle()))
@@ -1687,7 +1662,7 @@ unsafe fn getrf_batched<T: Elem>(h: cublasHandle_t, n: c_int, a: *const *mut T, 
         return Err(CUSOLVER_STATUS_INVALID_VALUE);
     }
     for (i, &m) in ptrs(a, batch)?.iter().enumerate() {
-        let (p, r) = getrf::<T>(&mut *ih, n, n, m, lda, !piv.is_null())?;
+        let (p, r) = getrf::<T>(ih.as_handle(), n, n, m, lda, !piv.is_null())?;
         if !piv.is_null() {
             write_slice(piv.add(i * n as usize) as u64, &p).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
         }
@@ -1728,7 +1703,7 @@ unsafe fn getrs_batched<T: Elem>(h: cublasHandle_t, trans: c_int, n: c_int, nrhs
         } else {
             Some(read_slice(piv.add(i * n as usize) as u64, n as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?)
         };
-        getrs::<T>(&mut *ih, trans, n, nrhs, am[i], lda, p.as_deref(), bs[i], ldb)?;
+        getrs::<T>(ih.as_handle(), trans, n, nrhs, am[i], lda, p.as_deref(), bs[i], ldb)?;
     }
     Ok(())
 }
@@ -1764,7 +1739,7 @@ unsafe fn getri_batched<T: Elem>(h: cublasHandle_t, n: c_int, a: *const *mut T, 
         } else {
             Some(read_slice(piv.add(i * n as usize) as u64, n as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?)
         };
-        getrs::<T>(&mut *ih, OP_N, n, n, am[i], lda, p.as_deref(), cm[i], ldc)?;
+        getrs::<T>(ih.as_handle(), OP_N, n, n, am[i], lda, p.as_deref(), cm[i], ldc)?;
     }
     Ok(())
 }
@@ -1786,7 +1761,7 @@ unsafe fn matinv_batched<T: Elem>(h: cublasHandle_t, n: c_int, a: *const *mut T,
             let col: Vec<T> = read_slice(at(am[i], lda, 0, j) as u64, n as usize).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
             write_slice(at(lup, n, 0, j) as u64, &col).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
         }
-        let (p, r) = getrf::<T>(&mut *ih, n, n, lup, n.max(1), true)?;
+        let (p, r) = getrf::<T>(ih.as_handle(), n, n, lup, n.max(1), true)?;
         wr(inf.add(i), r)?;
         if r != 0 {
             continue;
@@ -1797,7 +1772,7 @@ unsafe fn matinv_batched<T: Elem>(h: cublasHandle_t, n: c_int, a: *const *mut T,
             write_slice(at(im[i], ldi, 0, j as c_int) as u64, &id).ok_or(CUSOLVER_STATUS_INVALID_VALUE)?;
             id[j] = T::from_f64(0.0);
         }
-        getrs::<T>(&mut *ih, OP_N, n, n, lup, n.max(1), Some(&p), im[i], ldi)?;
+        getrs::<T>(ih.as_handle(), OP_N, n, n, lup, n.max(1), Some(&p), im[i], ldi)?;
     }
     Ok(())
 }
@@ -1814,47 +1789,85 @@ unsafe fn geqrf_batched<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, a: *cons
     }
     let (am, tm) = (ptrs(a, batch)?, ptrs(tau, batch)?);
     for i in 0..batch as usize {
-        geqrf::<T>(&mut *ih, m, n, am[i], lda, tm[i])?;
+        geqrf::<T>(ih.as_handle(), m, n, am[i], lda, tm[i])?;
     }
     Ok(())
 }
 
-macro_rules! cublas_sd {
-    ($($s:ident $d:ident ($($a:ident: $t:ty),*) => $f:ident($($call:expr),*);)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "system" fn $s($($a: $t),*) -> c_int {
-            type E = f32;
-            if !crate::cuda::library_sync(stringify!($s)) {
-                return 15; // CUBLAS_STATUS_NOT_SUPPORTED
-            }
-            cublas_status($f::<E>($($call),*))
-        }
-        #[no_mangle]
-        pub unsafe extern "system" fn $d($($a: $t),*) -> c_int {
-            type E = f64;
-            if !crate::cuda::library_sync(stringify!($d)) {
-                return 15;
-            }
-            cublas_status($f::<E>($($call),*))
-        }
-    )*};
+pub(crate) unsafe fn sgetrf_batched(h: cublasHandle_t, n: c_int, a: *const *mut f32, lda: c_int, piv: *mut c_int,
+                                    inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(getrf_batched::<f32>(h, n, a, lda, piv, inf, batch))
 }
 
-cublas_sd! {
-    cublasSgetrfBatched cublasDgetrfBatched (h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
-        piv: *mut c_int, inf: *mut c_int, batch: c_int) => getrf_batched(h, n, a as *const *mut E, lda, piv, inf, batch);
-    cublasSgetrsBatched cublasDgetrsBatched (h: cublasHandle_t, trans: c_int, n: c_int, nrhs: c_int,
-        a: *const *mut c_void, lda: c_int, piv: *const c_int, bm: *const *mut c_void, ldb: c_int, inf: *mut c_int,
-        batch: c_int) => getrs_batched(h, trans, n, nrhs, a as *const *mut E, lda, piv, bm as *const *mut E, ldb, inf, batch);
-    cublasSgetriBatched cublasDgetriBatched (h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
-        piv: *const c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, batch: c_int)
-        => getri_batched(h, n, a as *const *mut E, lda, piv, c as *const *mut E, ldc, inf, batch);
-    cublasSmatinvBatched cublasDmatinvBatched (h: cublasHandle_t, n: c_int, a: *const *mut c_void, lda: c_int,
-        ainv: *const *mut c_void, ldi: c_int, inf: *mut c_int, batch: c_int)
-        => matinv_batched(h, n, a as *const *mut E, lda, ainv as *const *mut E, ldi, inf, batch);
-    cublasSgeqrfBatched cublasDgeqrfBatched (h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
-        tau: *const *mut c_void, inf: *mut c_int, batch: c_int)
-        => geqrf_batched(h, m, n, a as *const *mut E, lda, tau as *const *mut E, inf, batch);
+pub(crate) unsafe fn dgetrf_batched(h: cublasHandle_t, n: c_int, a: *const *mut f64, lda: c_int, piv: *mut c_int,
+                                    inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(getrf_batched::<f64>(h, n, a, lda, piv, inf, batch))
+}
+
+pub(crate) unsafe fn sgetrs_batched(h: cublasHandle_t, trans: cublasOperation_t, n: c_int, nrhs: c_int,
+                                    a: *const *const f32, lda: c_int, piv: *const c_int, b: *const *mut f32, ldb: c_int,
+                                    inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(getrs_batched::<f32>(h, trans.0 as c_int, n, nrhs, a as *const *mut f32, lda, piv, b, ldb, inf, batch))
+}
+
+pub(crate) unsafe fn dgetrs_batched(h: cublasHandle_t, trans: cublasOperation_t, n: c_int, nrhs: c_int,
+                                    a: *const *const f64, lda: c_int, piv: *const c_int, b: *const *mut f64, ldb: c_int,
+                                    inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(getrs_batched::<f64>(h, trans.0 as c_int, n, nrhs, a as *const *mut f64, lda, piv, b, ldb, inf, batch))
+}
+
+pub(crate) unsafe fn sgetri_batched(h: cublasHandle_t, n: c_int, a: *const *const f32, lda: c_int, piv: *const c_int,
+                                    c: *const *mut f32, ldc: c_int, inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(getri_batched::<f32>(h, n, a as *const *mut f32, lda, piv, c, ldc, inf, batch))
+}
+
+pub(crate) unsafe fn dgetri_batched(h: cublasHandle_t, n: c_int, a: *const *const f64, lda: c_int, piv: *const c_int,
+                                    c: *const *mut f64, ldc: c_int, inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(getri_batched::<f64>(h, n, a as *const *mut f64, lda, piv, c, ldc, inf, batch))
+}
+
+pub(crate) unsafe fn smatinv_batched(h: cublasHandle_t, n: c_int, a: *const *const f32, lda: c_int,
+                                     ainv: *const *mut f32, ldi: c_int, inf: *mut c_int,
+                                     batch: c_int) -> cublasStatus_t {
+    cublas_status(matinv_batched::<f32>(h, n, a as *const *mut f32, lda, ainv, ldi, inf, batch))
+}
+
+pub(crate) unsafe fn dmatinv_batched(h: cublasHandle_t, n: c_int, a: *const *const f64, lda: c_int,
+                                     ainv: *const *mut f64, ldi: c_int, inf: *mut c_int,
+                                     batch: c_int) -> cublasStatus_t {
+    cublas_status(matinv_batched::<f64>(h, n, a as *const *mut f64, lda, ainv, ldi, inf, batch))
+}
+
+pub(crate) unsafe fn sgeqrf_batched(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut f32, lda: c_int,
+                                    tau: *const *mut f32, inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(geqrf_batched::<f32>(h, m, n, a, lda, tau, inf, batch))
+}
+
+pub(crate) unsafe fn dgeqrf_batched(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut f64, lda: c_int,
+                                    tau: *const *mut f64, inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(geqrf_batched::<f64>(h, m, n, a, lda, tau, inf, batch))
+}
+
+/// cuBLAS's batched LAPACK-style routines, exported by src/blas.rs
+pub(crate) mod cublas {
+    pub(crate) use super::complex::{cgetrf_batched, cgetri_batched, cgetrs_batched, cmatinv_batched, zgetrf_batched,
+                                    zgetri_batched, zgetrs_batched, zmatinv_batched};
+    pub(crate) use super::extra::{cgels_batched, cgeqrf_batched, dgels_batched, sgels_batched, zgels_batched,
+                                  zgeqrf_batched};
+    pub(crate) use super::{dgeqrf_batched, dgetrf_batched, dgetri_batched, dgetrs_batched, dmatinv_batched,
+                           sgeqrf_batched, sgetrf_batched, sgetri_batched, sgetrs_batched, smatinv_batched};
+}
+
+/// the four types' entries of one routine
+macro_rules! sdcz {
+    ($($s:ident $d:ident $c:ident $z:ident ($($a:ident: $t:ty),*) => $f:ident($($call:expr),*);)*) => {
+        entry! {$(
+            fn $s($($a: $t),*) { $f::<Re<f32>>($($call),*) }
+            fn $d($($a: $t),*) { $f::<Re<f64>>($($call),*) }
+            fn $c($($a: $t),*) { $f::<Co<f32>>($($call),*) }
+            fn $z($($a: $t),*) { $f::<Co<f64>>($($call),*) }
+        )*}
+    };
 }
 
 mod complex;

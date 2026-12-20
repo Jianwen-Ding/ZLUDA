@@ -52,9 +52,7 @@ pub fn free(addr: u64) -> bool {
 }
 
 pub fn range(addr: u64) -> Option<(u64, u64)> {
-    let m = mem();
-    let (b, blk) = m.range(..=addr).next_back()?;
-    (addr < b + blk.size.max(1)).then_some((*b, blk.size))
+    crate::backend::containing(&mem(), addr, |b| b.size)
 }
 
 pub fn host_pointer(addr: u64) -> Option<(*mut u8, u64)> {
@@ -212,81 +210,52 @@ pub struct Kernel {
     pub static_shared: u64,
 }
 
-/// Sent allocations: base -> (buffer index, size)
-struct Sent {
-    blocks: BTreeMap<u64, (usize, u64)>,
-}
-
-impl Sent {
-    fn find(&self, v: u64) -> Option<(usize, u64)> {
-        let (b, (i, s)) = self.blocks.range(..=v).next_back()?;
-        (v < b + s.max(&1)).then_some((*i, v - b))
-    }
-}
-
-/// Every 8-byte aligned word of `bytes` that is an address in a known allocation
+/// Every 8-byte aligned word of `bytes`, with its offset
 fn addresses(bytes: &[u8]) -> impl Iterator<Item = (usize, u64)> + '_ {
     bytes.chunks_exact(8).enumerate().map(|(i, w)| (8 * i, u64::from_le_bytes(w.try_into().unwrap())))
 }
 
 impl Kernel {
     pub fn launch(&self, grid: [u32; 3], block: [u32; 3], params: &[u8], dynamic_shared: u32) -> Result<(), String> {
+        use crate::backend::containing;
         let threads: u64 = (0..3).map(|i| grid[i] as u64 * block[i] as u64).product();
         if threads > 1 << 20 {
             return Err(format!("{threads} threads: the AIR service runs at most 1,048,576 per launch"));
         }
         // the allocations reachable from the parameters
+        let blocks: BTreeMap<u64, u64> = mem().iter().map(|(b, k)| (*b, k.size)).collect();
+        let bytes_of = |b: u64| unsafe { std::slice::from_raw_parts(b as *const u8, blocks[&b] as usize) };
+        let owners = |bytes: &[u8]| -> Vec<u64> {
+            addresses(bytes).filter_map(|(_, v)| containing(&blocks, v, |s| *s)).map(|(b, _)| b).collect()
+        };
         let mut reach = BTreeSet::new();
-        let mut todo = vec![];
-        let blocks: Vec<(u64, u64)> = mem().iter().map(|(b, k)| (*b, k.size)).collect();
-        let owner = |v: u64| -> Option<u64> {
-            let i = blocks.partition_point(|(b, _)| *b <= v);
-            (i > 0 && v < blocks[i - 1].0 + blocks[i - 1].1.max(1)).then(|| blocks[i - 1].0)
-        };
-        let scan = |bytes: &[u8], reach: &mut BTreeSet<u64>, todo: &mut Vec<u64>| {
-            for (_, v) in addresses(bytes) {
-                if let Some(b) = owner(v) {
-                    if reach.insert(b) {
-                        todo.push(b);
-                    }
-                }
-            }
-        };
-        scan(params, &mut reach, &mut todo);
+        let mut todo = owners(params);
         while let Some(b) = todo.pop() {
-            let size = blocks.iter().find(|x| x.0 == b).unwrap().1;
-            let bytes = unsafe { std::slice::from_raw_parts(b as *const u8, size as usize) };
-            scan(bytes, &mut reach, &mut todo);
+            if reach.insert(b) {
+                todo.extend(owners(bytes_of(b)));
+            }
         }
-        let total: u64 = reach.iter().map(|b| blocks.iter().find(|x| x.0 == *b).unwrap().1).sum();
+        let total: u64 = reach.iter().map(|b| blocks[b]).sum();
         if total > 16 << 20 {
             return Err(format!("{total} bytes reachable from the parameters: the AIR service takes 16 MiB"));
         }
-        let mut sent = Sent { blocks: BTreeMap::new() };
-        let mut buffers = vec![];
-        for (i, b) in reach.iter().enumerate() {
-            let size = blocks.iter().find(|x| x.0 == *b).unwrap().1;
-            sent.blocks.insert(*b, (i, size));
-            let bytes = unsafe { std::slice::from_raw_parts(*b as *const u8, size as usize) };
-            buffers.push(serde_json::json!({"size": size.max(16), "data": b64_encode(bytes)}));
-        }
+        // sent allocations: base -> (buffer index, size); the parameters are the buffer after them
+        let sent: BTreeMap<u64, (usize, u64)> = reach.iter().enumerate().map(|(i, b)| (*b, (i, blocks[b]))).collect();
+        let find = |v: u64| containing(&sent, v, |x| x.1).map(|(b, _)| (sent[&b].0, v - b));
+        let mut buffers: Vec<_> = sent
+            .iter()
+            .map(|(b, (_, size))| serde_json::json!({"size": size.max(&16), "data": b64_encode(bytes_of(*b))}))
+            .collect();
         let pi = buffers.len();
         let mut pbytes = params.to_vec();
         pbytes.resize(pbytes.len().max(16), 0);
         buffers.push(serde_json::json!({"size": pbytes.len(), "data": b64_encode(&pbytes)}));
         let mut patches = vec![];
-        for (i, (b, (bi, size))) in sent.blocks.iter().enumerate() {
-            debug_assert_eq!(i, *bi);
-            let bytes = unsafe { std::slice::from_raw_parts(*b as *const u8, *size as usize) };
+        for (bi, bytes) in sent.iter().map(|(b, (i, _))| (*i, bytes_of(*b))).chain([(pi, params)]) {
             for (off, v) in addresses(bytes) {
-                if let Some((t, to)) = sent.find(v) {
+                if let Some((t, to)) = find(v) {
                     patches.push(serde_json::json!({"buffer": bi, "offset": off, "target_buffer": t, "target_offset": to}));
                 }
-            }
-        }
-        for (off, v) in addresses(params) {
-            if let Some((t, to)) = sent.find(v) {
-                patches.push(serde_json::json!({"buffer": pi, "offset": off, "target_buffer": t, "target_offset": to}));
             }
         }
         if patches.len() > 4096 {
@@ -317,15 +286,19 @@ impl Kernel {
             }
         }
         let bufs = r["buffers"].as_array().ok_or("AIR service: no buffers in the reply")?;
-        for (k, (b, (bi, size))) in sent.blocks.iter().enumerate() {
-            let rb = bufs.iter().find(|x| x["index"].as_u64() == Some(*bi as u64) || x["buffer"].as_u64() == Some(*bi as u64)).unwrap_or(&bufs[k]);
+        for (b, (bi, size)) in &sent {
+            let rb = bufs
+                .iter()
+                .find(|x| x["index"].as_u64() == Some(*bi as u64) || x["buffer"].as_u64() == Some(*bi as u64))
+                .or(bufs.get(*bi))
+                .ok_or("AIR service: a buffer is missing from the reply")?;
             let data = b64_decode(rb["data"].as_str().ok_or("AIR service: buffer without data")?)?;
             let n = (*size as usize).min(data.len());
             // the stored addresses were the GPU's: the host copy keeps its own
             let mut host = data[..n].to_vec();
-            let orig = unsafe { std::slice::from_raw_parts(*b as *const u8, n) };
+            let orig = &bytes_of(*b)[..n];
             for (off, v) in addresses(orig) {
-                if sent.find(v).is_some() && off + 8 <= n {
+                if find(v).is_some() {
                     host[off..off + 8].copy_from_slice(&orig[off..off + 8]);
                 }
             }

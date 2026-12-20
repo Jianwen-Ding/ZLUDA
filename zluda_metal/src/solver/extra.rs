@@ -411,11 +411,7 @@ unsafe fn ls<F: Field>(h: &mut Handle, m: c_int, n: c_int, nrhs: c_int, a: u64, 
 
 unsafe fn irs_bytes<F: Field>(h: cusolverDnHandle_t, m: c_int, n: c_int, nrhs: c_int, lw: *mut usize) -> R {
     hd(h)?;
-    if lw.is_null() {
-        return Err(CUSOLVER_STATUS_INVALID_VALUE);
-    }
-    *lw = ((m.max(1) * (n.max(1) + nrhs.max(1))) as u64 * esz::<F>()) as usize;
-    Ok(())
+    crate::out(lw, ((m.max(1) * (n.max(1) + nrhs.max(1))) as u64 * esz::<F>()) as usize, CUSOLVER_STATUS_INVALID_VALUE)
 }
 
 /// the <t1><t2>gesv / gels entries and their buffer sizes for one data type (all lower precisions alike)
@@ -478,18 +474,6 @@ irs! { Co<f64> =>
 unsafe fn lw_n(h: cusolverDnHandle_t, n: c_int, lw: *mut c_int) -> R {
     hd(h)?;
     lwork(lw, n.max(1))
-}
-
-/// the four types' entries of one routine
-macro_rules! sdcz {
-    ($($s:ident $d:ident $c:ident $z:ident ($($a:ident: $t:ty),*) => $f:ident($($call:expr),*);)*) => {
-        entry! {$(
-            fn $s($($a: $t),*) { $f::<Re<f32>>($($call),*) }
-            fn $d($($a: $t),*) { $f::<Re<f64>>($($call),*) }
-            fn $c($($a: $t),*) { $f::<Co<f32>>($($call),*) }
-            fn $z($($a: $t),*) { $f::<Co<f64>>($($call),*) }
-        )*}
-    };
 }
 
 unsafe fn lw_f<F: Field>(h: cusolverDnHandle_t, n: c_int, lw: *mut c_int) -> R {
@@ -560,7 +544,7 @@ unsafe fn gels_batched<F: Field>(h: cublasHandle_t, trans: c_int, m: c_int, n: c
     Ok(())
 }
 
-unsafe fn cgeqrf_batched<F: Field>(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
+unsafe fn cx_geqrf_batched<F: Field>(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
                                    tau: *const *mut c_void, inf: *mut c_int, batch: c_int) -> R {
     let mut ih = internal(h)?;
     let bad = if m < 0 { 2 } else if n < 0 { 3 } else if lda < m.max(1) { 5 } else if batch < 0 { 8 } else { 0 };
@@ -572,40 +556,43 @@ unsafe fn cgeqrf_batched<F: Field>(h: cublasHandle_t, m: c_int, n: c_int, a: *co
     }
     let (am, tm) = (ptrs(a, batch)?, ptrs(tau, batch)?);
     for i in 0..batch as usize {
-        F::geqrf(&mut *ih, m, n, am[i] as u64, lda, tm[i] as u64)?;
+        F::geqrf(ih.as_handle(), m, n, am[i] as u64, lda, tm[i] as u64)?;
     }
     Ok(())
 }
 
-macro_rules! cublas_typed {
-    ($($name:ident: [$f:ty] ($($a:ident: $t:ty),*) => $g:ident($($call:expr),*);)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "system" fn $name($($a: $t),*) -> c_int {
-            if !crate::cuda::library_sync(stringify!($name)) {
-                return 15; // CUBLAS_STATUS_NOT_SUPPORTED
-            }
-            cublas_status($g::<$f>($($call),*))
-        }
-    )*};
+pub(crate) unsafe fn cgeqrf_batched(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut cuComplex, lda: c_int,
+                                    tau: *const *mut cuComplex, inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_geqrf_batched::<Co<f32>>(h, m, n, a as _, lda, tau as _, inf, batch))
 }
 
-cublas_typed! {
-    cublasSgelsBatched: [Re<f32>] (h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, nrhs: c_int,
-        a: *const *mut c_void, lda: c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, dinf: *mut c_int,
-        batch: c_int) => gels_batched(h, trans, m, n, nrhs, a, lda, c, ldc, inf, dinf, batch);
-    cublasDgelsBatched: [Re<f64>] (h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, nrhs: c_int,
-        a: *const *mut c_void, lda: c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, dinf: *mut c_int,
-        batch: c_int) => gels_batched(h, trans, m, n, nrhs, a, lda, c, ldc, inf, dinf, batch);
-    cublasCgelsBatched: [Co<f32>] (h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, nrhs: c_int,
-        a: *const *mut c_void, lda: c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, dinf: *mut c_int,
-        batch: c_int) => gels_batched(h, trans, m, n, nrhs, a, lda, c, ldc, inf, dinf, batch);
-    cublasZgelsBatched: [Co<f64>] (h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, nrhs: c_int,
-        a: *const *mut c_void, lda: c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, dinf: *mut c_int,
-        batch: c_int) => gels_batched(h, trans, m, n, nrhs, a, lda, c, ldc, inf, dinf, batch);
-    cublasCgeqrfBatched: [Co<f32>] (h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
-        tau: *const *mut c_void, inf: *mut c_int, batch: c_int) => cgeqrf_batched(h, m, n, a, lda, tau, inf, batch);
-    cublasZgeqrfBatched: [Co<f64>] (h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
-        tau: *const *mut c_void, inf: *mut c_int, batch: c_int) => cgeqrf_batched(h, m, n, a, lda, tau, inf, batch);
+pub(crate) unsafe fn zgeqrf_batched(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut cuDoubleComplex, lda: c_int,
+                                    tau: *const *mut cuDoubleComplex, inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_geqrf_batched::<Co<f64>>(h, m, n, a as _, lda, tau as _, inf, batch))
+}
+
+pub(crate) unsafe fn sgels_batched(h: cublasHandle_t, trans: cublasOperation_t, m: c_int, n: c_int, nrhs: c_int,
+                                   a: *const *mut f32, lda: c_int, c: *const *mut f32, ldc: c_int, inf: *mut c_int,
+                                   dinf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(gels_batched::<Re<f32>>(h, trans.0 as c_int, m, n, nrhs, a as _, lda, c as _, ldc, inf, dinf, batch))
+}
+
+pub(crate) unsafe fn dgels_batched(h: cublasHandle_t, trans: cublasOperation_t, m: c_int, n: c_int, nrhs: c_int,
+                                   a: *const *mut f64, lda: c_int, c: *const *mut f64, ldc: c_int, inf: *mut c_int,
+                                   dinf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(gels_batched::<Re<f64>>(h, trans.0 as c_int, m, n, nrhs, a as _, lda, c as _, ldc, inf, dinf, batch))
+}
+
+pub(crate) unsafe fn cgels_batched(h: cublasHandle_t, trans: cublasOperation_t, m: c_int, n: c_int, nrhs: c_int,
+                                   a: *const *mut cuComplex, lda: c_int, c: *const *mut cuComplex, ldc: c_int,
+                                   inf: *mut c_int, dinf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(gels_batched::<Co<f32>>(h, trans.0 as c_int, m, n, nrhs, a as _, lda, c as _, ldc, inf, dinf, batch))
+}
+
+pub(crate) unsafe fn zgels_batched(h: cublasHandle_t, trans: cublasOperation_t, m: c_int, n: c_int, nrhs: c_int,
+                                   a: *const *mut cuDoubleComplex, lda: c_int, c: *const *mut cuDoubleComplex,
+                                   ldc: c_int, inf: *mut c_int, dinf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(gels_batched::<Co<f64>>(h, trans.0 as c_int, m, n, nrhs, a as _, lda, c as _, ldc, inf, dinf, batch))
 }
 
 // ------------------------------------------------------------------ eigenvalue ranges (syevdx, sygvdx)
@@ -696,11 +683,7 @@ unsafe fn evx_entry<F: Field>(h: cusolverDnHandle_t, itype: c_int, jobz: c_int, 
 
 /// meig: host memory
 unsafe fn meig_out<T>(p: *mut T, v: T) -> R {
-    if p.is_null() {
-        return Err(CUSOLVER_STATUS_INVALID_VALUE);
-    }
-    *p = v;
-    Ok(())
+    crate::out(p, v, CUSOLVER_STATUS_INVALID_VALUE)
 }
 
 macro_rules! evx_entries {
@@ -1636,19 +1619,6 @@ unsafe fn sytri_entry<F: Sym>(h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *
     info(inf, r)
 }
 
-/// a generic API routine for the data type, of the Sym routines
-macro_rules! by_sym {
-    ($dt:expr, $f:ident, $($a:expr),*) => {
-        match $dt {
-            CUDA_R_32F => $f::<Re<f32>>($($a),*),
-            CUDA_R_64F => $f::<Re<f64>>($($a),*),
-            complex::CUDA_C_32F => $f::<Co<f32>>($($a),*),
-            complex::CUDA_C_64F => $f::<Co<f64>>($($a),*),
-            _ => Err(CUSOLVER_STATUS_NOT_SUPPORTED),
-        }
-    };
-}
-
 sdcz! {
     cusolverDnSsytrf_bufferSize cusolverDnDsytrf_bufferSize cusolverDnCsytrf_bufferSize cusolverDnZsytrf_bufferSize
         (h: cusolverDnHandle_t, n: c_int, _a: *mut c_void, _lda: c_int, lw: *mut c_int) => lw_f(h, n, lw);
@@ -1686,7 +1656,7 @@ entry! {
     fn cusolverDnXsytrf(h: cusolverDnHandle_t, _p: cusolverDnParams_t, uplo: c_int, n: i64, ta: c_int, a: *mut c_void,
                         lda: i64, ipiv: *mut i64, _tc: c_int, _bd: *mut c_void, _sd: usize, _bh: *mut c_void,
                         _sh: usize, inf: *mut c_int) {
-        by_sym!(ta, sytrf_entry, h, uplo, n, a, lda, ipiv as u64, true, inf)
+        by_field!(ta, sytrf_entry, h, uplo, n, a, lda, ipiv as u64, true, inf)
     }
     fn cusolverDnXsytrs_bufferSize(h: cusolverDnHandle_t, _uplo: c_int, n: i64, _nrhs: i64, _ta: c_int,
                                    _a: *const c_void, _lda: i64, _ipiv: *const i64, _tb: c_int, _b: *const c_void,
@@ -1700,7 +1670,7 @@ entry! {
         if tb != ta {
             return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
         }
-        by_sym!(ta, sytrs_entry, h, uplo, n, nrhs, a, lda, ipiv as u64, true, b, ldb, inf)
+        by_field!(ta, sytrs_entry, h, uplo, n, nrhs, a, lda, ipiv as u64, true, b, ldb, inf)
     }
 }
 

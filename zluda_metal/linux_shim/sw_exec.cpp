@@ -1030,7 +1030,6 @@ void canonicalNaNs(Module &m)
 
 void promoteBFloat(Module &m)
 {
-    LLVMContext &c = m.getContext();
     auto isBF = [](Type *t) { return t->getScalarType()->isBFloatTy(); };
     auto shape = [](Type *like, Type *scalar) -> Type * {
         if (auto *vt = dyn_cast<VectorType>(like))

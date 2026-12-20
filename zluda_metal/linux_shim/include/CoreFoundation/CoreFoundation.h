@@ -21,3 +21,4 @@ void CFRelease(CFTypeRef cf);
 }
 #endif
 #include <math.h> // Apple's CoreFoundation pulls in <math.h> (INFINITY, ...)
+#include <dispatch/dispatch.h> // and <dispatch/dispatch.h> (CFStream.h): metal-cpp uses dispatch_data_t / dispatch_queue_t

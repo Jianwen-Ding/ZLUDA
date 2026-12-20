@@ -19,41 +19,211 @@
 #![allow(non_snake_case, dead_code, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
+use cuda_types::cublas::*;
+use crate::solver::cublas::*;
 use std::collections::HashMap;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
-pub type cublasStatus_t = c_int;
-pub const CUBLAS_STATUS_SUCCESS: cublasStatus_t = 0;
-pub const CUBLAS_STATUS_NOT_INITIALIZED: cublasStatus_t = 1;
-pub const CUBLAS_STATUS_ALLOC_FAILED: cublasStatus_t = 3;
-pub const CUBLAS_STATUS_INVALID_VALUE: cublasStatus_t = 7;
-pub const CUBLAS_STATUS_ARCH_MISMATCH: cublasStatus_t = 8;
-pub const CUBLAS_STATUS_MAPPING_ERROR: cublasStatus_t = 11;
-pub const CUBLAS_STATUS_EXECUTION_FAILED: cublasStatus_t = 13;
-pub const CUBLAS_STATUS_INTERNAL_ERROR: cublasStatus_t = 14;
-pub const CUBLAS_STATUS_NOT_SUPPORTED: cublasStatus_t = 15;
+// Every entry point of cuda_types' cuBLAS declarations is exported (as upstream ZLUDA's zluda_blas does); the ones
+// listed below call `crate::blas::<name>` (cublas_normalize_fn), the rest return NOT_SUPPORTED.
+macro_rules! unimplemented {
+    ($($abi:literal fn $fn_name:ident( $($arg_id:ident : $arg_type:ty),* ) -> $ret_type:ty;)*) => {
+        $(
+            #[cfg_attr(not(test), no_mangle)]
+            #[allow(improper_ctypes_definitions, unused_variables)]
+            pub unsafe extern $abi fn $fn_name ( $( $arg_id : $arg_type),* ) -> $ret_type {
+                Err(cublasError_t::NOT_SUPPORTED)
+            }
+        )*
+    };
+}
 
-const OP_N: c_int = 0;
-const OP_T: c_int = 1;
-const OP_C: c_int = 2;
-const POINTER_MODE_DEVICE: c_int = 1;
+macro_rules! implemented {
+    ($($abi:literal fn $fn_name:ident( $($arg_id:ident : $arg_type:ty),* ) -> $ret_type:ty;)*) => {
+        $(
+            #[cfg_attr(not(test), no_mangle)]
+            #[allow(improper_ctypes_definitions)]
+            pub unsafe extern $abi fn $fn_name ( $( $arg_id : $arg_type),* ) -> $ret_type {
+                // the work already queued on the context's streams comes first (stream order); refused during a
+                // capture
+                if !crate::cuda::library_sync(stringify!($fn_name)) {
+                    return Err(cublasError_t::NOT_SUPPORTED);
+                }
+                cuda_macros::cublas_normalize_fn!( crate::blas::$fn_name )(
+                    $(zluda_common::FromCuda::<_, cublasError_t>::from_cuda(&$arg_id)?),*
+                )
+            }
+        )*
+    };
+}
 
-// cudaDataType_t
-const CUDA_R_32F: c_int = 0;
-const CUDA_R_64F: c_int = 1;
-const CUDA_R_16F: c_int = 2;
-const CUDA_R_16BF: c_int = 14;
-const CUDA_R_8I: c_int = 3;
-const CUDA_R_32I: c_int = 10;
+/// the status strings, the runtime version and cublasXerbla: the arguments as they come, no synchronization
+macro_rules! implemented_unmapped {
+    ($($abi:literal fn $fn_name:ident( $($arg_id:ident : $arg_type:ty),* ) -> $ret_type:ty;)*) => {
+        $(
+            #[cfg_attr(not(test), no_mangle)]
+            #[allow(improper_ctypes_definitions)]
+            pub unsafe extern $abi fn $fn_name ( $( $arg_id : $arg_type),* ) -> $ret_type {
+                cuda_macros::cublas_normalize_fn!( crate::blas::$fn_name ) ( $( $arg_id ),* )
+            }
+        )*
+    };
+}
+
+cuda_macros::cublas_function_declarations!(
+    unimplemented,
+    implemented_unmapped
+        <= [
+            cublasGetCudartVersion, cublasGetStatusName, cublasGetStatusString, cublasXerbla,
+        ],
+    implemented
+        <= [
+            cublasAsumEx, cublasAsumEx_64, cublasAxpyEx, cublasAxpyEx_64, cublasCaxpy_v2, cublasCaxpy_v2_64,
+            cublasCcopy_v2, cublasCcopy_v2_64, cublasCdgmm, cublasCdgmm_64, cublasCdotc_v2, cublasCdotc_v2_64,
+            cublasCdotu_v2, cublasCdotu_v2_64, cublasCgbmv_v2, cublasCgbmv_v2_64, cublasCgeam, cublasCgeam_64,
+            cublasCgelsBatched, cublasCgemm3m, cublasCgemm3mBatched, cublasCgemm3mBatched_64, cublasCgemm3mEx,
+            cublasCgemm3mEx_64, cublasCgemm3mStridedBatched, cublasCgemm3mStridedBatched_64, cublasCgemm3m_64,
+            cublasCgemmBatched, cublasCgemmBatched_64, cublasCgemmEx, cublasCgemmEx_64, cublasCgemmStridedBatched,
+            cublasCgemmStridedBatched_64, cublasCgemm_v2, cublasCgemm_v2_64, cublasCgemvBatched, cublasCgemvBatched_64,
+            cublasCgemvStridedBatched, cublasCgemvStridedBatched_64, cublasCgemv_v2, cublasCgemv_v2_64,
+            cublasCgeqrfBatched, cublasCgerc_v2, cublasCgerc_v2_64, cublasCgeru_v2, cublasCgeru_v2_64,
+            cublasCgetrfBatched, cublasCgetriBatched, cublasCgetrsBatched, cublasChbmv_v2, cublasChbmv_v2_64,
+            cublasChemm_v2, cublasChemm_v2_64, cublasChemv_v2, cublasChemv_v2_64, cublasCher2_v2, cublasCher2_v2_64,
+            cublasCher2k_v2, cublasCher2k_v2_64, cublasCher_v2, cublasCher_v2_64, cublasCherk3mEx, cublasCherk3mEx_64,
+            cublasCherkEx, cublasCherkEx_64, cublasCherk_v2, cublasCherk_v2_64, cublasCherkx, cublasCherkx_64,
+            cublasChpmv_v2, cublasChpmv_v2_64, cublasChpr2_v2, cublasChpr2_v2_64, cublasChpr_v2, cublasChpr_v2_64,
+            cublasCmatinvBatched, cublasCopyEx, cublasCopyEx_64, cublasCreate_v2, cublasCrot_v2, cublasCrot_v2_64,
+            cublasCrotg_v2, cublasCscal_v2, cublasCscal_v2_64, cublasCsrot_v2, cublasCsrot_v2_64, cublasCsscal_v2,
+            cublasCsscal_v2_64, cublasCswap_v2, cublasCswap_v2_64, cublasCsymm_v2, cublasCsymm_v2_64, cublasCsymv_v2,
+            cublasCsymv_v2_64, cublasCsyr2_v2, cublasCsyr2_v2_64, cublasCsyr2k_v2, cublasCsyr2k_v2_64, cublasCsyr_v2,
+            cublasCsyr_v2_64, cublasCsyrk3mEx, cublasCsyrk3mEx_64, cublasCsyrkEx, cublasCsyrkEx_64, cublasCsyrk_v2,
+            cublasCsyrk_v2_64, cublasCsyrkx, cublasCsyrkx_64, cublasCtbmv_v2, cublasCtbmv_v2_64, cublasCtbsv_v2,
+            cublasCtbsv_v2_64, cublasCtpmv_v2, cublasCtpmv_v2_64, cublasCtpsv_v2, cublasCtpsv_v2_64, cublasCtpttr,
+            cublasCtrmm_v2, cublasCtrmm_v2_64, cublasCtrmv_v2, cublasCtrmv_v2_64, cublasCtrsmBatched,
+            cublasCtrsmBatched_64, cublasCtrsm_v2, cublasCtrsm_v2_64, cublasCtrsv_v2, cublasCtrsv_v2_64, cublasCtrttp,
+            cublasDasum_v2, cublasDasum_v2_64, cublasDaxpy_v2, cublasDaxpy_v2_64, cublasDcopy_v2, cublasDcopy_v2_64,
+            cublasDdgmm, cublasDdgmm_64, cublasDdot_v2, cublasDdot_v2_64, cublasDestroy_v2, cublasDgbmv_v2,
+            cublasDgbmv_v2_64, cublasDgeam, cublasDgeam_64, cublasDgelsBatched, cublasDgemmBatched,
+            cublasDgemmBatched_64, cublasDgemmGroupedBatched, cublasDgemmGroupedBatched_64, cublasDgemmStridedBatched,
+            cublasDgemmStridedBatched_64, cublasDgemm_v2, cublasDgemm_v2_64, cublasDgemvBatched, cublasDgemvBatched_64,
+            cublasDgemvStridedBatched, cublasDgemvStridedBatched_64, cublasDgemv_v2, cublasDgemv_v2_64,
+            cublasDgeqrfBatched, cublasDger_v2, cublasDger_v2_64, cublasDgetrfBatched, cublasDgetriBatched,
+            cublasDgetrsBatched, cublasDmatinvBatched, cublasDnrm2_v2, cublasDnrm2_v2_64, cublasDotEx, cublasDotEx_64,
+            cublasDotcEx, cublasDotcEx_64, cublasDrot_v2, cublasDrot_v2_64, cublasDrotg_v2, cublasDrotm_v2,
+            cublasDrotm_v2_64, cublasDrotmg_v2, cublasDsbmv_v2, cublasDsbmv_v2_64, cublasDscal_v2, cublasDscal_v2_64,
+            cublasDspmv_v2, cublasDspmv_v2_64, cublasDspr2_v2, cublasDspr2_v2_64, cublasDspr_v2, cublasDspr_v2_64,
+            cublasDswap_v2, cublasDswap_v2_64, cublasDsymm_v2, cublasDsymm_v2_64, cublasDsymv_v2, cublasDsymv_v2_64,
+            cublasDsyr2_v2, cublasDsyr2_v2_64, cublasDsyr2k_v2, cublasDsyr2k_v2_64, cublasDsyr_v2, cublasDsyr_v2_64,
+            cublasDsyrk_v2, cublasDsyrk_v2_64, cublasDsyrkx, cublasDsyrkx_64, cublasDtbmv_v2, cublasDtbmv_v2_64,
+            cublasDtbsv_v2, cublasDtbsv_v2_64, cublasDtpmv_v2, cublasDtpmv_v2_64, cublasDtpsv_v2, cublasDtpsv_v2_64,
+            cublasDtpttr, cublasDtrmm_v2, cublasDtrmm_v2_64, cublasDtrmv_v2, cublasDtrmv_v2_64, cublasDtrsmBatched,
+            cublasDtrsmBatched_64, cublasDtrsm_v2, cublasDtrsm_v2_64, cublasDtrsv_v2, cublasDtrsv_v2_64, cublasDtrttp,
+            cublasDzasum_v2, cublasDzasum_v2_64, cublasDznrm2_v2, cublasDznrm2_v2_64, cublasGemmBatchedEx,
+            cublasGemmBatchedEx_64, cublasGemmEx, cublasGemmEx_64, cublasGemmGroupedBatchedEx,
+            cublasGemmGroupedBatchedEx_64, cublasGemmStridedBatchedEx, cublasGemmStridedBatchedEx_64,
+            cublasGetAtomicsMode, cublasGetEmulationStrategy, cublasGetLoggerCallback, cublasGetMathMode,
+            cublasGetMatrix, cublasGetMatrixAsync, cublasGetMatrixAsync_64, cublasGetMatrix_64,
+            cublasGetPointerMode_v2, cublasGetProperty, cublasGetSmCountTarget, cublasGetStream_v2, cublasGetVector,
+            cublasGetVectorAsync, cublasGetVectorAsync_64, cublasGetVector_64, cublasGetVersion_v2,
+            cublasHSHgemvBatched, cublasHSHgemvBatched_64, cublasHSHgemvStridedBatched, cublasHSHgemvStridedBatched_64,
+            cublasHSSgemvBatched, cublasHSSgemvBatched_64, cublasHSSgemvStridedBatched, cublasHSSgemvStridedBatched_64,
+            cublasHgemm, cublasHgemmBatched, cublasHgemmBatched_64, cublasHgemmStridedBatched,
+            cublasHgemmStridedBatched_64, cublasHgemm_64, cublasIamaxEx, cublasIamaxEx_64, cublasIaminEx,
+            cublasIaminEx_64, cublasIcamax_v2, cublasIcamax_v2_64, cublasIcamin_v2, cublasIcamin_v2_64,
+            cublasIdamax_v2, cublasIdamax_v2_64, cublasIdamin_v2, cublasIdamin_v2_64, cublasIsamax_v2,
+            cublasIsamax_v2_64, cublasIsamin_v2, cublasIsamin_v2_64, cublasIzamax_v2, cublasIzamax_v2_64,
+            cublasIzamin_v2, cublasIzamin_v2_64, cublasLoggerConfigure, cublasNrm2Ex, cublasNrm2Ex_64, cublasRotEx,
+            cublasRotEx_64, cublasRotgEx, cublasRotmEx, cublasRotmEx_64, cublasRotmgEx, cublasSasum_v2,
+            cublasSasum_v2_64, cublasSaxpy_v2, cublasSaxpy_v2_64, cublasScalEx, cublasScalEx_64, cublasScasum_v2,
+            cublasScasum_v2_64, cublasScnrm2_v2, cublasScnrm2_v2_64, cublasScopy_v2, cublasScopy_v2_64, cublasSdgmm,
+            cublasSdgmm_64, cublasSdot_v2, cublasSdot_v2_64, cublasSetAtomicsMode, cublasSetEmulationStrategy,
+            cublasSetLoggerCallback, cublasSetMathMode, cublasSetMatrix, cublasSetMatrixAsync, cublasSetMatrixAsync_64,
+            cublasSetMatrix_64, cublasSetPointerMode_v2, cublasSetSmCountTarget, cublasSetStream_v2, cublasSetVector,
+            cublasSetVectorAsync, cublasSetVectorAsync_64, cublasSetVector_64, cublasSetWorkspace_v2, cublasSgbmv_v2,
+            cublasSgbmv_v2_64, cublasSgeam, cublasSgeam_64, cublasSgelsBatched, cublasSgemmBatched,
+            cublasSgemmBatched_64, cublasSgemmEx, cublasSgemmEx_64, cublasSgemmGroupedBatched,
+            cublasSgemmGroupedBatched_64, cublasSgemmStridedBatched, cublasSgemmStridedBatched_64, cublasSgemm_v2,
+            cublasSgemm_v2_64, cublasSgemvBatched, cublasSgemvBatched_64, cublasSgemvStridedBatched,
+            cublasSgemvStridedBatched_64, cublasSgemv_v2, cublasSgemv_v2_64, cublasSgeqrfBatched, cublasSger_v2,
+            cublasSger_v2_64, cublasSgetrfBatched, cublasSgetriBatched, cublasSgetrsBatched, cublasSmatinvBatched,
+            cublasSnrm2_v2, cublasSnrm2_v2_64, cublasSrot_v2, cublasSrot_v2_64, cublasSrotg_v2, cublasSrotm_v2,
+            cublasSrotm_v2_64, cublasSrotmg_v2, cublasSsbmv_v2, cublasSsbmv_v2_64, cublasSscal_v2, cublasSscal_v2_64,
+            cublasSspmv_v2, cublasSspmv_v2_64, cublasSspr2_v2, cublasSspr2_v2_64, cublasSspr_v2, cublasSspr_v2_64,
+            cublasSswap_v2, cublasSswap_v2_64, cublasSsymm_v2, cublasSsymm_v2_64, cublasSsymv_v2, cublasSsymv_v2_64,
+            cublasSsyr2_v2, cublasSsyr2_v2_64, cublasSsyr2k_v2, cublasSsyr2k_v2_64, cublasSsyr_v2, cublasSsyr_v2_64,
+            cublasSsyrk_v2, cublasSsyrk_v2_64, cublasSsyrkx, cublasSsyrkx_64, cublasStbmv_v2, cublasStbmv_v2_64,
+            cublasStbsv_v2, cublasStbsv_v2_64, cublasStpmv_v2, cublasStpmv_v2_64, cublasStpsv_v2, cublasStpsv_v2_64,
+            cublasStpttr, cublasStrmm_v2, cublasStrmm_v2_64, cublasStrmv_v2, cublasStrmv_v2_64, cublasStrsmBatched,
+            cublasStrsmBatched_64, cublasStrsm_v2, cublasStrsm_v2_64, cublasStrsv_v2, cublasStrsv_v2_64, cublasStrttp,
+            cublasSwapEx, cublasSwapEx_64, cublasTSSgemvBatched, cublasTSSgemvBatched_64, cublasTSSgemvStridedBatched,
+            cublasTSSgemvStridedBatched_64, cublasTSTgemvBatched, cublasTSTgemvBatched_64, cublasTSTgemvStridedBatched,
+            cublasTSTgemvStridedBatched_64, cublasZaxpy_v2, cublasZaxpy_v2_64, cublasZcopy_v2, cublasZcopy_v2_64,
+            cublasZdgmm, cublasZdgmm_64, cublasZdotc_v2, cublasZdotc_v2_64, cublasZdotu_v2, cublasZdotu_v2_64,
+            cublasZdrot_v2, cublasZdrot_v2_64, cublasZdscal_v2, cublasZdscal_v2_64, cublasZgbmv_v2, cublasZgbmv_v2_64,
+            cublasZgeam, cublasZgeam_64, cublasZgelsBatched, cublasZgemm3m, cublasZgemm3m_64, cublasZgemmBatched,
+            cublasZgemmBatched_64, cublasZgemmStridedBatched, cublasZgemmStridedBatched_64, cublasZgemm_v2,
+            cublasZgemm_v2_64, cublasZgemvBatched, cublasZgemvBatched_64, cublasZgemvStridedBatched,
+            cublasZgemvStridedBatched_64, cublasZgemv_v2, cublasZgemv_v2_64, cublasZgeqrfBatched, cublasZgerc_v2,
+            cublasZgerc_v2_64, cublasZgeru_v2, cublasZgeru_v2_64, cublasZgetrfBatched, cublasZgetriBatched,
+            cublasZgetrsBatched, cublasZhbmv_v2, cublasZhbmv_v2_64, cublasZhemm_v2, cublasZhemm_v2_64, cublasZhemv_v2,
+            cublasZhemv_v2_64, cublasZher2_v2, cublasZher2_v2_64, cublasZher2k_v2, cublasZher2k_v2_64, cublasZher_v2,
+            cublasZher_v2_64, cublasZherk_v2, cublasZherk_v2_64, cublasZherkx, cublasZherkx_64, cublasZhpmv_v2,
+            cublasZhpmv_v2_64, cublasZhpr2_v2, cublasZhpr2_v2_64, cublasZhpr_v2, cublasZhpr_v2_64,
+            cublasZmatinvBatched, cublasZrot_v2, cublasZrot_v2_64, cublasZrotg_v2, cublasZscal_v2, cublasZscal_v2_64,
+            cublasZswap_v2, cublasZswap_v2_64, cublasZsymm_v2, cublasZsymm_v2_64, cublasZsymv_v2, cublasZsymv_v2_64,
+            cublasZsyr2_v2, cublasZsyr2_v2_64, cublasZsyr2k_v2, cublasZsyr2k_v2_64, cublasZsyr_v2, cublasZsyr_v2_64,
+            cublasZsyrk_v2, cublasZsyrk_v2_64, cublasZsyrkx, cublasZsyrkx_64, cublasZtbmv_v2, cublasZtbmv_v2_64,
+            cublasZtbsv_v2, cublasZtbsv_v2_64, cublasZtpmv_v2, cublasZtpmv_v2_64, cublasZtpsv_v2, cublasZtpsv_v2_64,
+            cublasZtpttr, cublasZtrmm_v2, cublasZtrmm_v2_64, cublasZtrmv_v2, cublasZtrmv_v2_64, cublasZtrsmBatched,
+            cublasZtrsmBatched_64, cublasZtrsm_v2, cublasZtrsm_v2_64, cublasZtrsv_v2, cublasZtrsv_v2_64, cublasZtrttp,
+        ]
+);
+
+/// Entry points cuda_types does not declare (cublasXt, the fixed-point emulation settings), exported as the
+/// declared ones
+macro_rules! undeclared {
+    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "system" fn $name($($a: $t),*) -> cublasStatus_t {
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return Err(cublasError_t::NOT_SUPPORTED);
+            }
+            $body
+        }
+    )*};
+}
+
+/// The cuBLAS release this library stands in for (libcublas.so.12): cublasGetVersion and cublasGetProperty
+const VERSION: (c_int, c_int, c_int) = (12, 4, 0);
+/// The CUDA runtime version cublasGetCudartVersion reports
+const CUDART_VERSION: usize = 12040;
+
+// the internal routines and the kernels take cuda_types' enum values as integers
+const OP_N: c_int = cublasOperation_t::CUBLAS_OP_N.0 as c_int;
+const OP_T: c_int = cublasOperation_t::CUBLAS_OP_T.0 as c_int;
+const OP_C: c_int = cublasOperation_t::CUBLAS_OP_C.0 as c_int;
+const POINTER_MODE_HOST: c_int = cublasPointerMode_t::CUBLAS_POINTER_MODE_HOST.0 as c_int;
+const POINTER_MODE_DEVICE: c_int = cublasPointerMode_t::CUBLAS_POINTER_MODE_DEVICE.0 as c_int;
+
+const CUDA_R_32F: c_int = cudaDataType::CUDA_R_32F.0 as c_int;
+const CUDA_R_64F: c_int = cudaDataType::CUDA_R_64F.0 as c_int;
+const CUDA_R_16F: c_int = cudaDataType::CUDA_R_16F.0 as c_int;
+const CUDA_R_16BF: c_int = cudaDataType::CUDA_R_16BF.0 as c_int;
+const CUDA_R_8I: c_int = cudaDataType::CUDA_R_8I.0 as c_int;
+const CUDA_R_32I: c_int = cudaDataType::CUDA_R_32I.0 as c_int;
+const CUDA_C_32F: c_int = cudaDataType::CUDA_C_32F.0 as c_int;
+const CUDA_C_64F: c_int = cudaDataType::CUDA_C_64F.0 as c_int;
 
 /// A handle for the libraries built on cuBLAS (cuSOLVER): default stream, host pointer mode
 pub(crate) fn internal_handle() -> Handle {
-    Handle { stream: std::ptr::null_mut(), pointer_mode: 0, math_mode: 0, atomics_mode: 0, sm_count_target: 0, emu: [0; 6] }
+    Handle { stream: cuda_types::cuda::CUstream(std::ptr::null_mut()), pointer_mode: POINTER_MODE_HOST, math_mode: 0, atomics_mode: 0,
+             sm_count_target: 0, emu: [0; 6] }
 }
 
+/// zluda_metal's handle data behind cuda_types' opaque cublasHandle_t
 pub struct Handle {
-    stream: *mut c_void,
+    stream: cudaStream_t,
     pointer_mode: c_int,
     math_mode: c_int,
     atomics_mode: c_int,
@@ -62,57 +232,59 @@ pub struct Handle {
     /// mantissa bit offset, mantissa bit count pointer
     emu: [i64; 6],
 }
-pub type cublasHandle_t = *mut Handle;
 
-pub(crate) type R = Result<(), cublasStatus_t>;
-
-fn status(r: R) -> cublasStatus_t {
-    match r {
-        Ok(()) => CUBLAS_STATUS_SUCCESS,
-        Err(e) => e,
+impl Handle {
+    /// this handle as cuda_types' opaque one (the libraries built on cuBLAS run it through the routines here)
+    pub(crate) fn as_handle(&mut self) -> cublasHandle_t {
+        cublasHandle_t((self as *mut Handle).cast())
     }
 }
 
-pub(crate) fn fail(msg: impl std::fmt::Display, st: cublasStatus_t) -> cublasStatus_t {
-    if std::env::var_os("ZLUDA_BLAS_TRACE").is_some() || st == CUBLAS_STATUS_EXECUTION_FAILED {
+/// The data behind a handle (not null: `check`)
+unsafe fn hd<'a>(h: cublasHandle_t) -> &'a mut Handle {
+    &mut *h.0.cast::<Handle>()
+}
+
+pub(crate) type R = cublasStatus_t;
+
+pub(crate) fn fail(msg: impl std::fmt::Display, st: cublasError_t) -> cublasError_t {
+    if std::env::var_os("ZLUDA_BLAS_TRACE").is_some() || st == cublasError_t::EXECUTION_FAILED {
         eprintln!("[zluda blas] {msg}");
     }
     st
 }
 
 /// The kernels (blas/zluda_blas.agx.o), loaded once
-pub(crate) fn library() -> Result<&'static agx::Library, cublasStatus_t> {
+pub(crate) fn library() -> Result<&'static agx::Library, cublasError_t> {
     static LIB: OnceLock<Result<agx::Library, String>> = OnceLock::new();
     LIB.get_or_init(|| agx::Library::from_object(include_bytes!(concat!(env!("OUT_DIR"), "/zluda_blas.agx.o"))))
         .as_ref()
-        .map_err(|e| fail(format!("cannot load the BLAS kernels: {e}"), CUBLAS_STATUS_NOT_INITIALIZED))
+        .map_err(|e| fail(format!("cannot load the BLAS kernels: {e}"), cublasError_t::NOT_INITIALIZED))
 }
 
-fn kernel(name: &str) -> Result<agx::Kernel, cublasStatus_t> {
+fn kernel(name: &str) -> Result<agx::Kernel, cublasError_t> {
     static CACHE: OnceLock<Mutex<HashMap<String, agx::Kernel>>> = OnceLock::new();
     let c = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(k) = c.lock().unwrap().get(name) {
         return Ok(k.clone());
     }
-    let k = library()?.kernel(name).map_err(|e| fail(e, CUBLAS_STATUS_INTERNAL_ERROR))?;
+    let k = library()?.kernel(name).map_err(|e| fail(e, cublasError_t::INTERNAL_ERROR))?;
     c.lock().unwrap().insert(name.to_string(), k.clone());
     Ok(k)
 }
 
 pub(crate) fn launch(name: &str, grid: [u32; 3], block: [u32; 3], args: &[Arg]) -> R {
     if !crate::backend::use_agx() {
-        return Err(fail("cuBLAS needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
+        return Err(fail("cuBLAS needs ZLUDA_METAL_BACKEND=agx", cublasError_t::NOT_SUPPORTED));
     }
     // a context a kernel faulted in (src/cuda.rs, sticky errors) runs nothing more
     if crate::cuda::current_sticky() != 0 {
-        return Err(CUBLAS_STATUS_EXECUTION_FAILED);
+        return Err(cublasError_t::EXECUTION_FAILED);
     }
     // a fault of the kernel is the context's sticky error, reported by the next CUDA call (as an asynchronous
     // cuBLAS launch); an error of the launch itself fails this call
-    match crate::cuda::launch_result(kernel(name)?.launch_args(grid, block, args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CUBLAS_STATUS_EXECUTION_FAILED)),
-    }
+    crate::cuda::launch_result(kernel(name)?.launch_args(grid, block, args, 0))
+        .map_err(|crate::cuda::CUerror(e)| fail(format!("{name}: launch failed ({e})"), cublasError_t::EXECUTION_FAILED))
 }
 
 pub(crate) fn i32v(v: i32) -> Arg<'static> {
@@ -122,13 +294,13 @@ pub(crate) fn i32v(v: i32) -> Arg<'static> {
 /// A device buffer for partial results, freed on drop
 pub(crate) struct Tmp(pub(crate) u64);
 impl Tmp {
-    fn new(bytes: u64) -> Result<Tmp, cublasStatus_t> {
-        agx::alloc(bytes.max(16)).map(Tmp).map_err(|_| CUBLAS_STATUS_ALLOC_FAILED)
+    fn new(bytes: u64) -> Result<Tmp, cublasError_t> {
+        agx::alloc(bytes.max(16)).map(Tmp).map_err(|_| cublasError_t::ALLOC_FAILED)
     }
     /// A buffer of `bytes` zeros, written from the host (a fresh buffer: no launch reads or writes it yet)
-    unsafe fn zeroed(bytes: u64) -> Result<Tmp, cublasStatus_t> {
+    unsafe fn zeroed(bytes: u64) -> Result<Tmp, cublasError_t> {
         let t = Tmp::new(bytes)?;
-        let (p, _) = agx::host_pointer(t.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        let (p, _) = agx::host_pointer(t.0).ok_or(cublasError_t::INTERNAL_ERROR)?;
         std::ptr::write_bytes(p, 0, bytes as usize);
         Ok(t)
     }
@@ -139,29 +311,29 @@ impl Drop for Tmp {
     }
 }
 
-unsafe fn dev_read<T: Copy>(addr: u64) -> Result<T, cublasStatus_t> {
-    let (p, n) = agx::host_pointer(addr).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+unsafe fn dev_read<T: Copy>(addr: u64) -> Result<T, cublasError_t> {
+    let (p, n) = agx::host_pointer(addr).ok_or(cublasError_t::INVALID_VALUE)?;
     if (n as usize) < std::mem::size_of::<T>() {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     Ok(std::ptr::read_unaligned(p as *const T))
 }
 
 unsafe fn dev_write<T: Copy>(addr: u64, v: T) -> R {
-    let (p, n) = agx::host_pointer(addr).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+    let (p, n) = agx::host_pointer(addr).ok_or(cublasError_t::INVALID_VALUE)?;
     if (n as usize) < std::mem::size_of::<T>() {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     std::ptr::write_unaligned(p as *mut T, v);
     Ok(())
 }
 
 /// A scalar argument (alpha, beta) in the handle's pointer mode
-unsafe fn scalar<T: Copy>(h: cublasHandle_t, p: *const T) -> Result<T, cublasStatus_t> {
+unsafe fn scalar<T: Copy>(h: cublasHandle_t, p: *const T) -> Result<T, cublasError_t> {
     if p.is_null() {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
-    if (*h).pointer_mode == POINTER_MODE_DEVICE {
+    if hd(h).pointer_mode == POINTER_MODE_DEVICE {
         dev_read(p as u64)
     } else {
         Ok(*p)
@@ -171,9 +343,9 @@ unsafe fn scalar<T: Copy>(h: cublasHandle_t, p: *const T) -> Result<T, cublasSta
 /// A scalar result in the handle's pointer mode
 unsafe fn result<T: Copy>(h: cublasHandle_t, p: *mut T, v: T) -> R {
     if p.is_null() {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
-    if (*h).pointer_mode == POINTER_MODE_DEVICE {
+    if hd(h).pointer_mode == POINTER_MODE_DEVICE {
         dev_write(p as u64, v)
     } else {
         *p = v;
@@ -182,8 +354,8 @@ unsafe fn result<T: Copy>(h: cublasHandle_t, p: *mut T, v: T) -> R {
 }
 
 fn check(h: cublasHandle_t) -> R {
-    if h.is_null() {
-        Err(CUBLAS_STATUS_NOT_INITIALIZED)
+    if h.0.is_null() {
+        Err(cublasError_t::NOT_INITIALIZED)
     } else {
         Ok(())
     }
@@ -280,7 +452,7 @@ pub(crate) unsafe fn copy_swap<T: Elem>(h: cublasHandle_t, n: c_int, x: *mut T, 
 
 /// op 0 dot, 1 sum of squares, 2 sum of |x|: the sum, in one launch (blocks of 256 threads; the last block to
 /// finish adds the blocks' partial sums)
-unsafe fn reduce<T: Elem>(n: c_int, op: i32, x: u64, incx: c_int, y: u64, incy: c_int) -> Result<T, cublasStatus_t> {
+unsafe fn reduce<T: Elem>(n: c_int, op: i32, x: u64, incx: c_int, y: u64, incy: c_int) -> Result<T, cublasError_t> {
     let sz = std::mem::size_of::<T>() as u64;
     let g = ((n as u32).div_ceil(256)).clamp(1, reduce_blocks());
     let part = Tmp::new(g as u64 * sz)?;
@@ -324,6 +496,11 @@ unsafe fn asum<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r
 
 /// the 1-based index of the first element of largest (min false) / smallest |x|, in one launch
 pub(crate) unsafe fn amax<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, incx: c_int, r: *mut c_int, min: bool) -> R {
+    amax_launch::<T>(h, n, x as u64, incx, r, min as i32)
+}
+
+/// the `amax1` kernel: `mode` bit 0 is min, bit 1 complex elements (|re| + |im| of pairs, `incx` in reals)
+unsafe fn amax_launch<T: Elem>(h: cublasHandle_t, n: c_int, x: u64, incx: c_int, r: *mut c_int, mode: i32) -> R {
     check(h)?;
     if n <= 0 || incx <= 0 {
         return result(h, r, 0);
@@ -334,7 +511,7 @@ pub(crate) unsafe fn amax<T: Elem>(h: cublasHandle_t, n: c_int, x: *const T, inc
     let (cnt, ri) = (Tmp::new(16)?, Tmp::new(16)?);
     dev_write::<u32>(cnt.0, 0)?;
     launch(&format!("{}amax1", T::P), [g, 1, 1], [256, 1, 1], &[
-        i32v(n), i32v(min as i32), Arg::Addr(x as u64), i32v(0), i32v(incx), Arg::Addr(pv.0), Arg::Addr(pi.0),
+        i32v(n), i32v(mode), Arg::Addr(x), i32v(0), i32v(incx), Arg::Addr(pv.0), Arg::Addr(pi.0),
         Arg::Addr(cnt.0), Arg::Addr(ri.0),
     ])?;
     result(h, r, dev_read::<c_int>(ri.0)?)
@@ -379,7 +556,7 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
     if !op_ok(ta) || !op_ok(tb) || m < 0 || n < 0 || k < 0 || batch < 0 || ldc < m.max(1)
         || lda < (if ta == OP_N { m } else { k }).max(1) || ldb < (if tb == OP_N { k } else { n }).max(1)
     {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     if m == 0 || n == 0 || batch == 0 {
         return Ok(());
@@ -412,7 +589,7 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
         }
     }
     if big(sa) || big(sb) || big(sc) || big(sc * batch as i64) || big(ldc as i64 * n as i64) {
-        return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
+        return Err(fail("matrices beyond 2^31 elements are not supported", cublasError_t::NOT_SUPPORTED));
     }
     // int8 operands into an f32 C: dense f16 copies of A and B (int8 is exact in f16), then the f16 -> f32 GEMM;
     // pointer arrays as one GEMM per batch
@@ -587,7 +764,7 @@ unsafe fn gemm_launch_p(name: &str, ta: c_int, tb: c_int, m: c_int, n: c_int, k:
             ]);
         }
         let ones = Tmp::new(ns as u64 * 8)?;
-        let (op, _) = agx::host_pointer(ones.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        let (op, _) = agx::host_pointer(ones.0).ok_or(cublasError_t::INTERNAL_ERROR)?;
         for i in 0..ns as usize {
             std::ptr::copy_nonoverlapping(1f64.to_le_bytes().as_ptr(), op.add(i * 8), 8);
         }
@@ -703,7 +880,7 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
             "f16" => &[0, 0x3c],
             _ => &[0x80, 0x3f],
         };
-        let (p, _) = agx::host_pointer(km.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        let (p, _) = agx::host_pointer(km.0).ok_or(cublasError_t::INTERNAL_ERROR)?;
         std::ptr::write_bytes(p, 0, 64 * esz as usize);
         for row in 0..8 {
             for col in 0..kst {
@@ -751,7 +928,7 @@ unsafe fn gemm_mma(mk: &str, at: &str, half: Option<&str>, g: &Gemm, m: i32, n: 
         diag[64 + i * 9] = be;
     }
     let d = Tmp::new(512)?;
-    let (p, _) = agx::host_pointer(d.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+    let (p, _) = agx::host_pointer(d.0).ok_or(cublasError_t::INTERNAL_ERROR)?;
     std::ptr::copy_nonoverlapping(diag.as_ptr() as *const u8, p, 512);
     let mk = if tile == 32 { mk.replace("gemm_mma_", "gemm_mma32_") } else { mk.to_string() };
     // (tiles past the edge: the kernels that shift them back; aligned shapes keep the plain ones, two GPRs fewer:
@@ -887,14 +1064,14 @@ unsafe fn gemm_batched<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_in
 }
 
 /// The pointer arrays of a batched routine (device memory)
-unsafe fn ptrs(p: *const *const c_void, i: c_int) -> Result<u64, cublasStatus_t> {
+unsafe fn ptrs(p: *const *const c_void, i: c_int) -> Result<u64, cublasError_t> {
     dev_read::<u64>(p as u64 + 8 * i as u64)
 }
 
 /// A pointer array's (first pointer, element stride) when its batch pointers are evenly spaced (a whole number of
 /// esz-byte elements apart, at least `extent` elements for an output: no overlap): a pointer-array call as one
 /// strided-batched call instead of a launch per batch
-unsafe fn uniform(p: *const *const c_void, batch: c_int, esz: u64, extent: i64) -> Result<Option<(u64, i64)>, cublasStatus_t> {
+unsafe fn uniform(p: *const *const c_void, batch: c_int, esz: u64, extent: i64) -> Result<Option<(u64, i64)>, cublasError_t> {
     if batch < 2 {
         return Ok(None);
     }
@@ -935,7 +1112,7 @@ fn half_to_f32(h: u16) -> f32 {
 /// A complex GemmEx: Some(CUDA_C_32F / CUDA_C_64F) when A, B and C are all that type and the compute type is
 /// complex f32's (CUBLAS_COMPUTE_32F 68 / 69 and its fast forms 74..77, or the legacy CUDA_C_32F) or f64's
 /// (CUBLAS_COMPUTE_64F 70 / 71, or CUDA_C_64F); None for real types
-fn complex_ex(at: c_int, bt: c_int, ct: c_int, compute: c_int) -> Result<Option<c_int>, cublasStatus_t> {
+fn complex_ex(at: c_int, bt: c_int, ct: c_int, compute: c_int) -> Result<Option<c_int>, cublasError_t> {
     if !matches!(at, CUDA_C_32F | CUDA_C_64F) && !matches!(ct, CUDA_C_32F | CUDA_C_64F) {
         return Ok(None);
     }
@@ -947,21 +1124,21 @@ fn complex_ex(at: c_int, bt: c_int, ct: c_int, compute: c_int) -> Result<Option<
     if ok {
         Ok(Some(at))
     } else {
-        Err(fail(format!("complex GemmEx: types A {at} B {bt} C {ct}, compute {compute}"), CUBLAS_STATUS_NOT_SUPPORTED))
+        Err(fail(format!("complex GemmEx: types A {at} B {bt} C {ct}, compute {compute}"), cublasError_t::NOT_SUPPORTED))
     }
 }
 
 /// kernel of a GemmEx: (name, alpha / beta bytes) from the data types (A and B alike) and the compute type, and
 /// alpha / beta (of the compute type: half for CUBLAS_COMPUTE_16F)
 unsafe fn gemm_ex_kernel(h: cublasHandle_t, at: c_int, bt: c_int, ct: c_int, compute: c_int, alpha: *const c_void,
-                         beta: *const c_void) -> Result<(String, Vec<u8>, Vec<u8>), cublasStatus_t> {
+                         beta: *const c_void) -> Result<(String, Vec<u8>, Vec<u8>), cublasError_t> {
     if at != bt {
-        return Err(fail(format!("GemmEx with A type {at} and B type {bt}"), CUBLAS_STATUS_NOT_SUPPORTED));
+        return Err(fail(format!("GemmEx with A type {at} and B type {bt}"), cublasError_t::NOT_SUPPORTED));
     }
     // cublasComputeType_t: 16F 64 / 65, 32F 68 / 69 and the fast 74 / 75 / 77, 64F 70 / 71; the legacy API passes
     // a cudaDataType_t
     let half_scalars = matches!(compute, 64 | 65) || (compute == CUDA_R_16F && at == CUDA_R_16F);
-    let f32s = |p: *const c_void| -> Result<Vec<u8>, cublasStatus_t> {
+    let f32s = |p: *const c_void| -> Result<Vec<u8>, cublasError_t> {
         Ok(if half_scalars {
             half_to_f32(scalar(h, p as *const u16)?).to_le_bytes().to_vec()
         } else {
@@ -973,7 +1150,7 @@ unsafe fn gemm_ex_kernel(h: cublasHandle_t, at: c_int, bt: c_int, ct: c_int, com
             // int8 operands, int32 C, int32 arithmetic and scalars: CUBLAS_COMPUTE_32I (72, pedantic 73), or the
             // legacy API's CUDA_R_32I
             if !matches!(compute, 72 | 73 | CUDA_R_32I) {
-                return Err(fail(format!("int8 GemmEx with compute type {compute}"), CUBLAS_STATUS_NOT_SUPPORTED));
+                return Err(fail(format!("int8 GemmEx with compute type {compute}"), cublasError_t::NOT_SUPPORTED));
             }
             let (a, b) = (scalar(h, alpha as *const i32)?, scalar(h, beta as *const i32)?);
             return Ok(("gemm_i8_i32".into(), a.to_le_bytes().to_vec(), b.to_le_bytes().to_vec()));
@@ -990,7 +1167,7 @@ unsafe fn gemm_ex_kernel(h: cublasHandle_t, at: c_int, bt: c_int, ct: c_int, com
         (CUDA_R_16F, CUDA_R_32F) => "gemm_f16_f32".into(),
         (CUDA_R_16BF, CUDA_R_16BF) => "gemm_bf16_bf16".into(),
         (CUDA_R_16BF, CUDA_R_32F) => "gemm_bf16_f32".into(),
-        _ => return Err(fail(format!("GemmEx types A {at} C {ct}"), CUBLAS_STATUS_NOT_SUPPORTED)),
+        _ => return Err(fail(format!("GemmEx types A {at} C {ct}"), cublasError_t::NOT_SUPPORTED)),
     };
     Ok((name, f32s(alpha)?, f32s(beta)?))
 }
@@ -1051,17 +1228,17 @@ pub(crate) unsafe fn unit_lower<T: Elem>(rows: i32, cols: i32, a: u64, lda: i32,
     geam_launch::<T>(rows, cols, mode, T::from_f64(1.0), a, 0, 1, lda, 0, 0, T::default(), a, 0, 0, 0, dst, 0, 1, rows)
 }
 
-fn elems(rows: i32, cols: i32) -> Result<i32, cublasStatus_t> {
+fn elems(rows: i32, cols: i32) -> Result<i32, cublasError_t> {
     let v = rows as i64 * cols as i64;
     if v > i32::MAX as i64 {
-        Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED))
+        Err(fail("matrices beyond 2^31 elements are not supported", cublasError_t::NOT_SUPPORTED))
     } else {
         Ok(v as i32)
     }
 }
 
 /// A rows x cols dense copy (leading dimension rows) of the structured / banded / packed matrix `a`
-unsafe fn expand<T: Elem>(rows: i32, cols: i32, mode: i32, a: u64, lda: i32, kl: i32, ku: i32) -> Result<Tmp, cublasStatus_t> {
+unsafe fn expand<T: Elem>(rows: i32, cols: i32, mode: i32, a: u64, lda: i32, kl: i32, ku: i32) -> Result<Tmp, cublasError_t> {
     let t = Tmp::new(elems(rows, cols)? as u64 * std::mem::size_of::<T>() as u64)?;
     // full storage: the dedicated kernel without geam's band / packed / general index work (ZLUDA_BLAS_EXPFULL=0
     // disables)
@@ -1079,7 +1256,7 @@ unsafe fn expand<T: Elem>(rows: i32, cols: i32, mode: i32, a: u64, lda: i32, kl:
 }
 
 /// A contiguous copy of a vector
-unsafe fn vec_copy<T: Elem>(n: i32, x: u64, incx: i32) -> Result<Tmp, cublasStatus_t> {
+unsafe fn vec_copy<T: Elem>(n: i32, x: u64, incx: i32) -> Result<Tmp, cublasError_t> {
     let t = Tmp::new(n.max(1) as u64 * std::mem::size_of::<T>() as u64)?;
     let (xo, xi) = vec_of(n, incx);
     launch(&format!("{}copy", T::P), [grid1(n, 256), 1, 1], [256, 1, 1], &[
@@ -1219,14 +1396,14 @@ fn rotmg_f64(mut d1: f64, mut d2: f64, mut x1: f64, y1: f64) -> (f64, f64, f64, 
 }
 
 /// A scalar argument that is also a result (rotg, rotmg), in the handle's pointer mode
-unsafe fn sread<T: Copy>(h: cublasHandle_t, p: *const T) -> Result<T, cublasStatus_t> {
+unsafe fn sread<T: Copy>(h: cublasHandle_t, p: *const T) -> Result<T, cublasError_t> {
     scalar(h, p)
 }
 
 unsafe fn rotm<T: Elem>(h: cublasHandle_t, n: c_int, x: *mut T, incx: c_int, y: *mut T, incy: c_int, param: *const T) -> R {
     check(h)?;
     if param.is_null() {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let p: Vec<f64> = (0..5).map(|i| sread(h, param.add(i)).map(|v| v.to_f64())).collect::<Result<_, _>>()?;
     let f = T::from_f64;
@@ -1235,7 +1412,7 @@ unsafe fn rotm<T: Elem>(h: cublasHandle_t, n: c_int, x: *mut T, incx: c_int, y: 
         v if v == -1.0 => [f(p[1]), f(p[2]), f(p[3]), f(p[4])],
         v if v == 0.0 => [f(1.0), f(p[2]), f(p[3]), f(1.0)],
         v if v == 1.0 => [f(p[1]), f(-1.0), f(1.0), f(p[4])],
-        _ => return Err(CUBLAS_STATUS_INVALID_VALUE),
+        _ => return Err(cublasError_t::INVALID_VALUE),
     };
     rot(h, n, x, incx, y, incy, hm)
 }
@@ -1286,7 +1463,7 @@ pub(crate) unsafe fn ger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: 
                        incy: c_int, a: *mut T, lda: c_int) -> R {
     check(h)?;
     if m < 0 || n < 0 || incx == 0 || incy == 0 || lda < m.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let al = scalar(h, alpha)?;
     elems(lda, n)?;
@@ -1297,7 +1474,7 @@ pub(crate) unsafe fn syr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alph
                        incy: c_int, a: *mut T, lda: c_int, two: bool) -> R {
     check(h)?;
     if !uplo_ok(uplo) || n < 0 || incx == 0 || (two && incy == 0) || lda < n.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let al = scalar(h, alpha)?;
     elems(lda, n)?;
@@ -1330,7 +1507,7 @@ unsafe fn gemv_launch_tri<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32,
     let cols = if zero_scalar(&al.bytes(), std::mem::size_of::<T>()) { 0 } else { cols };
     let big = |v: i64| v > i32::MAX as i64 || v < i32::MIN as i64;
     if big(sa) || big(sx) || big(sy) || big(sa * batch as i64) {
-        return Err(fail("matrices beyond 2^31 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
+        return Err(fail("matrices beyond 2^31 elements are not supported", cublasError_t::NOT_SUPPORTED));
     }
     // split the columns: few rows of a long dot product (a SIMD group per row leaves the cores idle) run as a
     // batch of S column chunks, their partial y the columns of a scratch matrix P (a last one for the remaining
@@ -1363,7 +1540,7 @@ unsafe fn gemv_launch_tri<T: Elem>(rows: i32, cols: i32, al: T, a: u64, rs: i32,
                         T::default(), p.0 + s as u64 * rows as u64 * esz, 1, 0, 1)?;
         }
         let ones = Tmp::new(ncol as u64 * esz)?;
-        let (op, _) = agx::host_pointer(ones.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        let (op, _) = agx::host_pointer(ones.0).ok_or(cublasError_t::INTERNAL_ERROR)?;
         let one = T::from_f64(1.0).bytes();
         for i in 0..ncol as usize {
             std::ptr::copy_nonoverlapping(one.as_ptr(), op.add(i * one.len()), one.len());
@@ -1398,7 +1575,7 @@ unsafe fn gemv_sb<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, 
                            batch: c_int) -> R {
     check(h)?;
     if !op_ok(trans) || m < 0 || n < 0 || lda < m.max(1) || incx == 0 || incy == 0 || batch < 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     let (rows, cols) = if trans == OP_N { (m, n) } else { (n, m) };
@@ -1417,7 +1594,7 @@ unsafe fn symv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, n: c_int, k: 
         _ => 0,
     };
     if !uplo_ok(uplo) || n < 0 || k < 0 || lda < ldmin || incx == 0 || incy == 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     if n == 0 {
@@ -1470,7 +1647,7 @@ unsafe fn gbmv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, kl:
                         a: *const T, lda: c_int, x: *const T, incx: c_int, beta: *const T, y: *mut T, incy: c_int) -> R {
     check(h)?;
     if !op_ok(trans) || m < 0 || n < 0 || kl < 0 || ku < 0 || lda < kl + ku + 1 || incx == 0 || incy == 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     if m == 0 || n == 0 {
@@ -1497,7 +1674,7 @@ unsafe fn trmv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int,
         _ => 0,
     };
     if !uplo_ok(uplo) || !op_ok(trans) || !diag_ok(diag) || n < 0 || k < 0 || lda < ldmin || incx == 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     if n == 0 {
         return Ok(());
@@ -1562,7 +1739,7 @@ unsafe fn trsv_launch<T: Elem>(n: i32, a: u64, rs: i32, cs: i32, lower: bool, un
         let nslot = nfull + (tail > 0) as i32;
         let sw = NB as i64 * NB as i64;
         let w = Tmp::new(sw as u64 * nslot as u64 * esz)?;
-        let (wp, _) = agx::host_pointer(w.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        let (wp, _) = agx::host_pointer(w.0).ok_or(cublasError_t::INTERNAL_ERROR)?;
         std::ptr::write_bytes(wp, 0, (sw as u64 * nslot as u64 * esz) as usize);
         let one = T::from_f64(1.0);
         let ob = one.bytes();
@@ -1738,7 +1915,7 @@ unsafe fn trsm_wg<T: Elem>(side: c_int, trans: c_int, lower: bool, unit: bool, m
 unsafe fn trsm_batched<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_int, diag: c_int, m: c_int, n: c_int,
                                 alpha: *const T, a: *const *const T, lda: c_int, b: *const *mut T, ldb: c_int, batch: c_int) -> R {
     if batch < 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let k = if side == SIDE_LEFT { m } else { n };
     let esz = std::mem::size_of::<T>() as u64;
@@ -1748,7 +1925,7 @@ unsafe fn trsm_batched<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, tra
             if !big(sa * batch as i64) && !big(sb * batch as i64) {
                 check(h)?;
                 if !side_ok(side) || !uplo_ok(uplo) || !op_ok(trans) || !diag_ok(diag) || lda < k.max(1) || ldb < m.max(1) {
-                    return Err(CUBLAS_STATUS_INVALID_VALUE);
+                    return Err(cublasError_t::INVALID_VALUE);
                 }
                 let al = scalar(h, alpha)?;
                 let unit = diag == DIAG_UNIT;
@@ -1778,7 +1955,7 @@ unsafe fn trsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int,
         _ => 0,
     };
     if !uplo_ok(uplo) || !op_ok(trans) || !diag_ok(diag) || n < 0 || k < 0 || lda < ldmin || incx == 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     if n == 0 {
         return Ok(());
@@ -1820,7 +1997,7 @@ pub(crate) unsafe fn trsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, 
     check(h)?;
     let k = if side == SIDE_LEFT { m } else { n };
     if !side_ok(side) || !uplo_ok(uplo) || !op_ok(trans) || !diag_ok(diag) || m < 0 || n < 0 || lda < k.max(1) || ldb < m.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let al = scalar(h, alpha)?;
     if m == 0 || n == 0 {
@@ -1877,7 +2054,7 @@ unsafe fn symm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n
     check(h)?;
     let k = if side == SIDE_LEFT { m } else { n };
     if !side_ok(side) || !uplo_ok(uplo) || m < 0 || n < 0 || lda < k.max(1) || ldb < m.max(1) || ldc < m.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     if m == 0 || n == 0 {
@@ -1899,7 +2076,7 @@ pub(crate) unsafe fn syrk<T: Elem>(h: cublasHandle_t, uplo: c_int, trans: c_int,
     check(h)?;
     let rows = if trans == OP_N { n } else { k };
     if !uplo_ok(uplo) || !op_ok(trans) || n < 0 || k < 0 || lda < rows.max(1) || ldb < rows.max(1) || ldc < n.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     if n == 0 {
@@ -1926,7 +2103,7 @@ unsafe fn trmm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_in
     if !side_ok(side) || !uplo_ok(uplo) || !op_ok(trans) || !diag_ok(diag) || m < 0 || n < 0 || lda < k.max(1)
         || ldb < m.max(1) || ldc < m.max(1)
     {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let al = scalar(h, alpha)?;
     if m == 0 || n == 0 {
@@ -1962,11 +2139,11 @@ pub(crate) unsafe fn geam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c
     check(h)?;
     let need = |t: c_int| if t == OP_N { m } else { n };
     if !op_ok(ta) || !op_ok(tb) || m < 0 || n < 0 || lda < need(ta).max(1) || ldb < need(tb).max(1) || ldc < m.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     // in place only as the same matrix
     if (c as u64 == a as u64 && (ta != OP_N || lda != ldc)) || (c as u64 == b as u64 && (tb != OP_N || ldb != ldc)) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     elems(ldc, n)?;
@@ -1980,7 +2157,7 @@ pub(crate) unsafe fn dgmm<T: Elem>(h: cublasHandle_t, side: c_int, m: c_int, n: 
                         c: *mut T, ldc: c_int) -> R {
     check(h)?;
     if !side_ok(side) || m < 0 || n < 0 || lda < m.max(1) || ldc < m.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     elems(ldc.max(lda), n)?;
     let (xo, xi) = vec_of(if side == SIDE_LEFT { m } else { n }, incx);
@@ -2075,7 +2252,7 @@ unsafe fn cgemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, al
                          x: u64, incx: c_int, beta: *const Cx<T>, y: u64, incy: c_int) -> R {
     check(h)?;
     if !op_ok(trans) || m < 0 || n < 0 || lda < m.max(1) || incx == 0 || incy == 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     let (rows, cols) = if trans == OP_N { (m, n) } else { (n, m) };
@@ -2105,7 +2282,7 @@ unsafe fn cgemv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, al
             cgemv_k(rows, rem, conj, al, a, off * cs, rs, cs, 0, x, xo + off * xi, xi, 0, zero, p.0, s * rows, 1, 0, 1)?;
         }
         let ones = Tmp::new(ns as u64 * esz)?;
-        let (op, _) = agx::host_pointer(ones.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+        let (op, _) = agx::host_pointer(ones.0).ok_or(cublasError_t::INTERNAL_ERROR)?;
         for i in 0..ns as usize {
             std::ptr::copy_nonoverlapping(&one as *const Cx<T> as *const u8, op.add(i * esz as usize), esz as usize);
         }
@@ -2146,7 +2323,7 @@ pub(crate) unsafe fn cgemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: 
     if !op_ok(ta) || !op_ok(tb) || m < 0 || n < 0 || k < 0 || batch < 0 || ldc < m.max(1)
         || lda < (if ta == OP_N { m } else { k }).max(1) || ldb < (if tb == OP_N { k } else { n }).max(1)
     {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     if m == 0 || n == 0 || batch == 0 {
@@ -2154,7 +2331,7 @@ pub(crate) unsafe fn cgemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: 
     }
     let big = |v: i64| v > i32::MAX as i64 / 2 || v < i32::MIN as i64 / 2;
     if big(sa) || big(sb) || big(sc) || big(sc * batch as i64) || big(ldc as i64 * n as i64) {
-        return Err(fail("matrices beyond 2^30 elements are not supported", CUBLAS_STATUS_NOT_SUPPORTED));
+        return Err(fail("matrices beyond 2^30 elements are not supported", cublasError_t::NOT_SUPPORTED));
     }
     let (ars, acs) = strides(ta, lda);
     let (brs, bcs) = strides(tb, ldb);
@@ -2214,7 +2391,7 @@ pub(crate) unsafe fn cgemm<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: 
 /// (nothing launched) when not worth it
 #[allow(clippy::too_many_arguments)]
 unsafe fn cgemm_splitk<T: Elem>(m: i32, n: i32, k: i32, al: Cx<T>, a: u64, ao: i32, ars: i32, acs: i32, ca: i32, b: u64,
-                                bo: i32, brs: i32, bcs: i32, cb: i32, be: Cx<T>, c: u64, ldc: i32) -> Result<bool, cublasStatus_t> {
+                                bo: i32, brs: i32, bcs: i32, cb: i32, be: Cx<T>, c: u64, ldc: i32) -> Result<bool, cublasError_t> {
     let big = |v: i64| v > i32::MAX as i64 / 2 || v < i32::MIN as i64 / 2;
     let blocks = ((m as u32).div_ceil(32) * (n as u32).div_ceil(32)) as i64;
     if blocks >= 64 || k < 256 {
@@ -2239,7 +2416,7 @@ unsafe fn cgemm_splitk<T: Elem>(m: i32, n: i32, k: i32, al: Cx<T>, a: u64, ao: i
         cgemm_k(m, n, rem, one, a, ao + off * acs, ars, acs, 0, ca, b, bo + off * brs, brs, bcs, 0, cb, zero, p.0, s * mn, m, 0, 1)?;
     }
     let ones = Tmp::new(ns as u64 * esz)?;
-    let (op, _) = agx::host_pointer(ones.0).ok_or(CUBLAS_STATUS_INTERNAL_ERROR)?;
+    let (op, _) = agx::host_pointer(ones.0).ok_or(cublasError_t::INTERNAL_ERROR)?;
     for i in 0..ns as usize {
         std::ptr::copy_nonoverlapping(&one as *const Cx<T> as *const u8, op.add(i * esz as usize), esz as usize);
     }
@@ -2352,14 +2529,14 @@ unsafe fn cgeam_launch<T: Elem>(m: i32, n: i32, mode: i32, al: Cx<T>, a: V, kl: 
 }
 
 /// A rows x cols dense copy (leading dimension rows) of the structured / banded / packed complex matrix `a`
-unsafe fn cexpand<T: Elem>(rows: i32, cols: i32, mode: i32, a: u64, lda: i32, kl: i32, ku: i32) -> Result<Tmp, cublasStatus_t> {
+unsafe fn cexpand<T: Elem>(rows: i32, cols: i32, mode: i32, a: u64, lda: i32, kl: i32, ku: i32) -> Result<Tmp, cublasError_t> {
     let t = Tmp::new(elems(rows, cols)? as u64 * csz::<T>())?;
     cgeam_launch::<T>(rows, cols, mode, cone(), V::new(a, 0, 1, lda), kl, ku, czero(), V::new(a, 0, 0, 0), V::new(t.0, 0, 1, rows))?;
     Ok(t)
 }
 
 /// A contiguous copy of a complex vector
-unsafe fn cvec_copy<T: Elem>(n: i32, x: u64, incx: i32) -> Result<Tmp, cublasStatus_t> {
+unsafe fn cvec_copy<T: Elem>(n: i32, x: u64, incx: i32) -> Result<Tmp, cublasError_t> {
     let t = Tmp::new(n.max(1) as u64 * csz::<T>())?;
     let (xo, xi) = vec_of(n, incx);
     cgeam_launch::<T>(n, 1, 0, cone(), V::new(x, xo, xi, 0), 0, 0, czero(), V::new(x, 0, 0, 0), V::new(t.0, 0, 1, n))?;
@@ -2376,7 +2553,7 @@ unsafe fn cgemm_v<T: Elem>(m: i32, n: i32, k: i32, al: Cx<T>, a: V, b: V, be: Cx
         if c.cs == 1 || n == 1 {
             return cgemm_v(n, m, k, al, b.t(), a.t(), be, c.t());
         }
-        return Err(fail("complex GEMM into a matrix without a unit stride", CUBLAS_STATUS_INTERNAL_ERROR));
+        return Err(fail("complex GEMM into a matrix without a unit stride", cublasError_t::INTERNAL_ERROR));
     }
     let tile = if T::P == "s" { 32 } else { 16 };
     let ([ar, ai], [br, bi]) = (cbytes(al), cbytes(be));
@@ -2447,7 +2624,7 @@ unsafe fn cger<T: Elem>(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const Cx<
                         a: u64, lda: c_int, conj: bool) -> R {
     check(h)?;
     if m < 0 || n < 0 || incx == 0 || incy == 0 || lda < m.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let al = scalar(h, alpha)?;
     if m == 0 || n == 0 || cis(al, 0.0) {
@@ -2464,7 +2641,7 @@ unsafe fn chemv<T: Elem>(h: cublasHandle_t, kind: i32, herm: bool, uplo: c_int, 
                          lda: c_int, x: u64, incx: c_int, beta: *const Cx<T>, y: u64, incy: c_int) -> R {
     check(h)?;
     if !uplo_ok(uplo) || n < 0 || k < 0 || lda < ldmin(kind, n, k) || incx == 0 || incy == 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     if n == 0 {
@@ -2481,7 +2658,7 @@ unsafe fn cher<T: Elem>(h: cublasHandle_t, herm: bool, uplo: c_int, n: c_int, al
                         a: u64, lda: c_int) -> R {
     check(h)?;
     if !uplo_ok(uplo) || n < 0 || incx == 0 || y.map_or(false, |v| v.1 == 0) || lda < n.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     if n == 0 || cis(al, 0.0) {
         return Ok(());
@@ -2513,7 +2690,7 @@ unsafe fn ctrmv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int
                          x: u64, incx: c_int) -> R {
     check(h)?;
     if !uplo_ok(uplo) || !op_ok(trans) || !diag_ok(diag) || n < 0 || k < 0 || lda < ldmin(kind, n, k) || incx == 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     if n == 0 {
         return Ok(());
@@ -2529,7 +2706,7 @@ unsafe fn ctrsv<T: Elem>(h: cublasHandle_t, kind: i32, uplo: c_int, trans: c_int
                          x: u64, incx: c_int) -> R {
     check(h)?;
     if !uplo_ok(uplo) || !op_ok(trans) || !diag_ok(diag) || n < 0 || k < 0 || lda < ldmin(kind, n, k) || incx == 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     if n == 0 {
         return Ok(());
@@ -2552,7 +2729,7 @@ unsafe fn cgbmv<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, kl
                          lda: c_int, x: u64, incx: c_int, beta: *const Cx<T>, y: u64, incy: c_int) -> R {
     check(h)?;
     if !op_ok(trans) || m < 0 || n < 0 || kl < 0 || ku < 0 || lda < kl + ku + 1 || incx == 0 || incy == 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     if m == 0 || n == 0 {
@@ -2571,7 +2748,7 @@ unsafe fn cgemv_batch<T: Elem>(h: cublasHandle_t, trans: c_int, m: c_int, n: c_i
                                ptr: bool) -> R {
     check(h)?;
     if batch < 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let sz = csz::<T>() as i64;
     for i in 0..batch {
@@ -2592,7 +2769,7 @@ unsafe fn chemm<T: Elem>(h: cublasHandle_t, herm: bool, side: c_int, uplo: c_int
     check(h)?;
     let k = if side == SIDE_LEFT { m } else { n };
     if !side_ok(side) || !uplo_ok(uplo) || m < 0 || n < 0 || lda < k.max(1) || ldb < m.max(1) || ldc < m.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     if m == 0 || n == 0 {
@@ -2616,7 +2793,7 @@ pub(crate) unsafe fn cherk<T: Elem>(h: cublasHandle_t, herm: bool, uplo: c_int, 
     let rows = if trans == OP_N { n } else { k };
     let trans_ok = trans == OP_N || trans == if herm { OP_C } else { OP_T };
     if !uplo_ok(uplo) || !trans_ok || n < 0 || k < 0 || lda < rows.max(1) || ldb < rows.max(1) || ldc < n.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     if n == 0 || ((k == 0 || cis(al, 0.0)) && cis(be, 1.0)) {
         return Ok(());
@@ -2648,7 +2825,7 @@ unsafe fn ctrmm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int, trans: c_i
     if !side_ok(side) || !uplo_ok(uplo) || !op_ok(trans) || !diag_ok(diag) || m < 0 || n < 0 || lda < k.max(1)
         || ldb < m.max(1) || ldc < m.max(1)
     {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let al = scalar(h, alpha)?;
     if m == 0 || n == 0 {
@@ -2680,7 +2857,7 @@ pub(crate) unsafe fn ctrsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int,
     check(h)?;
     let k = if side == SIDE_LEFT { m } else { n };
     if !side_ok(side) || !uplo_ok(uplo) || !op_ok(trans) || !diag_ok(diag) || m < 0 || n < 0 || lda < k.max(1) || ldb < m.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let al = scalar(h, alpha)?;
     if m == 0 || n == 0 {
@@ -2704,15 +2881,15 @@ pub(crate) unsafe fn ctrsm<T: Elem>(h: cublasHandle_t, side: c_int, uplo: c_int,
 }
 
 /// geam: C = alpha op(A) + beta op(B)
-unsafe fn cgeam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const Cx<T>, a: u64, lda: c_int,
+unsafe fn cx_geam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const Cx<T>, a: u64, lda: c_int,
                          beta: *const Cx<T>, b: u64, ldb: c_int, c: u64, ldc: c_int) -> R {
     check(h)?;
     let need = |t: c_int| if t == OP_N { m } else { n };
     if !op_ok(ta) || !op_ok(tb) || m < 0 || n < 0 || lda < need(ta).max(1) || ldb < need(tb).max(1) || ldc < m.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     if (c == a && (ta != OP_N || lda != ldc)) || (c == b && (tb != OP_N || ldb != ldc)) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?);
     elems(ldc, n)?;
@@ -2720,11 +2897,11 @@ unsafe fn cgeam<T: Elem>(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c
 }
 
 /// dgmm: C = A diag(x) (right) or diag(x) A (left)
-unsafe fn cdgmm<T: Elem>(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: u64, lda: c_int, x: u64, incx: c_int, c: u64,
+unsafe fn cx_dgmm<T: Elem>(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: u64, lda: c_int, x: u64, incx: c_int, c: u64,
                          ldc: c_int) -> R {
     check(h)?;
     if !side_ok(side) || m < 0 || n < 0 || lda < m.max(1) || ldc < m.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     elems(ldc.max(lda), n)?;
     let (xo, xi) = vec_of(if side == SIDE_LEFT { m } else { n }, incx);
@@ -2734,24 +2911,11 @@ unsafe fn cdgmm<T: Elem>(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: 
 
 /// Icamax / Icamin: the real kernel on |re| + |im|
 unsafe fn camax<T: Elem>(h: cublasHandle_t, n: c_int, x: u64, incx: c_int, r: *mut c_int, min: bool) -> R {
-    check(h)?;
-    if n <= 0 || incx <= 0 {
-        return result(h, r, 0);
-    }
-    let sz = std::mem::size_of::<T>() as u64;
-    let g = ((n as u32).div_ceil(256)).clamp(1, reduce_blocks());
-    let (pv, pi) = (Tmp::new(g as u64 * sz)?, Tmp::new(g as u64 * 4)?);
-    let (cnt, ri) = (Tmp::new(16)?, Tmp::new(16)?);
-    dev_write::<u32>(cnt.0, 0)?;
-    launch(&format!("{}amax1", T::P), [g, 1, 1], [256, 1, 1], &[
-        i32v(n), i32v(min as i32 | 2), Arg::Addr(x), i32v(0), i32v(2 * incx), Arg::Addr(pv.0), Arg::Addr(pi.0),
-        Arg::Addr(cnt.0), Arg::Addr(ri.0),
-    ])?;
-    result(h, r, dev_read::<c_int>(ri.0)?)
+    amax_launch::<T>(h, n, x, 2 * incx, r, min as i32 | 2)
 }
 
 /// a real scalar (her / herk alpha and beta) as a complex one
-unsafe fn rscalar<T: Elem>(h: cublasHandle_t, p: *const T) -> Result<Cx<T>, cublasStatus_t> {
+unsafe fn rscalar<T: Elem>(h: cublasHandle_t, p: *const T) -> Result<Cx<T>, cublasError_t> {
     Ok([scalar(h, p)?, T::default()])
 }
 
@@ -2766,7 +2930,7 @@ unsafe fn spr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const T
                        two: bool) -> R {
     check(h)?;
     if !uplo_ok(uplo) || n < 0 || incx == 0 || (two && incy == 0) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let al = scalar(h, alpha)?;
     if n == 0 || al.to_f64() == 0.0 {
@@ -2788,7 +2952,7 @@ unsafe fn spr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const T
 unsafe fn chpr<T: Elem>(h: cublasHandle_t, uplo: c_int, n: c_int, al: Cx<T>, x: u64, incx: c_int, y: Option<(u64, c_int)>, ap: u64) -> R {
     check(h)?;
     if !uplo_ok(uplo) || n < 0 || incx == 0 || y.map_or(false, |v| v.1 == 0) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     if n == 0 || cis(al, 0.0) {
         return Ok(());
@@ -2839,630 +3003,642 @@ unsafe fn crotg<T: Elem>(h: cublasHandle_t, a: *mut Cx<T>, b: *const Cx<T>, c: *
 
 // ================================================================================================= entry points
 
-macro_rules! entry {
-    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "system" fn $name($($a: $t),*) -> cublasStatus_t {
-            // the work already queued on the context's streams comes first (stream order); refused during a capture
-            if !crate::cuda::library_sync(stringify!($name)) {
-                return CUBLAS_STATUS_NOT_SUPPORTED;
-            }
-            status((|| -> R { $body })())
-        }
-    )*};
+// the implementations of the declared entry points (crate::blas::<normalized name>)
+
+pub(crate) unsafe fn create_v2(handle: &mut cublasHandle_t) -> R {
+    if !crate::backend::use_agx() {
+        return Err(fail("cuBLAS needs ZLUDA_METAL_BACKEND=agx", cublasError_t::NOT_SUPPORTED));
+    }
+    library()?;
+    *handle = cublasHandle_t(Box::into_raw(Box::new(internal_handle())).cast());
+    Ok(())
 }
 
-entry! {
-    fn cublasCreate_v2(handle: *mut cublasHandle_t) {
-        if handle.is_null() {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-        if !crate::backend::use_agx() {
-            return Err(fail("cuBLAS needs ZLUDA_METAL_BACKEND=agx", CUBLAS_STATUS_NOT_SUPPORTED));
-        }
-        library()?;
-        *handle = Box::into_raw(Box::new(Handle { stream: std::ptr::null_mut(), pointer_mode: 0, math_mode: 0, atomics_mode: 0, sm_count_target: 0, emu: [0; 6] }));
-        Ok(())
-    }
-    fn cublasDestroy_v2(handle: cublasHandle_t) {
-        check(handle)?;
-        drop(Box::from_raw(handle));
-        Ok(())
-    }
-    fn cublasGetVersion_v2(handle: cublasHandle_t, version: *mut c_int) {
-        check(handle)?;
-        *version = 120400;
-        Ok(())
-    }
-    fn cublasSetStream_v2(handle: cublasHandle_t, stream: *mut c_void) {
-        check(handle)?;
-        (*handle).stream = stream;
-        Ok(())
-    }
-    fn cublasGetStream_v2(handle: cublasHandle_t, stream: *mut *mut c_void) {
-        check(handle)?;
-        *stream = (*handle).stream;
-        Ok(())
-    }
-    fn cublasSetPointerMode_v2(handle: cublasHandle_t, mode: c_int) {
-        check(handle)?;
-        (*handle).pointer_mode = mode;
-        Ok(())
-    }
-    fn cublasGetPointerMode_v2(handle: cublasHandle_t, mode: *mut c_int) {
-        check(handle)?;
-        *mode = (*handle).pointer_mode;
-        Ok(())
-    }
-    fn cublasSetMathMode(handle: cublasHandle_t, mode: c_int) {
-        check(handle)?;
-        (*handle).math_mode = mode;
-        Ok(())
-    }
-    fn cublasGetMathMode(handle: cublasHandle_t, mode: *mut c_int) {
-        check(handle)?;
-        *mode = (*handle).math_mode;
-        Ok(())
-    }
-    fn cublasSetWorkspace_v2(handle: cublasHandle_t, _ws: *mut c_void, _bytes: usize) {
-        check(handle)
-    }
-    fn cublasSetAtomicsMode(handle: cublasHandle_t, mode: c_int) {
-        check(handle)?;
-        if !matches!(mode, 0 | 1) {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-        (*handle).atomics_mode = mode;
-        Ok(())
-    }
-    fn cublasGetAtomicsMode(handle: cublasHandle_t, mode: *mut c_int) {
-        check(handle)?;
-        if mode.is_null() {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-        *mode = (*handle).atomics_mode;
-        Ok(())
-    }
-    fn cublasSetSmCountTarget(handle: cublasHandle_t, count: c_int) {
-        check(handle)?;
-        if count < 0 {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-        (*handle).sm_count_target = count;
-        Ok(())
-    }
-    fn cublasGetSmCountTarget(handle: cublasHandle_t, count: *mut c_int) {
-        check(handle)?;
-        if count.is_null() {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-        *count = (*handle).sm_count_target;
-        Ok(())
-    }
-    // libraryPropertyType: major, minor, patch of the version cublasGetVersion reports (12.4.0)
-    fn cublasGetProperty(kind: c_int, value: *mut c_int) {
-        if value.is_null() {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-        *value = match kind {
-            0 => 12,
-            1 => 4,
-            2 => 0,
-            _ => return Err(CUBLAS_STATUS_INVALID_VALUE),
-        };
-        Ok(())
-    }
-    fn cublasLoggerConfigure(_on: c_int, _stdout: c_int, _stderr: c_int, _file: *const c_char) {
-        Ok(())
-    }
-    // the asynchronous copies are synchronous (as the launches)
-    fn cublasSetVectorAsync(n: c_int, elem: c_int, x: *const c_void, incx: c_int, y: *mut c_void, incy: c_int, _s: *mut c_void) {
-        strided_copy(n, 1, elem, x as *const u8, incx as i64, 0, false, y as *mut u8, incy as i64, 0, true)
-    }
-    fn cublasGetVectorAsync(n: c_int, elem: c_int, x: *const c_void, incx: c_int, y: *mut c_void, incy: c_int, _s: *mut c_void) {
-        strided_copy(n, 1, elem, x as *const u8, incx as i64, 0, true, y as *mut u8, incy as i64, 0, false)
-    }
-    fn cublasSetMatrixAsync(rows: c_int, cols: c_int, elem: c_int, a: *const c_void, lda: c_int, b: *mut c_void, ldb: c_int, _s: *mut c_void) {
-        strided_copy(rows, cols, elem, a as *const u8, 1, lda as i64, false, b as *mut u8, 1, ldb as i64, true)
-    }
-    fn cublasGetMatrixAsync(rows: c_int, cols: c_int, elem: c_int, a: *const c_void, lda: c_int, b: *mut c_void, ldb: c_int, _s: *mut c_void) {
-        strided_copy(rows, cols, elem, a as *const u8, 1, lda as i64, true, b as *mut u8, 1, ldb as i64, false)
-    }
-    fn cublasSetVector(n: c_int, elem: c_int, x: *const c_void, incx: c_int, y: *mut c_void, incy: c_int) {
-        strided_copy(n, 1, elem, x as *const u8, incx as i64, 0, false, y as *mut u8, incy as i64, 0, true)
-    }
-    fn cublasGetVector(n: c_int, elem: c_int, x: *const c_void, incx: c_int, y: *mut c_void, incy: c_int) {
-        strided_copy(n, 1, elem, x as *const u8, incx as i64, 0, true, y as *mut u8, incy as i64, 0, false)
-    }
-    fn cublasSetMatrix(rows: c_int, cols: c_int, elem: c_int, a: *const c_void, lda: c_int, b: *mut c_void, ldb: c_int) {
-        strided_copy(rows, cols, elem, a as *const u8, 1, lda as i64, false, b as *mut u8, 1, ldb as i64, true)
-    }
-    fn cublasGetMatrix(rows: c_int, cols: c_int, elem: c_int, a: *const c_void, lda: c_int, b: *mut c_void, ldb: c_int) {
-        strided_copy(rows, cols, elem, a as *const u8, 1, lda as i64, true, b as *mut u8, 1, ldb as i64, false)
-    }
-
-    fn cublasSaxpy_v2(h: cublasHandle_t, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, y: *mut f32, incy: c_int) { axpy(h, n, alpha, x, incx, y, incy) }
-    fn cublasDaxpy_v2(h: cublasHandle_t, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, y: *mut f64, incy: c_int) { axpy(h, n, alpha, x, incx, y, incy) }
-    fn cublasSscal_v2(h: cublasHandle_t, n: c_int, alpha: *const f32, x: *mut f32, incx: c_int) { scal(h, n, alpha, x, incx) }
-    fn cublasDscal_v2(h: cublasHandle_t, n: c_int, alpha: *const f64, x: *mut f64, incx: c_int) { scal(h, n, alpha, x, incx) }
-    fn cublasScopy_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, y: *mut f32, incy: c_int) { copy_swap(h, n, x as *mut f32, incx, y, incy, false) }
-    fn cublasDcopy_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, y: *mut f64, incy: c_int) { copy_swap(h, n, x as *mut f64, incx, y, incy, false) }
-    fn cublasSswap_v2(h: cublasHandle_t, n: c_int, x: *mut f32, incx: c_int, y: *mut f32, incy: c_int) { copy_swap(h, n, x, incx, y, incy, true) }
-    fn cublasDswap_v2(h: cublasHandle_t, n: c_int, x: *mut f64, incx: c_int, y: *mut f64, incy: c_int) { copy_swap(h, n, x, incx, y, incy, true) }
-    fn cublasSdot_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, y: *const f32, incy: c_int, r: *mut f32) { dot(h, n, x, incx, y, incy, r) }
-    fn cublasDdot_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, y: *const f64, incy: c_int, r: *mut f64) { dot(h, n, x, incx, y, incy, r) }
-    fn cublasSnrm2_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, r: *mut f32) { nrm2(h, n, x, incx, r) }
-    fn cublasDnrm2_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, r: *mut f64) { nrm2(h, n, x, incx, r) }
-    fn cublasSasum_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, r: *mut f32) { asum(h, n, x, incx, r) }
-    fn cublasDasum_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, r: *mut f64) { asum(h, n, x, incx, r) }
-    fn cublasIsamax_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, r: *mut c_int) { amax(h, n, x, incx, r, false) }
-    fn cublasIdamax_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, r: *mut c_int) { amax(h, n, x, incx, r, false) }
-    fn cublasIsamin_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, r: *mut c_int) { amax(h, n, x, incx, r, true) }
-    fn cublasIdamin_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, r: *mut c_int) { amax(h, n, x, incx, r, true) }
-
-    fn cublasSgemv_v2(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) {
-        gemv(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy)
-    }
-    fn cublasDgemv_v2(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) {
-        gemv(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy)
-    }
-    fn cublasSgemm_v2(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, beta: *const f32, c: *mut f32, ldc: c_int) {
-        gemm(h, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1)
-    }
-    fn cublasDgemm_v2(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, beta: *const f64, c: *mut f64, ldc: c_int) {
-        gemm(h, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1)
-    }
-    fn cublasSgemmStridedBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, sa: i64, b: *const f32, ldb: c_int, sb: i64, beta: *const f32, c: *mut f32, ldc: c_int, sc: i64, batch: c_int) {
-        gemm(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch)
-    }
-    fn cublasDgemmStridedBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, sa: i64, b: *const f64, ldb: c_int, sb: i64, beta: *const f64, c: *mut f64, ldc: c_int, sc: i64, batch: c_int) {
-        gemm(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch)
-    }
-    fn cublasSgemmBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const *const f32, lda: c_int, b: *const *const f32, ldb: c_int, beta: *const f32, c: *const *mut f32, ldc: c_int, batch: c_int) {
-        gemm_batched(h, ta, tb, m, n, k, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc, batch)
-    }
-    fn cublasDgemmBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const *const f64, lda: c_int, b: *const *const f64, ldb: c_int, beta: *const f64, c: *const *mut f64, ldc: c_int, batch: c_int) {
-        gemm_batched(h, ta, tb, m, n, k, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc, batch)
-    }
-    fn cublasHgemm(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const u16, a: *const u16, lda: c_int, b: *const u16, ldb: c_int, beta: *const u16, c: *mut u16, ldc: c_int) {
-        check(h)?;
-        let (al, be) = (half_to_f32(scalar(h, alpha)?), half_to_f32(scalar(h, beta)?));
-        gemm_launch("gemm_f16_f16", ta, tb, m, n, k, al.to_le_bytes().to_vec(), a as u64, lda, 0, b as u64, ldb, 0, be.to_le_bytes().to_vec(), c as u64, ldc, 0, 1)
-    }
-    fn cublasHgemmStridedBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const u16, a: *const u16, lda: c_int, sa: i64, b: *const u16, ldb: c_int, sb: i64, beta: *const u16, c: *mut u16, ldc: c_int, sc: i64, batch: c_int) {
-        check(h)?;
-        let (al, be) = (half_to_f32(scalar(h, alpha)?), half_to_f32(scalar(h, beta)?));
-        gemm_launch("gemm_f16_f16", ta, tb, m, n, k, al.to_le_bytes().to_vec(), a as u64, lda, sa, b as u64, ldb, sb, be.to_le_bytes().to_vec(), c as u64, ldc, sc, batch)
-    }
-    fn cublasGemmEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const c_void, a: *const c_void, at: c_int, lda: c_int, b: *const c_void, bt: c_int, ldb: c_int, beta: *const c_void, c: *mut c_void, ct: c_int, ldc: c_int, compute: c_int, _algo: c_int) {
-        check(h)?;
-        match complex_ex(at, bt, ct, compute)? {
-            Some(CUDA_C_32F) => return cgemm::<f32>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, 0, b as u64, ldb, 0, beta as _, c as u64, ldc, 0, 1),
-            Some(_) => return cgemm::<f64>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, 0, b as u64, ldb, 0, beta as _, c as u64, ldc, 0, 1),
-            None => {}
-        }
-        let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, compute, alpha, beta)?;
-        gemm_launch(&name, ta, tb, m, n, k, al, a as u64, lda, 0, b as u64, ldb, 0, be, c as u64, ldc, 0, 1)
-    }
-    fn cublasGemmStridedBatchedEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const c_void, a: *const c_void, at: c_int, lda: c_int, sa: i64, b: *const c_void, bt: c_int, ldb: c_int, sb: i64, beta: *const c_void, c: *mut c_void, ct: c_int, ldc: c_int, sc: i64, batch: c_int, compute: c_int, _algo: c_int) {
-        check(h)?;
-        match complex_ex(at, bt, ct, compute)? {
-            Some(CUDA_C_32F) => return cgemm::<f32>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, sa, b as u64, ldb, sb, beta as _, c as u64, ldc, sc, batch),
-            Some(_) => return cgemm::<f64>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, sa, b as u64, ldb, sb, beta as _, c as u64, ldc, sc, batch),
-            None => {}
-        }
-        let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, compute, alpha, beta)?;
-        gemm_launch(&name, ta, tb, m, n, k, al, a as u64, lda, sa, b as u64, ldb, sb, be, c as u64, ldc, sc, batch)
-    }
-    fn cublasGemmBatchedEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const c_void, a: *const *const c_void, at: c_int, lda: c_int, b: *const *const c_void, bt: c_int, ldb: c_int, beta: *const c_void, c: *const *mut c_void, ct: c_int, ldc: c_int, batch: c_int, compute: c_int, _algo: c_int) {
-        check(h)?;
-        match complex_ex(at, bt, ct, compute)? {
-            Some(CUDA_C_32F) => return ok(cublasCgemmBatched(h, ta, tb, m, n, k, alpha as _, a as _, lda, b as _, ldb, beta as _, c as _, ldc, batch)),
-            Some(_) => return ok(cublasZgemmBatched(h, ta, tb, m, n, k, alpha as _, a as _, lda, b as _, ldb, beta as _, c as _, ldc, batch)),
-            None => {}
-        }
-        let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, compute, alpha, beta)?;
-        gemm_launch_p(&name, ta, tb, m, n, k, al, a as u64, lda, 0, b as u64, ldb, 0, be, c as u64, ldc, 0, batch, Some([a as u64, b as u64, c as u64]))
-    }
+pub(crate) unsafe fn destroy_v2(handle: cublasHandle_t) -> R {
+    check(handle)?;
+    drop(Box::from_raw(handle.0.cast::<Handle>()));
+    Ok(())
 }
 
-entry! {
-    fn cublasSrot_v2(h: cublasHandle_t, n: c_int, x: *mut f32, incx: c_int, y: *mut f32, incy: c_int, c: *const f32, s: *const f32) { check(h)?; let (c, s) = (scalar(h, c)?, scalar(h, s)?); rot(h, n, x, incx, y, incy, [c, -s, s, c]) }
-    fn cublasSrotg_v2(h: cublasHandle_t, a: *mut f32, b: *mut f32, c: *mut f32, s: *mut f32) { rotg(h, a, b, c, s) }
-    fn cublasSrotm_v2(h: cublasHandle_t, n: c_int, x: *mut f32, incx: c_int, y: *mut f32, incy: c_int, param: *const f32) { rotm(h, n, x, incx, y, incy, param) }
-    fn cublasSrotmg_v2(h: cublasHandle_t, d1: *mut f32, d2: *mut f32, x1: *mut f32, y1: *const f32, param: *mut f32) { rotmg(h, d1, d2, x1, y1, param) }
-    fn cublasSger_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, y: *const f32, incy: c_int, a: *mut f32, lda: c_int) { ger(h, m, n, alpha, x, incx, y, incy, a, lda) }
-    fn cublasSsyr_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, a: *mut f32, lda: c_int) { syr(h, uplo, n, alpha, x, incx, x, incx, a, lda, false) }
-    fn cublasSsyr2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, y: *const f32, incy: c_int, a: *mut f32, lda: c_int) { syr(h, uplo, n, alpha, x, incx, y, incy, a, lda, true) }
-    fn cublasSgemvStridedBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, sa: i64, x: *const f32, incx: c_int, sx: i64, beta: *const f32, y: *mut f32, incy: c_int, sy: i64, batch: c_int) { gemv_sb(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch) }
-    fn cublasSgemvBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const *const f32, lda: c_int, x: *const *const f32, incx: c_int, beta: *const f32, y: *const *mut f32, incy: c_int, batch: c_int) { let ylen = (if t == 0 { m } else { n }) as i64 * (incy as i64).abs(); if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((xp, sx)), Some((yp, sy))) = (uniform(a as _, batch, 4, 0)?, uniform(x as _, batch, 4, 0)?, uniform(y as _, batch, 4, ylen.max(1))?) { return gemv_sb(h, t, m, n, alpha, ap as *const f32, lda, sa, xp as *const f32, incx, sx, beta, yp as *mut f32, incy, sy, batch); } } for i in 0..batch.max(0) { gemv_sb(h, t, m, n, alpha, ptrs(a as _, i)? as *const f32, lda, 0, ptrs(x as _, i)? as *const f32, incx, 0, beta, ptrs(y as _, i)? as *mut f32, incy, 0, 1)?; } if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } Ok(()) }
-    fn cublasSsymv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) { symv(h, G_FULL, uplo, n, 0, alpha, a, lda, x, incx, beta, y, incy) }
-    fn cublasSsbmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) { symv(h, G_BAND, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy) }
-    fn cublasSspmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, ap: *const f32, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) { symv(h, G_PACKED, uplo, n, 0, alpha, ap, 1, x, incx, beta, y, incy) }
-    fn cublasSgbmv_v2(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, kl: c_int, ku: c_int, alpha: *const f32, a: *const f32, lda: c_int, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) { gbmv(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy) }
-    fn cublasStrmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const f32, lda: c_int, x: *mut f32, incx: c_int) { trmv(h, G_FULL, uplo, t, diag, n, 0, a, lda, x, incx) }
-    fn cublasStbmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, k: c_int, a: *const f32, lda: c_int, x: *mut f32, incx: c_int) { trmv(h, G_BAND, uplo, t, diag, n, k, a, lda, x, incx) }
-    fn cublasStpmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, ap: *const f32, x: *mut f32, incx: c_int) { trmv(h, G_PACKED, uplo, t, diag, n, 0, ap, 1, x, incx) }
-    fn cublasStrsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const f32, lda: c_int, x: *mut f32, incx: c_int) { trsv(h, G_FULL, uplo, t, diag, n, 0, a, lda, x, incx) }
-    fn cublasStbsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, k: c_int, a: *const f32, lda: c_int, x: *mut f32, incx: c_int) { trsv(h, G_BAND, uplo, t, diag, n, k, a, lda, x, incx) }
-    fn cublasStpsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, ap: *const f32, x: *mut f32, incx: c_int) { trsv(h, G_PACKED, uplo, t, diag, n, 0, ap, 1, x, incx) }
-    fn cublasSsymm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, beta: *const f32, c: *mut f32, ldc: c_int) { symm(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc) }
-    fn cublasSsyrk_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, beta: *const f32, c: *mut f32, ldc: c_int) { syrk(h, uplo, t, n, k, alpha, a, lda, a, lda, beta, c, ldc, false) }
-    fn cublasSsyr2k_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, beta: *const f32, c: *mut f32, ldc: c_int) { syrk(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc, true) }
-    fn cublasSsyrkx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, beta: *const f32, c: *mut f32, ldc: c_int) { syrk(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc, false) }
-    fn cublasStrmm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, c: *mut f32, ldc: c_int) { trmm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc) }
-    fn cublasStrsm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *mut f32, ldb: c_int) { trsm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb) }
-    fn cublasStrsmBatched(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const *const f32, lda: c_int, b: *const *mut f32, ldb: c_int, batch: c_int) { trsm_batched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch) }
-    fn cublasSgeam(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, beta: *const f32, b: *const f32, ldb: c_int, c: *mut f32, ldc: c_int) { geam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc) }
-    fn cublasSdgmm(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: *const f32, lda: c_int, x: *const f32, incx: c_int, c: *mut f32, ldc: c_int) { dgmm(h, side, m, n, a, lda, x, incx, c, ldc) }
-    fn cublasDrot_v2(h: cublasHandle_t, n: c_int, x: *mut f64, incx: c_int, y: *mut f64, incy: c_int, c: *const f64, s: *const f64) { check(h)?; let (c, s) = (scalar(h, c)?, scalar(h, s)?); rot(h, n, x, incx, y, incy, [c, -s, s, c]) }
-    fn cublasDrotg_v2(h: cublasHandle_t, a: *mut f64, b: *mut f64, c: *mut f64, s: *mut f64) { rotg(h, a, b, c, s) }
-    fn cublasDrotm_v2(h: cublasHandle_t, n: c_int, x: *mut f64, incx: c_int, y: *mut f64, incy: c_int, param: *const f64) { rotm(h, n, x, incx, y, incy, param) }
-    fn cublasDrotmg_v2(h: cublasHandle_t, d1: *mut f64, d2: *mut f64, x1: *mut f64, y1: *const f64, param: *mut f64) { rotmg(h, d1, d2, x1, y1, param) }
-    fn cublasDger_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, y: *const f64, incy: c_int, a: *mut f64, lda: c_int) { ger(h, m, n, alpha, x, incx, y, incy, a, lda) }
-    fn cublasDsyr_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, a: *mut f64, lda: c_int) { syr(h, uplo, n, alpha, x, incx, x, incx, a, lda, false) }
-    fn cublasDsyr2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, y: *const f64, incy: c_int, a: *mut f64, lda: c_int) { syr(h, uplo, n, alpha, x, incx, y, incy, a, lda, true) }
-    fn cublasDgemvStridedBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, sa: i64, x: *const f64, incx: c_int, sx: i64, beta: *const f64, y: *mut f64, incy: c_int, sy: i64, batch: c_int) { gemv_sb(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch) }
-    fn cublasDgemvBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const *const f64, lda: c_int, x: *const *const f64, incx: c_int, beta: *const f64, y: *const *mut f64, incy: c_int, batch: c_int) { let ylen = (if t == 0 { m } else { n }) as i64 * (incy as i64).abs(); if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((xp, sx)), Some((yp, sy))) = (uniform(a as _, batch, 8, 0)?, uniform(x as _, batch, 8, 0)?, uniform(y as _, batch, 8, ylen.max(1))?) { return gemv_sb(h, t, m, n, alpha, ap as *const f64, lda, sa, xp as *const f64, incx, sx, beta, yp as *mut f64, incy, sy, batch); } } for i in 0..batch.max(0) { gemv_sb(h, t, m, n, alpha, ptrs(a as _, i)? as *const f64, lda, 0, ptrs(x as _, i)? as *const f64, incx, 0, beta, ptrs(y as _, i)? as *mut f64, incy, 0, 1)?; } if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } Ok(()) }
-    fn cublasDsymv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) { symv(h, G_FULL, uplo, n, 0, alpha, a, lda, x, incx, beta, y, incy) }
-    fn cublasDsbmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) { symv(h, G_BAND, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy) }
-    fn cublasDspmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, ap: *const f64, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) { symv(h, G_PACKED, uplo, n, 0, alpha, ap, 1, x, incx, beta, y, incy) }
-    fn cublasDgbmv_v2(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, kl: c_int, ku: c_int, alpha: *const f64, a: *const f64, lda: c_int, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) { gbmv(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy) }
-    fn cublasDtrmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const f64, lda: c_int, x: *mut f64, incx: c_int) { trmv(h, G_FULL, uplo, t, diag, n, 0, a, lda, x, incx) }
-    fn cublasDtbmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, k: c_int, a: *const f64, lda: c_int, x: *mut f64, incx: c_int) { trmv(h, G_BAND, uplo, t, diag, n, k, a, lda, x, incx) }
-    fn cublasDtpmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, ap: *const f64, x: *mut f64, incx: c_int) { trmv(h, G_PACKED, uplo, t, diag, n, 0, ap, 1, x, incx) }
-    fn cublasDtrsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const f64, lda: c_int, x: *mut f64, incx: c_int) { trsv(h, G_FULL, uplo, t, diag, n, 0, a, lda, x, incx) }
-    fn cublasDtbsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, k: c_int, a: *const f64, lda: c_int, x: *mut f64, incx: c_int) { trsv(h, G_BAND, uplo, t, diag, n, k, a, lda, x, incx) }
-    fn cublasDtpsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, ap: *const f64, x: *mut f64, incx: c_int) { trsv(h, G_PACKED, uplo, t, diag, n, 0, ap, 1, x, incx) }
-    fn cublasDsymm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, beta: *const f64, c: *mut f64, ldc: c_int) { symm(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc) }
-    fn cublasDsyrk_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, beta: *const f64, c: *mut f64, ldc: c_int) { syrk(h, uplo, t, n, k, alpha, a, lda, a, lda, beta, c, ldc, false) }
-    fn cublasDsyr2k_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, beta: *const f64, c: *mut f64, ldc: c_int) { syrk(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc, true) }
-    fn cublasDsyrkx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, beta: *const f64, c: *mut f64, ldc: c_int) { syrk(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc, false) }
-    fn cublasDtrmm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, c: *mut f64, ldc: c_int) { trmm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc) }
-    fn cublasDtrsm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *mut f64, ldb: c_int) { trsm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb) }
-    fn cublasDtrsmBatched(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const *const f64, lda: c_int, b: *const *mut f64, ldb: c_int, batch: c_int) { trsm_batched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch) }
-    fn cublasDgeam(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, beta: *const f64, b: *const f64, ldb: c_int, c: *mut f64, ldc: c_int) { geam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc) }
-    fn cublasDdgmm(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: *const f64, lda: c_int, x: *const f64, incx: c_int, c: *mut f64, ldc: c_int) { dgmm(h, side, m, n, a, lda, x, incx, c, ldc) }
+pub(crate) unsafe fn get_version_v2(handle: cublasHandle_t, version: &mut c_int) -> R {
+    check(handle)?;
+    *version = VERSION.0 * 10000 + VERSION.1 * 100 + VERSION.2;
+    Ok(())
 }
 
-entry! {
-    fn cublasCaxpy_v2(h: cublasHandle_t, n: c_int, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: c_int, y: *mut Cx<f32>, incy: c_int) { check(h)?; caxpy::<f32>(h, n, scalar(h, alpha)?, x as u64, incx, y as u64, incy, false) }
-    fn cublasCscal_v2(h: cublasHandle_t, n: c_int, alpha: *const Cx<f32>, x: *mut Cx<f32>, incx: c_int) { check(h)?; caxpy::<f32>(h, n, scalar(h, alpha)?, x as u64, incx, x as u64, incx, true) }
-    fn cublasCsscal_v2(h: cublasHandle_t, n: c_int, alpha: *const f32, x: *mut Cx<f32>, incx: c_int) { check(h)?; caxpy::<f32>(h, n, [scalar(h, alpha)?, 0.0], x as u64, incx, x as u64, incx, true) }
-    fn cublasCcopy_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f32>, incx: c_int, y: *mut Cx<f32>, incy: c_int) { ccopy::<f32>(h, n, x as u64, incx, y as u64, incy, false) }
-    fn cublasCswap_v2(h: cublasHandle_t, n: c_int, x: *mut Cx<f32>, incx: c_int, y: *mut Cx<f32>, incy: c_int) { ccopy::<f32>(h, n, x as u64, incx, y as u64, incy, true) }
-    fn cublasCdotu_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f32>, incx: c_int, y: *const Cx<f32>, incy: c_int, r: *mut Cx<f32>) { cdot::<f32>(h, n, x as u64, incx, y as u64, incy, r, false) }
-    fn cublasCdotc_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f32>, incx: c_int, y: *const Cx<f32>, incy: c_int, r: *mut Cx<f32>) { cdot::<f32>(h, n, x as u64, incx, y as u64, incy, r, true) }
-    fn cublasScnrm2_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f32>, incx: c_int, r: *mut f32) { cnorm::<f32>(h, n, x as u64, incx, r, 1) }
-    fn cublasScasum_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f32>, incx: c_int, r: *mut f32) { cnorm::<f32>(h, n, x as u64, incx, r, 2) }
-    fn cublasCsrot_v2(h: cublasHandle_t, n: c_int, x: *mut Cx<f32>, incx: c_int, y: *mut Cx<f32>, incy: c_int, c: *const f32, s: *const f32) { check(h)?; let (c, s) = (scalar(h, c)?, scalar(h, s)?); for part in 0..2 { crot::<f32>(n, x as u64, incx, y as u64, incy, part, [c, -s, s, c])?; } Ok(()) }
-    fn cublasCgemv_v2(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, x: *const Cx<f32>, incx: c_int, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: c_int) { cgemv(h, t, m, n, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
-    fn cublasCgemm_v2(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
-    fn cublasCgemm3m(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
-    fn cublasCgemmStridedBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, sa: i64, b: *const Cx<f32>, ldb: c_int, sb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int, sc: i64, batch: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, sa, b as u64, ldb, sb, beta, c as u64, ldc, sc, batch) }
-    fn cublasCgemmBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const *const Cx<f32>, lda: c_int, b: *const *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *const *mut Cx<f32>, ldc: c_int, batch: c_int) { if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((bp, sb)), Some((cp_, sc))) = (uniform(a as _, batch, 8, 0)?, uniform(b as _, batch, 8, 0)?, uniform(c as _, batch, 8, (ldc as i64 * n as i64).max(1))?) { return cgemm(h, ta, tb, m, n, k, alpha, ap, lda, sa, bp, ldb, sb, beta, cp_, ldc, sc, batch); } } for i in 0..batch { cgemm(h, ta, tb, m, n, k, alpha, ptrs(a as _, i)?, lda, 0, ptrs(b as _, i)?, ldb, 0, beta, ptrs(c as _, i)?, ldc, 0, 1)?; } Ok(()) }
-    fn cublasZaxpy_v2(h: cublasHandle_t, n: c_int, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: c_int, y: *mut Cx<f64>, incy: c_int) { check(h)?; caxpy::<f64>(h, n, scalar(h, alpha)?, x as u64, incx, y as u64, incy, false) }
-    fn cublasZscal_v2(h: cublasHandle_t, n: c_int, alpha: *const Cx<f64>, x: *mut Cx<f64>, incx: c_int) { check(h)?; caxpy::<f64>(h, n, scalar(h, alpha)?, x as u64, incx, x as u64, incx, true) }
-    fn cublasZdscal_v2(h: cublasHandle_t, n: c_int, alpha: *const f64, x: *mut Cx<f64>, incx: c_int) { check(h)?; caxpy::<f64>(h, n, [scalar(h, alpha)?, 0.0], x as u64, incx, x as u64, incx, true) }
-    fn cublasZcopy_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f64>, incx: c_int, y: *mut Cx<f64>, incy: c_int) { ccopy::<f64>(h, n, x as u64, incx, y as u64, incy, false) }
-    fn cublasZswap_v2(h: cublasHandle_t, n: c_int, x: *mut Cx<f64>, incx: c_int, y: *mut Cx<f64>, incy: c_int) { ccopy::<f64>(h, n, x as u64, incx, y as u64, incy, true) }
-    fn cublasZdotu_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f64>, incx: c_int, y: *const Cx<f64>, incy: c_int, r: *mut Cx<f64>) { cdot::<f64>(h, n, x as u64, incx, y as u64, incy, r, false) }
-    fn cublasZdotc_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f64>, incx: c_int, y: *const Cx<f64>, incy: c_int, r: *mut Cx<f64>) { cdot::<f64>(h, n, x as u64, incx, y as u64, incy, r, true) }
-    fn cublasDznrm2_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f64>, incx: c_int, r: *mut f64) { cnorm::<f64>(h, n, x as u64, incx, r, 1) }
-    fn cublasDzasum_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f64>, incx: c_int, r: *mut f64) { cnorm::<f64>(h, n, x as u64, incx, r, 2) }
-    fn cublasZdrot_v2(h: cublasHandle_t, n: c_int, x: *mut Cx<f64>, incx: c_int, y: *mut Cx<f64>, incy: c_int, c: *const f64, s: *const f64) { check(h)?; let (c, s) = (scalar(h, c)?, scalar(h, s)?); for part in 0..2 { crot::<f64>(n, x as u64, incx, y as u64, incy, part, [c, -s, s, c])?; } Ok(()) }
-    fn cublasZgemv_v2(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, x: *const Cx<f64>, incx: c_int, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: c_int) { cgemv(h, t, m, n, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
-    fn cublasZgemm_v2(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
-    fn cublasSspr_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, ap: *mut f32) { spr(h, uplo, n, alpha, x as u64, incx, x as u64, incx, ap as u64, false) }
-    fn cublasSspr2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, y: *const f32, incy: c_int, ap: *mut f32) { spr(h, uplo, n, alpha, x as u64, incx, y as u64, incy, ap as u64, true) }
-    fn cublasDspr_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, ap: *mut f64) { spr(h, uplo, n, alpha, x as u64, incx, x as u64, incx, ap as u64, false) }
-    fn cublasDspr2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, y: *const f64, incy: c_int, ap: *mut f64) { spr(h, uplo, n, alpha, x as u64, incx, y as u64, incy, ap as u64, true) }
-    fn cublasChpr_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, x: *const Cx<f32>, incx: c_int, ap: *mut Cx<f32>) { check(h)?; let al = rscalar(h, alpha)?; chpr::<f32>(h, uplo, n, al, x as u64, incx, None, ap as u64) }
-    fn cublasChpr2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: c_int, y: *const Cx<f32>, incy: c_int, ap: *mut Cx<f32>) { check(h)?; let al = scalar(h, alpha)?; chpr::<f32>(h, uplo, n, al, x as u64, incx, Some((y as u64, incy)), ap as u64) }
-    fn cublasCrot_v2(h: cublasHandle_t, n: c_int, x: *mut Cx<f32>, incx: c_int, y: *mut Cx<f32>, incy: c_int, c: *const f32, s: *const Cx<f32>) { crot_cs::<f32>(h, n, x as u64, incx, y as u64, incy, c, s) }
-    fn cublasCrotg_v2(h: cublasHandle_t, a: *mut Cx<f32>, b: *const Cx<f32>, c: *mut f32, s: *mut Cx<f32>) { crotg::<f32>(h, a, b, c, s) }
-    fn cublasZhpr_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, x: *const Cx<f64>, incx: c_int, ap: *mut Cx<f64>) { check(h)?; let al = rscalar(h, alpha)?; chpr::<f64>(h, uplo, n, al, x as u64, incx, None, ap as u64) }
-    fn cublasZhpr2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: c_int, y: *const Cx<f64>, incy: c_int, ap: *mut Cx<f64>) { check(h)?; let al = scalar(h, alpha)?; chpr::<f64>(h, uplo, n, al, x as u64, incx, Some((y as u64, incy)), ap as u64) }
-    fn cublasZrot_v2(h: cublasHandle_t, n: c_int, x: *mut Cx<f64>, incx: c_int, y: *mut Cx<f64>, incy: c_int, c: *const f64, s: *const Cx<f64>) { crot_cs::<f64>(h, n, x as u64, incx, y as u64, incy, c, s) }
-    fn cublasZrotg_v2(h: cublasHandle_t, a: *mut Cx<f64>, b: *const Cx<f64>, c: *mut f64, s: *mut Cx<f64>) { crotg::<f64>(h, a, b, c, s) }
-    fn cublasCgeru_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: c_int, y: *const Cx<f32>, incy: c_int, a: *mut Cx<f32>, lda: c_int) { cger::<f32>(h, m, n, alpha, x as u64, incx, y as u64, incy, a as u64, lda, false) }
-    fn cublasCgerc_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: c_int, y: *const Cx<f32>, incy: c_int, a: *mut Cx<f32>, lda: c_int) { cger::<f32>(h, m, n, alpha, x as u64, incx, y as u64, incy, a as u64, lda, true) }
-    fn cublasChemv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, x: *const Cx<f32>, incx: c_int, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: c_int) { chemv::<f32>(h, G_FULL, true, uplo, n, 0, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
-    fn cublasCsymv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, x: *const Cx<f32>, incx: c_int, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: c_int) { chemv::<f32>(h, G_FULL, false, uplo, n, 0, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
-    fn cublasChbmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, x: *const Cx<f32>, incx: c_int, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: c_int) { chemv::<f32>(h, G_BAND, true, uplo, n, k, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
-    fn cublasChpmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, x: *const Cx<f32>, incx: c_int, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: c_int) { chemv::<f32>(h, G_PACKED, true, uplo, n, 0, alpha, a as u64, 0, x as u64, incx, beta, y as u64, incy) }
-    fn cublasCher_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f32, x: *const Cx<f32>, incx: c_int, a: *mut Cx<f32>, lda: c_int) { check(h)?; let al = rscalar(h, alpha)?; cher::<f32>(h, true, uplo, n, al, x as u64, incx, None, a as u64, lda) }
-    fn cublasCher2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: c_int, y: *const Cx<f32>, incy: c_int, a: *mut Cx<f32>, lda: c_int) { check(h)?; let al = scalar(h, alpha)?; cher::<f32>(h, true, uplo, n, al, x as u64, incx, Some((y as u64, incy)), a as u64, lda) }
-    fn cublasCsyr_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: c_int, a: *mut Cx<f32>, lda: c_int) { check(h)?; let al = scalar(h, alpha)?; cher::<f32>(h, false, uplo, n, al, x as u64, incx, None, a as u64, lda) }
-    fn cublasCsyr2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: c_int, y: *const Cx<f32>, incy: c_int, a: *mut Cx<f32>, lda: c_int) { check(h)?; let al = scalar(h, alpha)?; cher::<f32>(h, false, uplo, n, al, x as u64, incx, Some((y as u64, incy)), a as u64, lda) }
-    fn cublasCtrmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const Cx<f32>, lda: c_int, x: *mut Cx<f32>, incx: c_int) { ctrmv::<f32>(h, G_FULL, uplo, t, diag, n, 0, a as u64, lda, x as u64, incx) }
-    fn cublasCtbmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, k: c_int, a: *const Cx<f32>, lda: c_int, x: *mut Cx<f32>, incx: c_int) { ctrmv::<f32>(h, G_BAND, uplo, t, diag, n, k, a as u64, lda, x as u64, incx) }
-    fn cublasCtpmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const Cx<f32>, x: *mut Cx<f32>, incx: c_int) { ctrmv::<f32>(h, G_PACKED, uplo, t, diag, n, 0, a as u64, 0, x as u64, incx) }
-    fn cublasCtrsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const Cx<f32>, lda: c_int, x: *mut Cx<f32>, incx: c_int) { ctrsv::<f32>(h, G_FULL, uplo, t, diag, n, 0, a as u64, lda, x as u64, incx) }
-    fn cublasCtbsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, k: c_int, a: *const Cx<f32>, lda: c_int, x: *mut Cx<f32>, incx: c_int) { ctrsv::<f32>(h, G_BAND, uplo, t, diag, n, k, a as u64, lda, x as u64, incx) }
-    fn cublasCtpsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const Cx<f32>, x: *mut Cx<f32>, incx: c_int) { ctrsv::<f32>(h, G_PACKED, uplo, t, diag, n, 0, a as u64, 0, x as u64, incx) }
-    fn cublasCgbmv_v2(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, kl: c_int, ku: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, x: *const Cx<f32>, incx: c_int, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: c_int) { cgbmv::<f32>(h, t, m, n, kl, ku, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
-    fn cublasCgemvStridedBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, sa: i64, x: *const Cx<f32>, incx: c_int, sx: i64, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: c_int, sy: i64, batch: c_int) { cgemv_batch::<f32>(h, t, m, n, alpha, a as u64, lda, sa, x as u64, incx, sx, beta, y as u64, incy, sy, batch, false) }
-    fn cublasCgemvBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const Cx<f32>, a: *const *const Cx<f32>, lda: c_int, x: *const *const Cx<f32>, incx: c_int, beta: *const Cx<f32>, y: *const *mut Cx<f32>, incy: c_int, batch: c_int) { cgemv_batch::<f32>(h, t, m, n, alpha, a as u64, lda, 0, x as u64, incx, 0, beta, y as u64, incy, 0, batch, true) }
-    fn cublasChemm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int) { chemm::<f32>(h, true, side, uplo, m, n, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc) }
-    fn cublasCsymm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int) { chemm::<f32>(h, false, side, uplo, m, n, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc) }
-    fn cublasCherk_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const Cx<f32>, lda: c_int, beta: *const f32, c: *mut Cx<f32>, ldc: c_int) { check(h)?; let (al, be) = (rscalar(h, alpha)?, rscalar(h, beta)?); cherk::<f32>(h, true, uplo, t, n, k, al, a as u64, lda, a as u64, lda, be, c as u64, ldc, false) }
-    fn cublasCsyrk_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int) { check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f32>(h, false, uplo, t, n, k, al, a as u64, lda, a as u64, lda, be, c as u64, ldc, false) }
-    fn cublasCher2k_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, beta: *const f32, c: *mut Cx<f32>, ldc: c_int) { check(h)?; let (al, be) = (scalar(h, alpha)?, rscalar(h, beta)?); cherk::<f32>(h, true, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, true) }
-    fn cublasCsyr2k_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int) { check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f32>(h, false, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, true) }
-    fn cublasCherkx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, beta: *const f32, c: *mut Cx<f32>, ldc: c_int) { check(h)?; let (al, be) = (scalar(h, alpha)?, rscalar(h, beta)?); cherk::<f32>(h, true, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, false) }
-    fn cublasCsyrkx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int) { check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f32>(h, false, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, false) }
-    fn cublasCtrmm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *const Cx<f32>, ldb: c_int, c: *mut Cx<f32>, ldc: c_int) { ctrmm::<f32>(h, side, uplo, t, diag, m, n, alpha, a as u64, lda, b as u64, ldb, c as u64, ldc) }
-    fn cublasCtrsm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, b: *mut Cx<f32>, ldb: c_int) { ctrsm::<f32>(h, side, uplo, t, diag, m, n, alpha, a as u64, lda, b as u64, ldb) }
-    fn cublasCtrsmBatched(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const Cx<f32>, a: *const *const Cx<f32>, lda: c_int, b: *const *mut Cx<f32>, ldb: c_int, batch: c_int) { if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } for i in 0..batch { ctrsm::<f32>(h, side, uplo, t, diag, m, n, alpha, ptrs(a as _, i)?, lda, ptrs(b as _, i)?, ldb)?; } Ok(()) }
-    fn cublasCgeam(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, beta: *const Cx<f32>, b: *const Cx<f32>, ldb: c_int, c: *mut Cx<f32>, ldc: c_int) { cgeam::<f32>(h, ta, tb, m, n, alpha, a as u64, lda, beta, b as u64, ldb, c as u64, ldc) }
-    fn cublasCdgmm(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: *const Cx<f32>, lda: c_int, x: *const Cx<f32>, incx: c_int, c: *mut Cx<f32>, ldc: c_int) { cdgmm::<f32>(h, side, m, n, a as u64, lda, x as u64, incx, c as u64, ldc) }
-    fn cublasIcamax_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f32>, incx: c_int, r: *mut c_int) { camax::<f32>(h, n, x as u64, incx, r, false) }
-    fn cublasIcamin_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f32>, incx: c_int, r: *mut c_int) { camax::<f32>(h, n, x as u64, incx, r, true) }
-    fn cublasZgeru_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: c_int, y: *const Cx<f64>, incy: c_int, a: *mut Cx<f64>, lda: c_int) { cger::<f64>(h, m, n, alpha, x as u64, incx, y as u64, incy, a as u64, lda, false) }
-    fn cublasZgerc_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: c_int, y: *const Cx<f64>, incy: c_int, a: *mut Cx<f64>, lda: c_int) { cger::<f64>(h, m, n, alpha, x as u64, incx, y as u64, incy, a as u64, lda, true) }
-    fn cublasZhemv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, x: *const Cx<f64>, incx: c_int, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: c_int) { chemv::<f64>(h, G_FULL, true, uplo, n, 0, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
-    fn cublasZsymv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, x: *const Cx<f64>, incx: c_int, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: c_int) { chemv::<f64>(h, G_FULL, false, uplo, n, 0, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
-    fn cublasZhbmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, x: *const Cx<f64>, incx: c_int, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: c_int) { chemv::<f64>(h, G_BAND, true, uplo, n, k, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
-    fn cublasZhpmv_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, x: *const Cx<f64>, incx: c_int, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: c_int) { chemv::<f64>(h, G_PACKED, true, uplo, n, 0, alpha, a as u64, 0, x as u64, incx, beta, y as u64, incy) }
-    fn cublasZher_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const f64, x: *const Cx<f64>, incx: c_int, a: *mut Cx<f64>, lda: c_int) { check(h)?; let al = rscalar(h, alpha)?; cher::<f64>(h, true, uplo, n, al, x as u64, incx, None, a as u64, lda) }
-    fn cublasZher2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: c_int, y: *const Cx<f64>, incy: c_int, a: *mut Cx<f64>, lda: c_int) { check(h)?; let al = scalar(h, alpha)?; cher::<f64>(h, true, uplo, n, al, x as u64, incx, Some((y as u64, incy)), a as u64, lda) }
-    fn cublasZsyr_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: c_int, a: *mut Cx<f64>, lda: c_int) { check(h)?; let al = scalar(h, alpha)?; cher::<f64>(h, false, uplo, n, al, x as u64, incx, None, a as u64, lda) }
-    fn cublasZsyr2_v2(h: cublasHandle_t, uplo: c_int, n: c_int, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: c_int, y: *const Cx<f64>, incy: c_int, a: *mut Cx<f64>, lda: c_int) { check(h)?; let al = scalar(h, alpha)?; cher::<f64>(h, false, uplo, n, al, x as u64, incx, Some((y as u64, incy)), a as u64, lda) }
-    fn cublasZtrmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const Cx<f64>, lda: c_int, x: *mut Cx<f64>, incx: c_int) { ctrmv::<f64>(h, G_FULL, uplo, t, diag, n, 0, a as u64, lda, x as u64, incx) }
-    fn cublasZtbmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, k: c_int, a: *const Cx<f64>, lda: c_int, x: *mut Cx<f64>, incx: c_int) { ctrmv::<f64>(h, G_BAND, uplo, t, diag, n, k, a as u64, lda, x as u64, incx) }
-    fn cublasZtpmv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const Cx<f64>, x: *mut Cx<f64>, incx: c_int) { ctrmv::<f64>(h, G_PACKED, uplo, t, diag, n, 0, a as u64, 0, x as u64, incx) }
-    fn cublasZtrsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const Cx<f64>, lda: c_int, x: *mut Cx<f64>, incx: c_int) { ctrsv::<f64>(h, G_FULL, uplo, t, diag, n, 0, a as u64, lda, x as u64, incx) }
-    fn cublasZtbsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, k: c_int, a: *const Cx<f64>, lda: c_int, x: *mut Cx<f64>, incx: c_int) { ctrsv::<f64>(h, G_BAND, uplo, t, diag, n, k, a as u64, lda, x as u64, incx) }
-    fn cublasZtpsv_v2(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: c_int, a: *const Cx<f64>, x: *mut Cx<f64>, incx: c_int) { ctrsv::<f64>(h, G_PACKED, uplo, t, diag, n, 0, a as u64, 0, x as u64, incx) }
-    fn cublasZgbmv_v2(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, kl: c_int, ku: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, x: *const Cx<f64>, incx: c_int, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: c_int) { cgbmv::<f64>(h, t, m, n, kl, ku, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
-    fn cublasZgemvStridedBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, sa: i64, x: *const Cx<f64>, incx: c_int, sx: i64, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: c_int, sy: i64, batch: c_int) { cgemv_batch::<f64>(h, t, m, n, alpha, a as u64, lda, sa, x as u64, incx, sx, beta, y as u64, incy, sy, batch, false) }
-    fn cublasZgemvBatched(h: cublasHandle_t, t: c_int, m: c_int, n: c_int, alpha: *const Cx<f64>, a: *const *const Cx<f64>, lda: c_int, x: *const *const Cx<f64>, incx: c_int, beta: *const Cx<f64>, y: *const *mut Cx<f64>, incy: c_int, batch: c_int) { cgemv_batch::<f64>(h, t, m, n, alpha, a as u64, lda, 0, x as u64, incx, 0, beta, y as u64, incy, 0, batch, true) }
-    fn cublasZhemm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int) { chemm::<f64>(h, true, side, uplo, m, n, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc) }
-    fn cublasZsymm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, m: c_int, n: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int) { chemm::<f64>(h, false, side, uplo, m, n, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc) }
-    fn cublasZherk_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const Cx<f64>, lda: c_int, beta: *const f64, c: *mut Cx<f64>, ldc: c_int) { check(h)?; let (al, be) = (rscalar(h, alpha)?, rscalar(h, beta)?); cherk::<f64>(h, true, uplo, t, n, k, al, a as u64, lda, a as u64, lda, be, c as u64, ldc, false) }
-    fn cublasZsyrk_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int) { check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f64>(h, false, uplo, t, n, k, al, a as u64, lda, a as u64, lda, be, c as u64, ldc, false) }
-    fn cublasZher2k_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, beta: *const f64, c: *mut Cx<f64>, ldc: c_int) { check(h)?; let (al, be) = (scalar(h, alpha)?, rscalar(h, beta)?); cherk::<f64>(h, true, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, true) }
-    fn cublasZsyr2k_v2(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int) { check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f64>(h, false, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, true) }
-    fn cublasZherkx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, beta: *const f64, c: *mut Cx<f64>, ldc: c_int) { check(h)?; let (al, be) = (scalar(h, alpha)?, rscalar(h, beta)?); cherk::<f64>(h, true, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, false) }
-    fn cublasZsyrkx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int) { check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f64>(h, false, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, false) }
-    fn cublasZtrmm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, c: *mut Cx<f64>, ldc: c_int) { ctrmm::<f64>(h, side, uplo, t, diag, m, n, alpha, a as u64, lda, b as u64, ldb, c as u64, ldc) }
-    fn cublasZtrsm_v2(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *mut Cx<f64>, ldb: c_int) { ctrsm::<f64>(h, side, uplo, t, diag, m, n, alpha, a as u64, lda, b as u64, ldb) }
-    fn cublasZtrsmBatched(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: c_int, n: c_int, alpha: *const Cx<f64>, a: *const *const Cx<f64>, lda: c_int, b: *const *mut Cx<f64>, ldb: c_int, batch: c_int) { if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } for i in 0..batch { ctrsm::<f64>(h, side, uplo, t, diag, m, n, alpha, ptrs(a as _, i)?, lda, ptrs(b as _, i)?, ldb)?; } Ok(()) }
-    fn cublasZgeam(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, beta: *const Cx<f64>, b: *const Cx<f64>, ldb: c_int, c: *mut Cx<f64>, ldc: c_int) { cgeam::<f64>(h, ta, tb, m, n, alpha, a as u64, lda, beta, b as u64, ldb, c as u64, ldc) }
-    fn cublasZdgmm(h: cublasHandle_t, side: c_int, m: c_int, n: c_int, a: *const Cx<f64>, lda: c_int, x: *const Cx<f64>, incx: c_int, c: *mut Cx<f64>, ldc: c_int) { cdgmm::<f64>(h, side, m, n, a as u64, lda, x as u64, incx, c as u64, ldc) }
-    fn cublasIzamax_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f64>, incx: c_int, r: *mut c_int) { camax::<f64>(h, n, x as u64, incx, r, false) }
-    fn cublasIzamin_v2(h: cublasHandle_t, n: c_int, x: *const Cx<f64>, incx: c_int, r: *mut c_int) { camax::<f64>(h, n, x as u64, incx, r, true) }
-    fn cublasZgemm3m(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, b: *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
-    fn cublasZgemmStridedBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: c_int, sa: i64, b: *const Cx<f64>, ldb: c_int, sb: i64, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: c_int, sc: i64, batch: c_int) { cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, sa, b as u64, ldb, sb, beta, c as u64, ldc, sc, batch) }
-    fn cublasZgemmBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f64>, a: *const *const Cx<f64>, lda: c_int, b: *const *const Cx<f64>, ldb: c_int, beta: *const Cx<f64>, c: *const *mut Cx<f64>, ldc: c_int, batch: c_int) { if batch < 0 { return Err(CUBLAS_STATUS_INVALID_VALUE); } if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((bp, sb)), Some((cp_, sc))) = (uniform(a as _, batch, 16, 0)?, uniform(b as _, batch, 16, 0)?, uniform(c as _, batch, 16, (ldc as i64 * n as i64).max(1))?) { return cgemm(h, ta, tb, m, n, k, alpha, ap, lda, sa, bp, ldb, sb, beta, cp_, ldc, sc, batch); } } for i in 0..batch { cgemm(h, ta, tb, m, n, k, alpha, ptrs(a as _, i)?, lda, 0, ptrs(b as _, i)?, ldb, 0, beta, ptrs(c as _, i)?, ldc, 0, 1)?; } Ok(()) }
+pub(crate) unsafe fn set_stream_v2(handle: cublasHandle_t, stream: cudaStream_t) -> R {
+    check(handle)?;
+    hd(handle).stream = stream;
+    Ok(())
 }
+
+pub(crate) unsafe fn get_stream_v2(handle: cublasHandle_t, stream: &mut cudaStream_t) -> R {
+    check(handle)?;
+    *stream = hd(handle).stream;
+    Ok(())
+}
+
+pub(crate) unsafe fn set_pointer_mode_v2(handle: cublasHandle_t, mode: cublasPointerMode_t) -> R {
+    check(handle)?;
+    hd(handle).pointer_mode = mode.0 as c_int;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_pointer_mode_v2(handle: cublasHandle_t, mode: &mut cublasPointerMode_t) -> R {
+    check(handle)?;
+    *mode = cublasPointerMode_t(hd(handle).pointer_mode as _);
+    Ok(())
+}
+
+pub(crate) unsafe fn set_math_mode(handle: cublasHandle_t, mode: cublasMath_t) -> R {
+    check(handle)?;
+    hd(handle).math_mode = mode.0 as c_int;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_math_mode(handle: cublasHandle_t, mode: &mut cublasMath_t) -> R {
+    check(handle)?;
+    *mode = cublasMath_t(hd(handle).math_mode as _);
+    Ok(())
+}
+
+pub(crate) unsafe fn set_workspace_v2(handle: cublasHandle_t, _ws: *mut c_void, _bytes: usize) -> R {
+    check(handle)
+}
+
+pub(crate) unsafe fn set_atomics_mode(handle: cublasHandle_t, mode: cublasAtomicsMode_t) -> R {
+    check(handle)?;
+    if !matches!(mode, cublasAtomicsMode_t::CUBLAS_ATOMICS_NOT_ALLOWED | cublasAtomicsMode_t::CUBLAS_ATOMICS_ALLOWED) {
+        return Err(cublasError_t::INVALID_VALUE);
+    }
+    hd(handle).atomics_mode = mode.0 as c_int;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_atomics_mode(handle: cublasHandle_t, mode: &mut cublasAtomicsMode_t) -> R {
+    check(handle)?;
+    *mode = cublasAtomicsMode_t(hd(handle).atomics_mode as _);
+    Ok(())
+}
+
+pub(crate) unsafe fn set_sm_count_target(handle: cublasHandle_t, count: c_int) -> R {
+    check(handle)?;
+    if count < 0 {
+        return Err(cublasError_t::INVALID_VALUE);
+    }
+    hd(handle).sm_count_target = count;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_sm_count_target(handle: cublasHandle_t, count: &mut c_int) -> R {
+    check(handle)?;
+    *count = hd(handle).sm_count_target;
+    Ok(())
+}
+
+pub(crate) unsafe fn get_property(kind: libraryPropertyType, value: &mut c_int) -> R {
+    *value = match kind {
+        libraryPropertyType::MAJOR_VERSION => VERSION.0,
+        libraryPropertyType::MINOR_VERSION => VERSION.1,
+        libraryPropertyType::PATCH_LEVEL => VERSION.2,
+        _ => return Err(cublasError_t::INVALID_VALUE),
+    };
+    Ok(())
+}
+
+pub(crate) unsafe fn logger_configure(_on: c_int, _stdout: c_int, _stderr: c_int, _file: *const c_char) -> R {
+    Ok(())
+}
+
+// the asynchronous copies are synchronous (as the launches)
+pub(crate) unsafe fn set_vector_async(n: c_int, elem: c_int, x: *const c_void, incx: c_int, y: *mut c_void, incy: c_int, _s: cudaStream_t) -> R {
+    strided_copy(n, 1, elem, x as *const u8, incx as i64, 0, false, y as *mut u8, incy as i64, 0, true)
+}
+
+pub(crate) unsafe fn get_vector_async(n: c_int, elem: c_int, x: *const c_void, incx: c_int, y: *mut c_void, incy: c_int, _s: cudaStream_t) -> R {
+    strided_copy(n, 1, elem, x as *const u8, incx as i64, 0, true, y as *mut u8, incy as i64, 0, false)
+}
+
+pub(crate) unsafe fn set_matrix_async(rows: c_int, cols: c_int, elem: c_int, a: *const c_void, lda: c_int, b: *mut c_void, ldb: c_int, _s: cudaStream_t) -> R {
+    strided_copy(rows, cols, elem, a as *const u8, 1, lda as i64, false, b as *mut u8, 1, ldb as i64, true)
+}
+
+pub(crate) unsafe fn get_matrix_async(rows: c_int, cols: c_int, elem: c_int, a: *const c_void, lda: c_int, b: *mut c_void, ldb: c_int, _s: cudaStream_t) -> R {
+    strided_copy(rows, cols, elem, a as *const u8, 1, lda as i64, true, b as *mut u8, 1, ldb as i64, false)
+}
+
+pub(crate) unsafe fn set_vector(n: c_int, elem: c_int, x: *const c_void, incx: c_int, y: *mut c_void, incy: c_int) -> R {
+    strided_copy(n, 1, elem, x as *const u8, incx as i64, 0, false, y as *mut u8, incy as i64, 0, true)
+}
+
+pub(crate) unsafe fn get_vector(n: c_int, elem: c_int, x: *const c_void, incx: c_int, y: *mut c_void, incy: c_int) -> R {
+    strided_copy(n, 1, elem, x as *const u8, incx as i64, 0, true, y as *mut u8, incy as i64, 0, false)
+}
+
+pub(crate) unsafe fn set_matrix(rows: c_int, cols: c_int, elem: c_int, a: *const c_void, lda: c_int, b: *mut c_void, ldb: c_int) -> R {
+    strided_copy(rows, cols, elem, a as *const u8, 1, lda as i64, false, b as *mut u8, 1, ldb as i64, true)
+}
+
+pub(crate) unsafe fn get_matrix(rows: c_int, cols: c_int, elem: c_int, a: *const c_void, lda: c_int, b: *mut c_void, ldb: c_int) -> R {
+    strided_copy(rows, cols, elem, a as *const u8, 1, lda as i64, true, b as *mut u8, 1, ldb as i64, false)
+}
+
+pub(crate) unsafe fn saxpy_v2(h: cublasHandle_t, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, y: *mut f32, incy: c_int) -> R { axpy(h, n, alpha, x, incx, y, incy) }
+pub(crate) unsafe fn daxpy_v2(h: cublasHandle_t, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, y: *mut f64, incy: c_int) -> R { axpy(h, n, alpha, x, incx, y, incy) }
+pub(crate) unsafe fn sscal_v2(h: cublasHandle_t, n: c_int, alpha: *const f32, x: *mut f32, incx: c_int) -> R { scal(h, n, alpha, x, incx) }
+pub(crate) unsafe fn dscal_v2(h: cublasHandle_t, n: c_int, alpha: *const f64, x: *mut f64, incx: c_int) -> R { scal(h, n, alpha, x, incx) }
+pub(crate) unsafe fn scopy_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, y: *mut f32, incy: c_int) -> R { copy_swap(h, n, x as *mut f32, incx, y, incy, false) }
+pub(crate) unsafe fn dcopy_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, y: *mut f64, incy: c_int) -> R { copy_swap(h, n, x as *mut f64, incx, y, incy, false) }
+pub(crate) unsafe fn sswap_v2(h: cublasHandle_t, n: c_int, x: *mut f32, incx: c_int, y: *mut f32, incy: c_int) -> R { copy_swap(h, n, x, incx, y, incy, true) }
+pub(crate) unsafe fn dswap_v2(h: cublasHandle_t, n: c_int, x: *mut f64, incx: c_int, y: *mut f64, incy: c_int) -> R { copy_swap(h, n, x, incx, y, incy, true) }
+pub(crate) unsafe fn sdot_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, y: *const f32, incy: c_int, r: *mut f32) -> R { dot(h, n, x, incx, y, incy, r) }
+pub(crate) unsafe fn ddot_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, y: *const f64, incy: c_int, r: *mut f64) -> R { dot(h, n, x, incx, y, incy, r) }
+pub(crate) unsafe fn snrm2_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, r: *mut f32) -> R { nrm2(h, n, x, incx, r) }
+pub(crate) unsafe fn dnrm2_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, r: *mut f64) -> R { nrm2(h, n, x, incx, r) }
+pub(crate) unsafe fn sasum_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, r: *mut f32) -> R { asum(h, n, x, incx, r) }
+pub(crate) unsafe fn dasum_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, r: *mut f64) -> R { asum(h, n, x, incx, r) }
+pub(crate) unsafe fn isamax_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, r: *mut c_int) -> R { amax(h, n, x, incx, r, false) }
+pub(crate) unsafe fn idamax_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, r: *mut c_int) -> R { amax(h, n, x, incx, r, false) }
+pub(crate) unsafe fn isamin_v2(h: cublasHandle_t, n: c_int, x: *const f32, incx: c_int, r: *mut c_int) -> R { amax(h, n, x, incx, r, true) }
+pub(crate) unsafe fn idamin_v2(h: cublasHandle_t, n: c_int, x: *const f64, incx: c_int, r: *mut c_int) -> R { amax(h, n, x, incx, r, true) }
+
+pub(crate) unsafe fn sgemv_v2(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) -> R {
+    let t = t.0 as c_int;
+    gemv(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy)
+}
+
+pub(crate) unsafe fn dgemv_v2(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) -> R {
+    let t = t.0 as c_int;
+    gemv(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy)
+}
+
+pub(crate) unsafe fn sgemm_v2(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, beta: *const f32, c: *mut f32, ldc: c_int) -> R {
+    let (ta, tb) = (ta.0 as c_int, tb.0 as c_int);
+    gemm(h, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1)
+}
+
+pub(crate) unsafe fn dgemm_v2(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, beta: *const f64, c: *mut f64, ldc: c_int) -> R {
+    let (ta, tb) = (ta.0 as c_int, tb.0 as c_int);
+    gemm(h, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1)
+}
+
+pub(crate) unsafe fn sgemm_strided_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, sa: i64, b: *const f32, ldb: c_int, sb: i64, beta: *const f32, c: *mut f32, ldc: c_int, sc: i64, batch: c_int) -> R {
+    let (ta, tb) = (ta.0 as c_int, tb.0 as c_int);
+    gemm(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch)
+}
+
+pub(crate) unsafe fn dgemm_strided_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, sa: i64, b: *const f64, ldb: c_int, sb: i64, beta: *const f64, c: *mut f64, ldc: c_int, sc: i64, batch: c_int) -> R {
+    let (ta, tb) = (ta.0 as c_int, tb.0 as c_int);
+    gemm(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch)
+}
+
+pub(crate) unsafe fn sgemm_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const *const f32, lda: c_int, b: *const *const f32, ldb: c_int, beta: *const f32, c: *const *mut f32, ldc: c_int, batch: c_int) -> R {
+    let (ta, tb) = (ta.0 as c_int, tb.0 as c_int);
+    gemm_batched(h, ta, tb, m, n, k, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc, batch)
+}
+
+pub(crate) unsafe fn dgemm_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const f64, a: *const *const f64, lda: c_int, b: *const *const f64, ldb: c_int, beta: *const f64, c: *const *mut f64, ldc: c_int, batch: c_int) -> R {
+    let (ta, tb) = (ta.0 as c_int, tb.0 as c_int);
+    gemm_batched(h, ta, tb, m, n, k, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc, batch)
+}
+
+pub(crate) unsafe fn hgemm(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const __half, a: *const __half, lda: c_int, b: *const __half, ldb: c_int, beta: *const __half, c: *mut __half, ldc: c_int) -> R {
+    let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const u16, beta as *const u16);
+    check(h)?;
+    let (al, be) = (half_to_f32(scalar(h, alpha)?), half_to_f32(scalar(h, beta)?));
+    gemm_launch("gemm_f16_f16", ta, tb, m, n, k, al.to_le_bytes().to_vec(), a as u64, lda, 0, b as u64, ldb, 0, be.to_le_bytes().to_vec(), c as u64, ldc, 0, 1)
+}
+
+pub(crate) unsafe fn hgemm_strided_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const __half, a: *const __half, lda: c_int, sa: i64, b: *const __half, ldb: c_int, sb: i64, beta: *const __half, c: *mut __half, ldc: c_int, sc: i64, batch: c_int) -> R {
+    let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const u16, beta as *const u16);
+    check(h)?;
+    let (al, be) = (half_to_f32(scalar(h, alpha)?), half_to_f32(scalar(h, beta)?));
+    gemm_launch("gemm_f16_f16", ta, tb, m, n, k, al.to_le_bytes().to_vec(), a as u64, lda, sa, b as u64, ldb, sb, be.to_le_bytes().to_vec(), c as u64, ldc, sc, batch)
+}
+
+pub(crate) unsafe fn gemm_ex(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const c_void, a: *const c_void, at: cudaDataType, lda: c_int, b: *const c_void, bt: cudaDataType, ldb: c_int, beta: *const c_void, c: *mut c_void, ct: cudaDataType, ldc: c_int, compute: cublasComputeType_t, _algo: cublasGemmAlgo_t) -> R {
+    let (ta, tb, at, bt, ct, compute) = (ta.0 as c_int, tb.0 as c_int, at.0 as c_int, bt.0 as c_int, ct.0 as c_int, compute.0 as c_int);
+    check(h)?;
+    match complex_ex(at, bt, ct, compute)? {
+        Some(CUDA_C_32F) => return cgemm::<f32>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, 0, b as u64, ldb, 0, beta as _, c as u64, ldc, 0, 1),
+        Some(_) => return cgemm::<f64>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, 0, b as u64, ldb, 0, beta as _, c as u64, ldc, 0, 1),
+        None => {}
+    }
+    let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, compute, alpha, beta)?;
+    gemm_launch(&name, ta, tb, m, n, k, al, a as u64, lda, 0, b as u64, ldb, 0, be, c as u64, ldc, 0, 1)
+}
+
+pub(crate) unsafe fn gemm_strided_batched_ex(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const c_void, a: *const c_void, at: cudaDataType, lda: c_int, sa: i64, b: *const c_void, bt: cudaDataType, ldb: c_int, sb: i64, beta: *const c_void, c: *mut c_void, ct: cudaDataType, ldc: c_int, sc: i64, batch: c_int, compute: cublasComputeType_t, _algo: cublasGemmAlgo_t) -> R {
+    let (ta, tb, at, bt, ct, compute) = (ta.0 as c_int, tb.0 as c_int, at.0 as c_int, bt.0 as c_int, ct.0 as c_int, compute.0 as c_int);
+    check(h)?;
+    match complex_ex(at, bt, ct, compute)? {
+        Some(CUDA_C_32F) => return cgemm::<f32>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, sa, b as u64, ldb, sb, beta as _, c as u64, ldc, sc, batch),
+        Some(_) => return cgemm::<f64>(h, ta, tb, m, n, k, alpha as _, a as u64, lda, sa, b as u64, ldb, sb, beta as _, c as u64, ldc, sc, batch),
+        None => {}
+    }
+    let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, compute, alpha, beta)?;
+    gemm_launch(&name, ta, tb, m, n, k, al, a as u64, lda, sa, b as u64, ldb, sb, be, c as u64, ldc, sc, batch)
+}
+
+pub(crate) unsafe fn gemm_batched_ex(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const c_void, a: *const *const c_void, at: cudaDataType, lda: c_int, b: *const *const c_void, bt: cudaDataType, ldb: c_int, beta: *const c_void, c: *const *mut c_void, ct: cudaDataType, ldc: c_int, batch: c_int, compute: cublasComputeType_t, _algo: cublasGemmAlgo_t) -> R {
+    let (at, bt, ct, compute) = (at.0 as c_int, bt.0 as c_int, ct.0 as c_int, compute.0 as c_int);
+    check(h)?;
+    match complex_ex(at, bt, ct, compute)? {
+        Some(CUDA_C_32F) => return cgemm_batched(h, ta, tb, m, n, k, alpha as _, a as _, lda, b as _, ldb, beta as _, c as _, ldc, batch),
+        Some(_) => return zgemm_batched(h, ta, tb, m, n, k, alpha as _, a as _, lda, b as _, ldb, beta as _, c as _, ldc, batch),
+        None => {}
+    }
+    let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, compute, alpha, beta)?;
+    gemm_launch_p(&name, ta.0 as c_int, tb.0 as c_int, m, n, k, al, a as u64, lda, 0, b as u64, ldb, 0, be, c as u64, ldc, 0, batch, Some([a as u64, b as u64, c as u64]))
+}
+
+pub(crate) unsafe fn srot_v2(h: cublasHandle_t, n: c_int, x: *mut f32, incx: c_int, y: *mut f32, incy: c_int, c: *const f32, s: *const f32) -> R { check(h)?; let (c, s) = (scalar(h, c)?, scalar(h, s)?); rot(h, n, x, incx, y, incy, [c, -s, s, c]) }
+pub(crate) unsafe fn srotg_v2(h: cublasHandle_t, a: *mut f32, b: *mut f32, c: *mut f32, s: *mut f32) -> R { rotg(h, a, b, c, s) }
+pub(crate) unsafe fn srotm_v2(h: cublasHandle_t, n: c_int, x: *mut f32, incx: c_int, y: *mut f32, incy: c_int, param: *const f32) -> R { rotm(h, n, x, incx, y, incy, param) }
+pub(crate) unsafe fn srotmg_v2(h: cublasHandle_t, d1: *mut f32, d2: *mut f32, x1: *mut f32, y1: *const f32, param: *mut f32) -> R { rotmg(h, d1, d2, x1, y1, param) }
+pub(crate) unsafe fn sger_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, y: *const f32, incy: c_int, a: *mut f32, lda: c_int) -> R { ger(h, m, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn ssyr_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, a: *mut f32, lda: c_int) -> R { let uplo = uplo.0 as c_int; syr(h, uplo, n, alpha, x, incx, x, incx, a, lda, false) }
+pub(crate) unsafe fn ssyr2_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, y: *const f32, incy: c_int, a: *mut f32, lda: c_int) -> R { let uplo = uplo.0 as c_int; syr(h, uplo, n, alpha, x, incx, y, incy, a, lda, true) }
+pub(crate) unsafe fn sgemv_strided_batched(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, sa: i64, x: *const f32, incx: c_int, sx: i64, beta: *const f32, y: *mut f32, incy: c_int, sy: i64, batch: c_int) -> R { let t = t.0 as c_int; gemv_sb(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch) }
+pub(crate) unsafe fn sgemv_batched(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const f32, a: *const *const f32, lda: c_int, x: *const *const f32, incx: c_int, beta: *const f32, y: *const *mut f32, incy: c_int, batch: c_int) -> R { let t = t.0 as c_int; let ylen = (if t == 0 { m } else { n }) as i64 * (incy as i64).abs(); if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((xp, sx)), Some((yp, sy))) = (uniform(a as _, batch, 4, 0)?, uniform(x as _, batch, 4, 0)?, uniform(y as _, batch, 4, ylen.max(1))?) { return gemv_sb(h, t, m, n, alpha, ap as *const f32, lda, sa, xp as *const f32, incx, sx, beta, yp as *mut f32, incy, sy, batch); } } for i in 0..batch.max(0) { gemv_sb(h, t, m, n, alpha, ptrs(a as _, i)? as *const f32, lda, 0, ptrs(x as _, i)? as *const f32, incx, 0, beta, ptrs(y as _, i)? as *mut f32, incy, 0, 1)?; } if batch < 0 { return Err(cublasError_t::INVALID_VALUE); } Ok(()) }
+pub(crate) unsafe fn ssymv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) -> R { let uplo = uplo.0 as c_int; symv(h, G_FULL, uplo, n, 0, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn ssbmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) -> R { let uplo = uplo.0 as c_int; symv(h, G_BAND, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn sspmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f32, ap: *const f32, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) -> R { let uplo = uplo.0 as c_int; symv(h, G_PACKED, uplo, n, 0, alpha, ap, 1, x, incx, beta, y, incy) }
+pub(crate) unsafe fn sgbmv_v2(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, kl: c_int, ku: c_int, alpha: *const f32, a: *const f32, lda: c_int, x: *const f32, incx: c_int, beta: *const f32, y: *mut f32, incy: c_int) -> R { let t = t.0 as c_int; gbmv(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn strmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const f32, lda: c_int, x: *mut f32, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trmv(h, G_FULL, uplo, t, diag, n, 0, a, lda, x, incx) }
+pub(crate) unsafe fn stbmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, k: c_int, a: *const f32, lda: c_int, x: *mut f32, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trmv(h, G_BAND, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn stpmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, ap: *const f32, x: *mut f32, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trmv(h, G_PACKED, uplo, t, diag, n, 0, ap, 1, x, incx) }
+pub(crate) unsafe fn strsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const f32, lda: c_int, x: *mut f32, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trsv(h, G_FULL, uplo, t, diag, n, 0, a, lda, x, incx) }
+pub(crate) unsafe fn stbsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, k: c_int, a: *const f32, lda: c_int, x: *mut f32, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trsv(h, G_BAND, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn stpsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, ap: *const f32, x: *mut f32, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trsv(h, G_PACKED, uplo, t, diag, n, 0, ap, 1, x, incx) }
+pub(crate) unsafe fn ssymm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, beta: *const f32, c: *mut f32, ldc: c_int) -> R { let (side, uplo) = (side.0 as c_int, uplo.0 as c_int); symm(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn ssyrk_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, beta: *const f32, c: *mut f32, ldc: c_int) -> R { let (uplo, t) = (uplo.0 as c_int, t.0 as c_int); syrk(h, uplo, t, n, k, alpha, a, lda, a, lda, beta, c, ldc, false) }
+pub(crate) unsafe fn ssyr2k_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, beta: *const f32, c: *mut f32, ldc: c_int) -> R { let (uplo, t) = (uplo.0 as c_int, t.0 as c_int); syrk(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc, true) }
+pub(crate) unsafe fn ssyrkx(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, beta: *const f32, c: *mut f32, ldc: c_int) -> R { let (uplo, t) = (uplo.0 as c_int, t.0 as c_int); syrk(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc, false) }
+pub(crate) unsafe fn strmm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *const f32, ldb: c_int, c: *mut f32, ldc: c_int) -> R { let (side, uplo, t, diag) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trmm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc) }
+pub(crate) unsafe fn strsm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, b: *mut f32, ldb: c_int) -> R { let (side, uplo, t, diag) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trsm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb) }
+pub(crate) unsafe fn strsm_batched(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const f32, a: *const *const f32, lda: c_int, b: *const *mut f32, ldb: c_int, batch: c_int) -> R { let (side, uplo, t, diag) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trsm_batched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch) }
+pub(crate) unsafe fn sgeam(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, alpha: *const f32, a: *const f32, lda: c_int, beta: *const f32, b: *const f32, ldb: c_int, c: *mut f32, ldc: c_int) -> R { let (ta, tb) = (ta.0 as c_int, tb.0 as c_int); geam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc) }
+pub(crate) unsafe fn sdgmm(h: cublasHandle_t, side: cublasSideMode_t, m: c_int, n: c_int, a: *const f32, lda: c_int, x: *const f32, incx: c_int, c: *mut f32, ldc: c_int) -> R { let side = side.0 as c_int; dgmm(h, side, m, n, a, lda, x, incx, c, ldc) }
+pub(crate) unsafe fn drot_v2(h: cublasHandle_t, n: c_int, x: *mut f64, incx: c_int, y: *mut f64, incy: c_int, c: *const f64, s: *const f64) -> R { check(h)?; let (c, s) = (scalar(h, c)?, scalar(h, s)?); rot(h, n, x, incx, y, incy, [c, -s, s, c]) }
+pub(crate) unsafe fn drotg_v2(h: cublasHandle_t, a: *mut f64, b: *mut f64, c: *mut f64, s: *mut f64) -> R { rotg(h, a, b, c, s) }
+pub(crate) unsafe fn drotm_v2(h: cublasHandle_t, n: c_int, x: *mut f64, incx: c_int, y: *mut f64, incy: c_int, param: *const f64) -> R { rotm(h, n, x, incx, y, incy, param) }
+pub(crate) unsafe fn drotmg_v2(h: cublasHandle_t, d1: *mut f64, d2: *mut f64, x1: *mut f64, y1: *const f64, param: *mut f64) -> R { rotmg(h, d1, d2, x1, y1, param) }
+pub(crate) unsafe fn dger_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, y: *const f64, incy: c_int, a: *mut f64, lda: c_int) -> R { ger(h, m, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn dsyr_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, a: *mut f64, lda: c_int) -> R { let uplo = uplo.0 as c_int; syr(h, uplo, n, alpha, x, incx, x, incx, a, lda, false) }
+pub(crate) unsafe fn dsyr2_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, y: *const f64, incy: c_int, a: *mut f64, lda: c_int) -> R { let uplo = uplo.0 as c_int; syr(h, uplo, n, alpha, x, incx, y, incy, a, lda, true) }
+pub(crate) unsafe fn dgemv_strided_batched(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, sa: i64, x: *const f64, incx: c_int, sx: i64, beta: *const f64, y: *mut f64, incy: c_int, sy: i64, batch: c_int) -> R { let t = t.0 as c_int; gemv_sb(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch) }
+pub(crate) unsafe fn dgemv_batched(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const f64, a: *const *const f64, lda: c_int, x: *const *const f64, incx: c_int, beta: *const f64, y: *const *mut f64, incy: c_int, batch: c_int) -> R { let t = t.0 as c_int; let ylen = (if t == 0 { m } else { n }) as i64 * (incy as i64).abs(); if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((xp, sx)), Some((yp, sy))) = (uniform(a as _, batch, 8, 0)?, uniform(x as _, batch, 8, 0)?, uniform(y as _, batch, 8, ylen.max(1))?) { return gemv_sb(h, t, m, n, alpha, ap as *const f64, lda, sa, xp as *const f64, incx, sx, beta, yp as *mut f64, incy, sy, batch); } } for i in 0..batch.max(0) { gemv_sb(h, t, m, n, alpha, ptrs(a as _, i)? as *const f64, lda, 0, ptrs(x as _, i)? as *const f64, incx, 0, beta, ptrs(y as _, i)? as *mut f64, incy, 0, 1)?; } if batch < 0 { return Err(cublasError_t::INVALID_VALUE); } Ok(()) }
+pub(crate) unsafe fn dsymv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) -> R { let uplo = uplo.0 as c_int; symv(h, G_FULL, uplo, n, 0, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn dsbmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) -> R { let uplo = uplo.0 as c_int; symv(h, G_BAND, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn dspmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f64, ap: *const f64, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) -> R { let uplo = uplo.0 as c_int; symv(h, G_PACKED, uplo, n, 0, alpha, ap, 1, x, incx, beta, y, incy) }
+pub(crate) unsafe fn dgbmv_v2(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, kl: c_int, ku: c_int, alpha: *const f64, a: *const f64, lda: c_int, x: *const f64, incx: c_int, beta: *const f64, y: *mut f64, incy: c_int) -> R { let t = t.0 as c_int; gbmv(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn dtrmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const f64, lda: c_int, x: *mut f64, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trmv(h, G_FULL, uplo, t, diag, n, 0, a, lda, x, incx) }
+pub(crate) unsafe fn dtbmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, k: c_int, a: *const f64, lda: c_int, x: *mut f64, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trmv(h, G_BAND, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn dtpmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, ap: *const f64, x: *mut f64, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trmv(h, G_PACKED, uplo, t, diag, n, 0, ap, 1, x, incx) }
+pub(crate) unsafe fn dtrsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const f64, lda: c_int, x: *mut f64, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trsv(h, G_FULL, uplo, t, diag, n, 0, a, lda, x, incx) }
+pub(crate) unsafe fn dtbsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, k: c_int, a: *const f64, lda: c_int, x: *mut f64, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trsv(h, G_BAND, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn dtpsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, ap: *const f64, x: *mut f64, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trsv(h, G_PACKED, uplo, t, diag, n, 0, ap, 1, x, incx) }
+pub(crate) unsafe fn dsymm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, beta: *const f64, c: *mut f64, ldc: c_int) -> R { let (side, uplo) = (side.0 as c_int, uplo.0 as c_int); symm(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn dsyrk_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, beta: *const f64, c: *mut f64, ldc: c_int) -> R { let (uplo, t) = (uplo.0 as c_int, t.0 as c_int); syrk(h, uplo, t, n, k, alpha, a, lda, a, lda, beta, c, ldc, false) }
+pub(crate) unsafe fn dsyr2k_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, beta: *const f64, c: *mut f64, ldc: c_int) -> R { let (uplo, t) = (uplo.0 as c_int, t.0 as c_int); syrk(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc, true) }
+pub(crate) unsafe fn dsyrkx(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, beta: *const f64, c: *mut f64, ldc: c_int) -> R { let (uplo, t) = (uplo.0 as c_int, t.0 as c_int); syrk(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc, false) }
+pub(crate) unsafe fn dtrmm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *const f64, ldb: c_int, c: *mut f64, ldc: c_int) -> R { let (side, uplo, t, diag) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trmm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc) }
+pub(crate) unsafe fn dtrsm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, b: *mut f64, ldb: c_int) -> R { let (side, uplo, t, diag) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trsm(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb) }
+pub(crate) unsafe fn dtrsm_batched(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const f64, a: *const *const f64, lda: c_int, b: *const *mut f64, ldb: c_int, batch: c_int) -> R { let (side, uplo, t, diag) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); trsm_batched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch) }
+pub(crate) unsafe fn dgeam(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, alpha: *const f64, a: *const f64, lda: c_int, beta: *const f64, b: *const f64, ldb: c_int, c: *mut f64, ldc: c_int) -> R { let (ta, tb) = (ta.0 as c_int, tb.0 as c_int); geam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc) }
+pub(crate) unsafe fn ddgmm(h: cublasHandle_t, side: cublasSideMode_t, m: c_int, n: c_int, a: *const f64, lda: c_int, x: *const f64, incx: c_int, c: *mut f64, ldc: c_int) -> R { let side = side.0 as c_int; dgmm(h, side, m, n, a, lda, x, incx, c, ldc) }
+
+pub(crate) unsafe fn caxpy_v2(h: cublasHandle_t, n: c_int, alpha: *const cuComplex, x: *const cuComplex, incx: c_int, y: *mut cuComplex, incy: c_int) -> R { let alpha = alpha as *const Cx<f32>; check(h)?; caxpy::<f32>(h, n, scalar(h, alpha)?, x as u64, incx, y as u64, incy, false) }
+pub(crate) unsafe fn cscal_v2(h: cublasHandle_t, n: c_int, alpha: *const cuComplex, x: *mut cuComplex, incx: c_int) -> R { let alpha = alpha as *const Cx<f32>; check(h)?; caxpy::<f32>(h, n, scalar(h, alpha)?, x as u64, incx, x as u64, incx, true) }
+pub(crate) unsafe fn csscal_v2(h: cublasHandle_t, n: c_int, alpha: *const f32, x: *mut cuComplex, incx: c_int) -> R { check(h)?; caxpy::<f32>(h, n, [scalar(h, alpha)?, 0.0], x as u64, incx, x as u64, incx, true) }
+pub(crate) unsafe fn ccopy_v2(h: cublasHandle_t, n: c_int, x: *const cuComplex, incx: c_int, y: *mut cuComplex, incy: c_int) -> R { ccopy::<f32>(h, n, x as u64, incx, y as u64, incy, false) }
+pub(crate) unsafe fn cswap_v2(h: cublasHandle_t, n: c_int, x: *mut cuComplex, incx: c_int, y: *mut cuComplex, incy: c_int) -> R { ccopy::<f32>(h, n, x as u64, incx, y as u64, incy, true) }
+pub(crate) unsafe fn cdotu_v2(h: cublasHandle_t, n: c_int, x: *const cuComplex, incx: c_int, y: *const cuComplex, incy: c_int, r: *mut cuComplex) -> R { let r = r as *mut Cx<f32>; cdot::<f32>(h, n, x as u64, incx, y as u64, incy, r, false) }
+pub(crate) unsafe fn cdotc_v2(h: cublasHandle_t, n: c_int, x: *const cuComplex, incx: c_int, y: *const cuComplex, incy: c_int, r: *mut cuComplex) -> R { let r = r as *mut Cx<f32>; cdot::<f32>(h, n, x as u64, incx, y as u64, incy, r, true) }
+pub(crate) unsafe fn scnrm2_v2(h: cublasHandle_t, n: c_int, x: *const cuComplex, incx: c_int, r: *mut f32) -> R { cnorm::<f32>(h, n, x as u64, incx, r, 1) }
+pub(crate) unsafe fn scasum_v2(h: cublasHandle_t, n: c_int, x: *const cuComplex, incx: c_int, r: *mut f32) -> R { cnorm::<f32>(h, n, x as u64, incx, r, 2) }
+pub(crate) unsafe fn csrot_v2(h: cublasHandle_t, n: c_int, x: *mut cuComplex, incx: c_int, y: *mut cuComplex, incy: c_int, c: *const f32, s: *const f32) -> R { check(h)?; let (c, s) = (scalar(h, c)?, scalar(h, s)?); for part in 0..2 { crot::<f32>(n, x as u64, incx, y as u64, incy, part, [c, -s, s, c])?; } Ok(()) }
+pub(crate) unsafe fn cgemv_v2(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, x: *const cuComplex, incx: c_int, beta: *const cuComplex, y: *mut cuComplex, incy: c_int) -> R { let (t, alpha, beta) = (t.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); cgemv(h, t, m, n, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn cgemm_v2(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, b: *const cuComplex, ldb: c_int, beta: *const cuComplex, c: *mut cuComplex, ldc: c_int) -> R { let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
+pub(crate) unsafe fn cgemm3m(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, b: *const cuComplex, ldb: c_int, beta: *const cuComplex, c: *mut cuComplex, ldc: c_int) -> R { let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
+pub(crate) unsafe fn cgemm_strided_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, sa: i64, b: *const cuComplex, ldb: c_int, sb: i64, beta: *const cuComplex, c: *mut cuComplex, ldc: c_int, sc: i64, batch: c_int) -> R { let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, sa, b as u64, ldb, sb, beta, c as u64, ldc, sc, batch) }
+pub(crate) unsafe fn cgemm_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuComplex, a: *const *const cuComplex, lda: c_int, b: *const *const cuComplex, ldb: c_int, beta: *const cuComplex, c: *const *mut cuComplex, ldc: c_int, batch: c_int) -> R { let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); if batch < 0 { return Err(cublasError_t::INVALID_VALUE); } if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((bp, sb)), Some((cp_, sc))) = (uniform(a as _, batch, 8, 0)?, uniform(b as _, batch, 8, 0)?, uniform(c as _, batch, 8, (ldc as i64 * n as i64).max(1))?) { return cgemm(h, ta, tb, m, n, k, alpha, ap, lda, sa, bp, ldb, sb, beta, cp_, ldc, sc, batch); } } for i in 0..batch { cgemm(h, ta, tb, m, n, k, alpha, ptrs(a as _, i)?, lda, 0, ptrs(b as _, i)?, ldb, 0, beta, ptrs(c as _, i)?, ldc, 0, 1)?; } Ok(()) }
+pub(crate) unsafe fn zaxpy_v2(h: cublasHandle_t, n: c_int, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: c_int, y: *mut cuDoubleComplex, incy: c_int) -> R { let alpha = alpha as *const Cx<f64>; check(h)?; caxpy::<f64>(h, n, scalar(h, alpha)?, x as u64, incx, y as u64, incy, false) }
+pub(crate) unsafe fn zscal_v2(h: cublasHandle_t, n: c_int, alpha: *const cuDoubleComplex, x: *mut cuDoubleComplex, incx: c_int) -> R { let alpha = alpha as *const Cx<f64>; check(h)?; caxpy::<f64>(h, n, scalar(h, alpha)?, x as u64, incx, x as u64, incx, true) }
+pub(crate) unsafe fn zdscal_v2(h: cublasHandle_t, n: c_int, alpha: *const f64, x: *mut cuDoubleComplex, incx: c_int) -> R { check(h)?; caxpy::<f64>(h, n, [scalar(h, alpha)?, 0.0], x as u64, incx, x as u64, incx, true) }
+pub(crate) unsafe fn zcopy_v2(h: cublasHandle_t, n: c_int, x: *const cuDoubleComplex, incx: c_int, y: *mut cuDoubleComplex, incy: c_int) -> R { ccopy::<f64>(h, n, x as u64, incx, y as u64, incy, false) }
+pub(crate) unsafe fn zswap_v2(h: cublasHandle_t, n: c_int, x: *mut cuDoubleComplex, incx: c_int, y: *mut cuDoubleComplex, incy: c_int) -> R { ccopy::<f64>(h, n, x as u64, incx, y as u64, incy, true) }
+pub(crate) unsafe fn zdotu_v2(h: cublasHandle_t, n: c_int, x: *const cuDoubleComplex, incx: c_int, y: *const cuDoubleComplex, incy: c_int, r: *mut cuDoubleComplex) -> R { let r = r as *mut Cx<f64>; cdot::<f64>(h, n, x as u64, incx, y as u64, incy, r, false) }
+pub(crate) unsafe fn zdotc_v2(h: cublasHandle_t, n: c_int, x: *const cuDoubleComplex, incx: c_int, y: *const cuDoubleComplex, incy: c_int, r: *mut cuDoubleComplex) -> R { let r = r as *mut Cx<f64>; cdot::<f64>(h, n, x as u64, incx, y as u64, incy, r, true) }
+pub(crate) unsafe fn dznrm2_v2(h: cublasHandle_t, n: c_int, x: *const cuDoubleComplex, incx: c_int, r: *mut f64) -> R { cnorm::<f64>(h, n, x as u64, incx, r, 1) }
+pub(crate) unsafe fn dzasum_v2(h: cublasHandle_t, n: c_int, x: *const cuDoubleComplex, incx: c_int, r: *mut f64) -> R { cnorm::<f64>(h, n, x as u64, incx, r, 2) }
+pub(crate) unsafe fn zdrot_v2(h: cublasHandle_t, n: c_int, x: *mut cuDoubleComplex, incx: c_int, y: *mut cuDoubleComplex, incy: c_int, c: *const f64, s: *const f64) -> R { check(h)?; let (c, s) = (scalar(h, c)?, scalar(h, s)?); for part in 0..2 { crot::<f64>(n, x as u64, incx, y as u64, incy, part, [c, -s, s, c])?; } Ok(()) }
+pub(crate) unsafe fn zgemv_v2(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, x: *const cuDoubleComplex, incx: c_int, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: c_int) -> R { let (t, alpha, beta) = (t.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); cgemv(h, t, m, n, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn zgemm_v2(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, b: *const cuDoubleComplex, ldb: c_int, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
+pub(crate) unsafe fn sspr_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, ap: *mut f32) -> R { let uplo = uplo.0 as c_int; spr(h, uplo, n, alpha, x as u64, incx, x as u64, incx, ap as u64, false) }
+pub(crate) unsafe fn sspr2_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f32, x: *const f32, incx: c_int, y: *const f32, incy: c_int, ap: *mut f32) -> R { let uplo = uplo.0 as c_int; spr(h, uplo, n, alpha, x as u64, incx, y as u64, incy, ap as u64, true) }
+pub(crate) unsafe fn dspr_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, ap: *mut f64) -> R { let uplo = uplo.0 as c_int; spr(h, uplo, n, alpha, x as u64, incx, x as u64, incx, ap as u64, false) }
+pub(crate) unsafe fn dspr2_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f64, x: *const f64, incx: c_int, y: *const f64, incy: c_int, ap: *mut f64) -> R { let uplo = uplo.0 as c_int; spr(h, uplo, n, alpha, x as u64, incx, y as u64, incy, ap as u64, true) }
+pub(crate) unsafe fn chpr_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f32, x: *const cuComplex, incx: c_int, ap: *mut cuComplex) -> R { let uplo = uplo.0 as c_int; check(h)?; let al = rscalar(h, alpha)?; chpr::<f32>(h, uplo, n, al, x as u64, incx, None, ap as u64) }
+pub(crate) unsafe fn chpr2_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuComplex, x: *const cuComplex, incx: c_int, y: *const cuComplex, incy: c_int, ap: *mut cuComplex) -> R { let (uplo, alpha) = (uplo.0 as c_int, alpha as *const Cx<f32>); check(h)?; let al = scalar(h, alpha)?; chpr::<f32>(h, uplo, n, al, x as u64, incx, Some((y as u64, incy)), ap as u64) }
+pub(crate) unsafe fn crot_v2(h: cublasHandle_t, n: c_int, x: *mut cuComplex, incx: c_int, y: *mut cuComplex, incy: c_int, c: *const f32, s: *const cuComplex) -> R { let s = s as *const Cx<f32>; crot_cs::<f32>(h, n, x as u64, incx, y as u64, incy, c, s) }
+pub(crate) unsafe fn crotg_v2(h: cublasHandle_t, a: *mut cuComplex, b: *mut cuComplex, c: *mut f32, s: *mut cuComplex) -> R { let (a, b, s) = (a as *mut Cx<f32>, b as *const Cx<f32>, s as *mut Cx<f32>); crotg::<f32>(h, a, b, c, s) }
+pub(crate) unsafe fn zhpr_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f64, x: *const cuDoubleComplex, incx: c_int, ap: *mut cuDoubleComplex) -> R { let uplo = uplo.0 as c_int; check(h)?; let al = rscalar(h, alpha)?; chpr::<f64>(h, uplo, n, al, x as u64, incx, None, ap as u64) }
+pub(crate) unsafe fn zhpr2_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: c_int, y: *const cuDoubleComplex, incy: c_int, ap: *mut cuDoubleComplex) -> R { let (uplo, alpha) = (uplo.0 as c_int, alpha as *const Cx<f64>); check(h)?; let al = scalar(h, alpha)?; chpr::<f64>(h, uplo, n, al, x as u64, incx, Some((y as u64, incy)), ap as u64) }
+pub(crate) unsafe fn zrot_v2(h: cublasHandle_t, n: c_int, x: *mut cuDoubleComplex, incx: c_int, y: *mut cuDoubleComplex, incy: c_int, c: *const f64, s: *const cuDoubleComplex) -> R { let s = s as *const Cx<f64>; crot_cs::<f64>(h, n, x as u64, incx, y as u64, incy, c, s) }
+pub(crate) unsafe fn zrotg_v2(h: cublasHandle_t, a: *mut cuDoubleComplex, b: *mut cuDoubleComplex, c: *mut f64, s: *mut cuDoubleComplex) -> R { let (a, b, s) = (a as *mut Cx<f64>, b as *const Cx<f64>, s as *mut Cx<f64>); crotg::<f64>(h, a, b, c, s) }
+pub(crate) unsafe fn cgeru_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const cuComplex, x: *const cuComplex, incx: c_int, y: *const cuComplex, incy: c_int, a: *mut cuComplex, lda: c_int) -> R { let alpha = alpha as *const Cx<f32>; cger::<f32>(h, m, n, alpha, x as u64, incx, y as u64, incy, a as u64, lda, false) }
+pub(crate) unsafe fn cgerc_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const cuComplex, x: *const cuComplex, incx: c_int, y: *const cuComplex, incy: c_int, a: *mut cuComplex, lda: c_int) -> R { let alpha = alpha as *const Cx<f32>; cger::<f32>(h, m, n, alpha, x as u64, incx, y as u64, incy, a as u64, lda, true) }
+pub(crate) unsafe fn chemv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, x: *const cuComplex, incx: c_int, beta: *const cuComplex, y: *mut cuComplex, incy: c_int) -> R { let (uplo, alpha, beta) = (uplo.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); chemv::<f32>(h, G_FULL, true, uplo, n, 0, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn csymv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, x: *const cuComplex, incx: c_int, beta: *const cuComplex, y: *mut cuComplex, incy: c_int) -> R { let (uplo, alpha, beta) = (uplo.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); chemv::<f32>(h, G_FULL, false, uplo, n, 0, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn chbmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, k: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, x: *const cuComplex, incx: c_int, beta: *const cuComplex, y: *mut cuComplex, incy: c_int) -> R { let (uplo, alpha, beta) = (uplo.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); chemv::<f32>(h, G_BAND, true, uplo, n, k, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn chpmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuComplex, a: *const cuComplex, x: *const cuComplex, incx: c_int, beta: *const cuComplex, y: *mut cuComplex, incy: c_int) -> R { let (uplo, alpha, beta) = (uplo.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); chemv::<f32>(h, G_PACKED, true, uplo, n, 0, alpha, a as u64, 0, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn cher_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f32, x: *const cuComplex, incx: c_int, a: *mut cuComplex, lda: c_int) -> R { let uplo = uplo.0 as c_int; check(h)?; let al = rscalar(h, alpha)?; cher::<f32>(h, true, uplo, n, al, x as u64, incx, None, a as u64, lda) }
+pub(crate) unsafe fn cher2_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuComplex, x: *const cuComplex, incx: c_int, y: *const cuComplex, incy: c_int, a: *mut cuComplex, lda: c_int) -> R { let (uplo, alpha) = (uplo.0 as c_int, alpha as *const Cx<f32>); check(h)?; let al = scalar(h, alpha)?; cher::<f32>(h, true, uplo, n, al, x as u64, incx, Some((y as u64, incy)), a as u64, lda) }
+pub(crate) unsafe fn csyr_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuComplex, x: *const cuComplex, incx: c_int, a: *mut cuComplex, lda: c_int) -> R { let (uplo, alpha) = (uplo.0 as c_int, alpha as *const Cx<f32>); check(h)?; let al = scalar(h, alpha)?; cher::<f32>(h, false, uplo, n, al, x as u64, incx, None, a as u64, lda) }
+pub(crate) unsafe fn csyr2_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuComplex, x: *const cuComplex, incx: c_int, y: *const cuComplex, incy: c_int, a: *mut cuComplex, lda: c_int) -> R { let (uplo, alpha) = (uplo.0 as c_int, alpha as *const Cx<f32>); check(h)?; let al = scalar(h, alpha)?; cher::<f32>(h, false, uplo, n, al, x as u64, incx, Some((y as u64, incy)), a as u64, lda) }
+pub(crate) unsafe fn ctrmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const cuComplex, lda: c_int, x: *mut cuComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrmv::<f32>(h, G_FULL, uplo, t, diag, n, 0, a as u64, lda, x as u64, incx) }
+pub(crate) unsafe fn ctbmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, k: c_int, a: *const cuComplex, lda: c_int, x: *mut cuComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrmv::<f32>(h, G_BAND, uplo, t, diag, n, k, a as u64, lda, x as u64, incx) }
+pub(crate) unsafe fn ctpmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const cuComplex, x: *mut cuComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrmv::<f32>(h, G_PACKED, uplo, t, diag, n, 0, a as u64, 0, x as u64, incx) }
+pub(crate) unsafe fn ctrsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const cuComplex, lda: c_int, x: *mut cuComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrsv::<f32>(h, G_FULL, uplo, t, diag, n, 0, a as u64, lda, x as u64, incx) }
+pub(crate) unsafe fn ctbsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, k: c_int, a: *const cuComplex, lda: c_int, x: *mut cuComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrsv::<f32>(h, G_BAND, uplo, t, diag, n, k, a as u64, lda, x as u64, incx) }
+pub(crate) unsafe fn ctpsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const cuComplex, x: *mut cuComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrsv::<f32>(h, G_PACKED, uplo, t, diag, n, 0, a as u64, 0, x as u64, incx) }
+pub(crate) unsafe fn cgbmv_v2(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, kl: c_int, ku: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, x: *const cuComplex, incx: c_int, beta: *const cuComplex, y: *mut cuComplex, incy: c_int) -> R { let (t, alpha, beta) = (t.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); cgbmv::<f32>(h, t, m, n, kl, ku, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn cgemv_strided_batched(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, sa: i64, x: *const cuComplex, incx: c_int, sx: i64, beta: *const cuComplex, y: *mut cuComplex, incy: c_int, sy: i64, batch: c_int) -> R { let (t, alpha, beta) = (t.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); cgemv_batch::<f32>(h, t, m, n, alpha, a as u64, lda, sa, x as u64, incx, sx, beta, y as u64, incy, sy, batch, false) }
+pub(crate) unsafe fn cgemv_batched(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const cuComplex, a: *const *const cuComplex, lda: c_int, x: *const *const cuComplex, incx: c_int, beta: *const cuComplex, y: *const *mut cuComplex, incy: c_int, batch: c_int) -> R { let (t, alpha, beta) = (t.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); cgemv_batch::<f32>(h, t, m, n, alpha, a as u64, lda, 0, x as u64, incx, 0, beta, y as u64, incy, 0, batch, true) }
+pub(crate) unsafe fn chemm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: c_int, n: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, b: *const cuComplex, ldb: c_int, beta: *const cuComplex, c: *mut cuComplex, ldc: c_int) -> R { let (side, uplo, alpha, beta) = (side.0 as c_int, uplo.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); chemm::<f32>(h, true, side, uplo, m, n, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc) }
+pub(crate) unsafe fn csymm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: c_int, n: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, b: *const cuComplex, ldb: c_int, beta: *const cuComplex, c: *mut cuComplex, ldc: c_int) -> R { let (side, uplo, alpha, beta) = (side.0 as c_int, uplo.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); chemm::<f32>(h, false, side, uplo, m, n, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc) }
+pub(crate) unsafe fn cherk_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const f32, a: *const cuComplex, lda: c_int, beta: *const f32, c: *mut cuComplex, ldc: c_int) -> R { let (uplo, t) = (uplo.0 as c_int, t.0 as c_int); check(h)?; let (al, be) = (rscalar(h, alpha)?, rscalar(h, beta)?); cherk::<f32>(h, true, uplo, t, n, k, al, a as u64, lda, a as u64, lda, be, c as u64, ldc, false) }
+pub(crate) unsafe fn csyrk_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, beta: *const cuComplex, c: *mut cuComplex, ldc: c_int) -> R { let (uplo, t, alpha, beta) = (uplo.0 as c_int, t.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f32>(h, false, uplo, t, n, k, al, a as u64, lda, a as u64, lda, be, c as u64, ldc, false) }
+pub(crate) unsafe fn cher2k_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, b: *const cuComplex, ldb: c_int, beta: *const f32, c: *mut cuComplex, ldc: c_int) -> R { let (uplo, t, alpha) = (uplo.0 as c_int, t.0 as c_int, alpha as *const Cx<f32>); check(h)?; let (al, be) = (scalar(h, alpha)?, rscalar(h, beta)?); cherk::<f32>(h, true, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, true) }
+pub(crate) unsafe fn csyr2k_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, b: *const cuComplex, ldb: c_int, beta: *const cuComplex, c: *mut cuComplex, ldc: c_int) -> R { let (uplo, t, alpha, beta) = (uplo.0 as c_int, t.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f32>(h, false, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, true) }
+pub(crate) unsafe fn cherkx(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, b: *const cuComplex, ldb: c_int, beta: *const f32, c: *mut cuComplex, ldc: c_int) -> R { let (uplo, t, alpha) = (uplo.0 as c_int, t.0 as c_int, alpha as *const Cx<f32>); check(h)?; let (al, be) = (scalar(h, alpha)?, rscalar(h, beta)?); cherk::<f32>(h, true, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, false) }
+pub(crate) unsafe fn csyrkx(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, b: *const cuComplex, ldb: c_int, beta: *const cuComplex, c: *mut cuComplex, ldc: c_int) -> R { let (uplo, t, alpha, beta) = (uplo.0 as c_int, t.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f32>(h, false, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, false) }
+pub(crate) unsafe fn ctrmm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, b: *const cuComplex, ldb: c_int, c: *mut cuComplex, ldc: c_int) -> R { let (side, uplo, t, diag, alpha) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int, alpha as *const Cx<f32>); ctrmm::<f32>(h, side, uplo, t, diag, m, n, alpha, a as u64, lda, b as u64, ldb, c as u64, ldc) }
+pub(crate) unsafe fn ctrsm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, b: *mut cuComplex, ldb: c_int) -> R { let (side, uplo, t, diag, alpha) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int, alpha as *const Cx<f32>); ctrsm::<f32>(h, side, uplo, t, diag, m, n, alpha, a as u64, lda, b as u64, ldb) }
+pub(crate) unsafe fn ctrsm_batched(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const cuComplex, a: *const *const cuComplex, lda: c_int, b: *const *mut cuComplex, ldb: c_int, batch: c_int) -> R { let (side, uplo, t, diag, alpha) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int, alpha as *const Cx<f32>); if batch < 0 { return Err(cublasError_t::INVALID_VALUE); } for i in 0..batch { ctrsm::<f32>(h, side, uplo, t, diag, m, n, alpha, ptrs(a as _, i)?, lda, ptrs(b as _, i)?, ldb)?; } Ok(()) }
+pub(crate) unsafe fn cgeam(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, beta: *const cuComplex, b: *const cuComplex, ldb: c_int, c: *mut cuComplex, ldc: c_int) -> R { let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const Cx<f32>, beta as *const Cx<f32>); cx_geam::<f32>(h, ta, tb, m, n, alpha, a as u64, lda, beta, b as u64, ldb, c as u64, ldc) }
+pub(crate) unsafe fn cdgmm(h: cublasHandle_t, side: cublasSideMode_t, m: c_int, n: c_int, a: *const cuComplex, lda: c_int, x: *const cuComplex, incx: c_int, c: *mut cuComplex, ldc: c_int) -> R { let side = side.0 as c_int; cx_dgmm::<f32>(h, side, m, n, a as u64, lda, x as u64, incx, c as u64, ldc) }
+pub(crate) unsafe fn icamax_v2(h: cublasHandle_t, n: c_int, x: *const cuComplex, incx: c_int, r: *mut c_int) -> R { camax::<f32>(h, n, x as u64, incx, r, false) }
+pub(crate) unsafe fn icamin_v2(h: cublasHandle_t, n: c_int, x: *const cuComplex, incx: c_int, r: *mut c_int) -> R { camax::<f32>(h, n, x as u64, incx, r, true) }
+pub(crate) unsafe fn zgeru_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: c_int, y: *const cuDoubleComplex, incy: c_int, a: *mut cuDoubleComplex, lda: c_int) -> R { let alpha = alpha as *const Cx<f64>; cger::<f64>(h, m, n, alpha, x as u64, incx, y as u64, incy, a as u64, lda, false) }
+pub(crate) unsafe fn zgerc_v2(h: cublasHandle_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: c_int, y: *const cuDoubleComplex, incy: c_int, a: *mut cuDoubleComplex, lda: c_int) -> R { let alpha = alpha as *const Cx<f64>; cger::<f64>(h, m, n, alpha, x as u64, incx, y as u64, incy, a as u64, lda, true) }
+pub(crate) unsafe fn zhemv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, x: *const cuDoubleComplex, incx: c_int, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: c_int) -> R { let (uplo, alpha, beta) = (uplo.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); chemv::<f64>(h, G_FULL, true, uplo, n, 0, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn zsymv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, x: *const cuDoubleComplex, incx: c_int, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: c_int) -> R { let (uplo, alpha, beta) = (uplo.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); chemv::<f64>(h, G_FULL, false, uplo, n, 0, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn zhbmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, k: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, x: *const cuDoubleComplex, incx: c_int, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: c_int) -> R { let (uplo, alpha, beta) = (uplo.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); chemv::<f64>(h, G_BAND, true, uplo, n, k, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn zhpmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: c_int, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: c_int) -> R { let (uplo, alpha, beta) = (uplo.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); chemv::<f64>(h, G_PACKED, true, uplo, n, 0, alpha, a as u64, 0, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn zher_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const f64, x: *const cuDoubleComplex, incx: c_int, a: *mut cuDoubleComplex, lda: c_int) -> R { let uplo = uplo.0 as c_int; check(h)?; let al = rscalar(h, alpha)?; cher::<f64>(h, true, uplo, n, al, x as u64, incx, None, a as u64, lda) }
+pub(crate) unsafe fn zher2_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: c_int, y: *const cuDoubleComplex, incy: c_int, a: *mut cuDoubleComplex, lda: c_int) -> R { let (uplo, alpha) = (uplo.0 as c_int, alpha as *const Cx<f64>); check(h)?; let al = scalar(h, alpha)?; cher::<f64>(h, true, uplo, n, al, x as u64, incx, Some((y as u64, incy)), a as u64, lda) }
+pub(crate) unsafe fn zsyr_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: c_int, a: *mut cuDoubleComplex, lda: c_int) -> R { let (uplo, alpha) = (uplo.0 as c_int, alpha as *const Cx<f64>); check(h)?; let al = scalar(h, alpha)?; cher::<f64>(h, false, uplo, n, al, x as u64, incx, None, a as u64, lda) }
+pub(crate) unsafe fn zsyr2_v2(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: c_int, y: *const cuDoubleComplex, incy: c_int, a: *mut cuDoubleComplex, lda: c_int) -> R { let (uplo, alpha) = (uplo.0 as c_int, alpha as *const Cx<f64>); check(h)?; let al = scalar(h, alpha)?; cher::<f64>(h, false, uplo, n, al, x as u64, incx, Some((y as u64, incy)), a as u64, lda) }
+pub(crate) unsafe fn ztrmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const cuDoubleComplex, lda: c_int, x: *mut cuDoubleComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrmv::<f64>(h, G_FULL, uplo, t, diag, n, 0, a as u64, lda, x as u64, incx) }
+pub(crate) unsafe fn ztbmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, k: c_int, a: *const cuDoubleComplex, lda: c_int, x: *mut cuDoubleComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrmv::<f64>(h, G_BAND, uplo, t, diag, n, k, a as u64, lda, x as u64, incx) }
+pub(crate) unsafe fn ztpmv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const cuDoubleComplex, x: *mut cuDoubleComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrmv::<f64>(h, G_PACKED, uplo, t, diag, n, 0, a as u64, 0, x as u64, incx) }
+pub(crate) unsafe fn ztrsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const cuDoubleComplex, lda: c_int, x: *mut cuDoubleComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrsv::<f64>(h, G_FULL, uplo, t, diag, n, 0, a as u64, lda, x as u64, incx) }
+pub(crate) unsafe fn ztbsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, k: c_int, a: *const cuDoubleComplex, lda: c_int, x: *mut cuDoubleComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrsv::<f64>(h, G_BAND, uplo, t, diag, n, k, a as u64, lda, x as u64, incx) }
+pub(crate) unsafe fn ztpsv_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: c_int, a: *const cuDoubleComplex, x: *mut cuDoubleComplex, incx: c_int) -> R { let (uplo, t, diag) = (uplo.0 as c_int, t.0 as c_int, diag.0 as c_int); ctrsv::<f64>(h, G_PACKED, uplo, t, diag, n, 0, a as u64, 0, x as u64, incx) }
+pub(crate) unsafe fn zgbmv_v2(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, kl: c_int, ku: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, x: *const cuDoubleComplex, incx: c_int, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: c_int) -> R { let (t, alpha, beta) = (t.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); cgbmv::<f64>(h, t, m, n, kl, ku, alpha, a as u64, lda, x as u64, incx, beta, y as u64, incy) }
+pub(crate) unsafe fn zgemv_strided_batched(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, sa: i64, x: *const cuDoubleComplex, incx: c_int, sx: i64, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: c_int, sy: i64, batch: c_int) -> R { let (t, alpha, beta) = (t.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); cgemv_batch::<f64>(h, t, m, n, alpha, a as u64, lda, sa, x as u64, incx, sx, beta, y as u64, incy, sy, batch, false) }
+pub(crate) unsafe fn zgemv_batched(h: cublasHandle_t, t: cublasOperation_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, a: *const *const cuDoubleComplex, lda: c_int, x: *const *const cuDoubleComplex, incx: c_int, beta: *const cuDoubleComplex, y: *const *mut cuDoubleComplex, incy: c_int, batch: c_int) -> R { let (t, alpha, beta) = (t.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); cgemv_batch::<f64>(h, t, m, n, alpha, a as u64, lda, 0, x as u64, incx, 0, beta, y as u64, incy, 0, batch, true) }
+pub(crate) unsafe fn zhemm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, b: *const cuDoubleComplex, ldb: c_int, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (side, uplo, alpha, beta) = (side.0 as c_int, uplo.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); chemm::<f64>(h, true, side, uplo, m, n, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc) }
+pub(crate) unsafe fn zsymm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, b: *const cuDoubleComplex, ldb: c_int, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (side, uplo, alpha, beta) = (side.0 as c_int, uplo.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); chemm::<f64>(h, false, side, uplo, m, n, alpha, a as u64, lda, b as u64, ldb, beta, c as u64, ldc) }
+pub(crate) unsafe fn zherk_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const f64, a: *const cuDoubleComplex, lda: c_int, beta: *const f64, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (uplo, t) = (uplo.0 as c_int, t.0 as c_int); check(h)?; let (al, be) = (rscalar(h, alpha)?, rscalar(h, beta)?); cherk::<f64>(h, true, uplo, t, n, k, al, a as u64, lda, a as u64, lda, be, c as u64, ldc, false) }
+pub(crate) unsafe fn zsyrk_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (uplo, t, alpha, beta) = (uplo.0 as c_int, t.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f64>(h, false, uplo, t, n, k, al, a as u64, lda, a as u64, lda, be, c as u64, ldc, false) }
+pub(crate) unsafe fn zher2k_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, b: *const cuDoubleComplex, ldb: c_int, beta: *const f64, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (uplo, t, alpha) = (uplo.0 as c_int, t.0 as c_int, alpha as *const Cx<f64>); check(h)?; let (al, be) = (scalar(h, alpha)?, rscalar(h, beta)?); cherk::<f64>(h, true, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, true) }
+pub(crate) unsafe fn zsyr2k_v2(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, b: *const cuDoubleComplex, ldb: c_int, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (uplo, t, alpha, beta) = (uplo.0 as c_int, t.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f64>(h, false, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, true) }
+pub(crate) unsafe fn zherkx(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, b: *const cuDoubleComplex, ldb: c_int, beta: *const f64, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (uplo, t, alpha) = (uplo.0 as c_int, t.0 as c_int, alpha as *const Cx<f64>); check(h)?; let (al, be) = (scalar(h, alpha)?, rscalar(h, beta)?); cherk::<f64>(h, true, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, false) }
+pub(crate) unsafe fn zsyrkx(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, b: *const cuDoubleComplex, ldb: c_int, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (uplo, t, alpha, beta) = (uplo.0 as c_int, t.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); check(h)?; let (al, be) = (scalar(h, alpha)?, scalar(h, beta)?); cherk::<f64>(h, false, uplo, t, n, k, al, a as u64, lda, b as u64, ldb, be, c as u64, ldc, false) }
+pub(crate) unsafe fn ztrmm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, b: *const cuDoubleComplex, ldb: c_int, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (side, uplo, t, diag, alpha) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int, alpha as *const Cx<f64>); ctrmm::<f64>(h, side, uplo, t, diag, m, n, alpha, a as u64, lda, b as u64, ldb, c as u64, ldc) }
+pub(crate) unsafe fn ztrsm_v2(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, b: *mut cuDoubleComplex, ldb: c_int) -> R { let (side, uplo, t, diag, alpha) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int, alpha as *const Cx<f64>); ctrsm::<f64>(h, side, uplo, t, diag, m, n, alpha, a as u64, lda, b as u64, ldb) }
+pub(crate) unsafe fn ztrsm_batched(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, a: *const *const cuDoubleComplex, lda: c_int, b: *const *mut cuDoubleComplex, ldb: c_int, batch: c_int) -> R { let (side, uplo, t, diag, alpha) = (side.0 as c_int, uplo.0 as c_int, t.0 as c_int, diag.0 as c_int, alpha as *const Cx<f64>); if batch < 0 { return Err(cublasError_t::INVALID_VALUE); } for i in 0..batch { ctrsm::<f64>(h, side, uplo, t, diag, m, n, alpha, ptrs(a as _, i)?, lda, ptrs(b as _, i)?, ldb)?; } Ok(()) }
+pub(crate) unsafe fn zgeam(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, beta: *const cuDoubleComplex, b: *const cuDoubleComplex, ldb: c_int, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); cx_geam::<f64>(h, ta, tb, m, n, alpha, a as u64, lda, beta, b as u64, ldb, c as u64, ldc) }
+pub(crate) unsafe fn zdgmm(h: cublasHandle_t, side: cublasSideMode_t, m: c_int, n: c_int, a: *const cuDoubleComplex, lda: c_int, x: *const cuDoubleComplex, incx: c_int, c: *mut cuDoubleComplex, ldc: c_int) -> R { let side = side.0 as c_int; cx_dgmm::<f64>(h, side, m, n, a as u64, lda, x as u64, incx, c as u64, ldc) }
+pub(crate) unsafe fn izamax_v2(h: cublasHandle_t, n: c_int, x: *const cuDoubleComplex, incx: c_int, r: *mut c_int) -> R { camax::<f64>(h, n, x as u64, incx, r, false) }
+pub(crate) unsafe fn izamin_v2(h: cublasHandle_t, n: c_int, x: *const cuDoubleComplex, incx: c_int, r: *mut c_int) -> R { camax::<f64>(h, n, x as u64, incx, r, true) }
+pub(crate) unsafe fn zgemm3m(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, b: *const cuDoubleComplex, ldb: c_int, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: c_int) -> R { let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, 0, b as u64, ldb, 0, beta, c as u64, ldc, 0, 1) }
+pub(crate) unsafe fn zgemm_strided_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: c_int, sa: i64, b: *const cuDoubleComplex, ldb: c_int, sb: i64, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: c_int, sc: i64, batch: c_int) -> R { let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); cgemm(h, ta, tb, m, n, k, alpha, a as u64, lda, sa, b as u64, ldb, sb, beta, c as u64, ldc, sc, batch) }
+pub(crate) unsafe fn zgemm_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuDoubleComplex, a: *const *const cuDoubleComplex, lda: c_int, b: *const *const cuDoubleComplex, ldb: c_int, beta: *const cuDoubleComplex, c: *const *mut cuDoubleComplex, ldc: c_int, batch: c_int) -> R { let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const Cx<f64>, beta as *const Cx<f64>); if batch < 0 { return Err(cublasError_t::INVALID_VALUE); } if batch > 1 && std::env::var("ZLUDA_BLAS_UNIFORM").as_deref() != Ok("0") { if let (Some((ap, sa)), Some((bp, sb)), Some((cp_, sc))) = (uniform(a as _, batch, 16, 0)?, uniform(b as _, batch, 16, 0)?, uniform(c as _, batch, 16, (ldc as i64 * n as i64).max(1))?) { return cgemm(h, ta, tb, m, n, k, alpha, ap, lda, sa, bp, ldb, sb, beta, cp_, ldc, sc, batch); } } for i in 0..batch { cgemm(h, ta, tb, m, n, k, alpha, ptrs(a as _, i)?, lda, 0, ptrs(b as _, i)?, ldb, 0, beta, ptrs(c as _, i)?, ldc, 0, 1)?; } Ok(()) }
 
 /// A dimension of a _64 entry point (beyond int32: not supported)
-fn n32(v: i64) -> Result<c_int, cublasStatus_t> {
-    c_int::try_from(v).map_err(|_| fail(format!("dimension {v} beyond 2^31"), CUBLAS_STATUS_NOT_SUPPORTED))
-}
-
-fn ok(st: cublasStatus_t) -> R {
-    if st == CUBLAS_STATUS_SUCCESS { Ok(()) } else { Err(st) }
+fn n32(v: i64) -> Result<c_int, cublasError_t> {
+    c_int::try_from(v).map_err(|_| fail(format!("dimension {v} beyond 2^31"), cublasError_t::NOT_SUPPORTED))
 }
 
 // the _64 entry points: the int32 routines for dimensions that fit (larger ones are not supported)
-entry! {
-    fn cublasSetVectorAsync_64(n: i64, elem: c_int, x: *const c_void, incx: i64, y: *mut c_void, incy: i64, _s: *mut c_void) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSetVectorAsync(n, elem, x, incx, y, incy, _s)) }
-    fn cublasGetVectorAsync_64(n: i64, elem: c_int, x: *const c_void, incx: i64, y: *mut c_void, incy: i64, _s: *mut c_void) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasGetVectorAsync(n, elem, x, incx, y, incy, _s)) }
-    fn cublasSetMatrixAsync_64(rows: i64, cols: i64, elem: c_int, a: *const c_void, lda: i64, b: *mut c_void, ldb: i64, _s: *mut c_void) { let rows = n32(rows)?; let cols = n32(cols)?; let lda = n32(lda)?; let ldb = n32(ldb)?; ok(cublasSetMatrixAsync(rows, cols, elem, a, lda, b, ldb, _s)) }
-    fn cublasGetMatrixAsync_64(rows: i64, cols: i64, elem: c_int, a: *const c_void, lda: i64, b: *mut c_void, ldb: i64, _s: *mut c_void) { let rows = n32(rows)?; let cols = n32(cols)?; let lda = n32(lda)?; let ldb = n32(ldb)?; ok(cublasGetMatrixAsync(rows, cols, elem, a, lda, b, ldb, _s)) }
-    fn cublasSetVector_64(n: i64, elem: c_int, x: *const c_void, incx: i64, y: *mut c_void, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSetVector(n, elem, x, incx, y, incy)) }
-    fn cublasGetVector_64(n: i64, elem: c_int, x: *const c_void, incx: i64, y: *mut c_void, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasGetVector(n, elem, x, incx, y, incy)) }
-    fn cublasSetMatrix_64(rows: i64, cols: i64, elem: c_int, a: *const c_void, lda: i64, b: *mut c_void, ldb: i64) { let rows = n32(rows)?; let cols = n32(cols)?; let lda = n32(lda)?; let ldb = n32(ldb)?; ok(cublasSetMatrix(rows, cols, elem, a, lda, b, ldb)) }
-    fn cublasGetMatrix_64(rows: i64, cols: i64, elem: c_int, a: *const c_void, lda: i64, b: *mut c_void, ldb: i64) { let rows = n32(rows)?; let cols = n32(cols)?; let lda = n32(lda)?; let ldb = n32(ldb)?; ok(cublasGetMatrix(rows, cols, elem, a, lda, b, ldb)) }
-    fn cublasSaxpy_v2_64(h: cublasHandle_t, n: i64, alpha: *const f32, x: *const f32, incx: i64, y: *mut f32, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSaxpy_v2(h, n, alpha, x, incx, y, incy)) }
-    fn cublasDaxpy_v2_64(h: cublasHandle_t, n: i64, alpha: *const f64, x: *const f64, incx: i64, y: *mut f64, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDaxpy_v2(h, n, alpha, x, incx, y, incy)) }
-    fn cublasSscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const f32, x: *mut f32, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasSscal_v2(h, n, alpha, x, incx)) }
-    fn cublasDscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const f64, x: *mut f64, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasDscal_v2(h, n, alpha, x, incx)) }
-    fn cublasScopy_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, y: *mut f32, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasScopy_v2(h, n, x, incx, y, incy)) }
-    fn cublasDcopy_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, y: *mut f64, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDcopy_v2(h, n, x, incx, y, incy)) }
-    fn cublasSswap_v2_64(h: cublasHandle_t, n: i64, x: *mut f32, incx: i64, y: *mut f32, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSswap_v2(h, n, x, incx, y, incy)) }
-    fn cublasDswap_v2_64(h: cublasHandle_t, n: i64, x: *mut f64, incx: i64, y: *mut f64, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDswap_v2(h, n, x, incx, y, incy)) }
-    fn cublasSdot_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, y: *const f32, incy: i64, r: *mut f32) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSdot_v2(h, n, x, incx, y, incy, r)) }
-    fn cublasDdot_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, y: *const f64, incy: i64, r: *mut f64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDdot_v2(h, n, x, incx, y, incy, r)) }
-    fn cublasSnrm2_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, r: *mut f32) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasSnrm2_v2(h, n, x, incx, r)) }
-    fn cublasDnrm2_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, r: *mut f64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasDnrm2_v2(h, n, x, incx, r)) }
-    fn cublasSasum_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, r: *mut f32) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasSasum_v2(h, n, x, incx, r)) }
-    fn cublasDasum_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, r: *mut f64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasDasum_v2(h, n, x, incx, r)) }
-    fn cublasIsamax_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, r: *mut i64) { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = (*h).pointer_mode; let mut r32: c_int = 0; (*h).pointer_mode = 0; let st = cublasIsamax_v2(h, n, x, incx, &mut r32 as *mut c_int); (*h).pointer_mode = mode; ok(st)?; result(h, r, r32 as i64) }
-    fn cublasIdamax_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, r: *mut i64) { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = (*h).pointer_mode; let mut r32: c_int = 0; (*h).pointer_mode = 0; let st = cublasIdamax_v2(h, n, x, incx, &mut r32 as *mut c_int); (*h).pointer_mode = mode; ok(st)?; result(h, r, r32 as i64) }
-    fn cublasIsamin_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, r: *mut i64) { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = (*h).pointer_mode; let mut r32: c_int = 0; (*h).pointer_mode = 0; let st = cublasIsamin_v2(h, n, x, incx, &mut r32 as *mut c_int); (*h).pointer_mode = mode; ok(st)?; result(h, r, r32 as i64) }
-    fn cublasIdamin_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, r: *mut i64) { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = (*h).pointer_mode; let mut r32: c_int = 0; (*h).pointer_mode = 0; let st = cublasIdamin_v2(h, n, x, incx, &mut r32 as *mut c_int); (*h).pointer_mode = mode; ok(st)?; result(h, r, r32 as i64) }
-    fn cublasSgemv_v2_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, x: *const f32, incx: i64, beta: *const f32, y: *mut f32, incy: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSgemv_v2(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasDgemv_v2_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, x: *const f64, incx: i64, beta: *const f64, y: *mut f64, incy: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDgemv_v2(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasSgemm_v2_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, b: *const f32, ldb: i64, beta: *const f32, c: *mut f32, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasSgemm_v2(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasDgemm_v2_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, b: *const f64, ldb: i64, beta: *const f64, c: *mut f64, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasDgemm_v2(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasSgemmStridedBatched_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, sa: i64, b: *const f32, ldb: i64, sb: i64, beta: *const f32, c: *mut f32, ldc: i64, sc: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasSgemmStridedBatched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch)) }
-    fn cublasDgemmStridedBatched_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, sa: i64, b: *const f64, ldb: i64, sb: i64, beta: *const f64, c: *mut f64, ldc: i64, sc: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasDgemmStridedBatched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch)) }
-    fn cublasSgemmBatched_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const f32, a: *const *const f32, lda: i64, b: *const *const f32, ldb: i64, beta: *const f32, c: *const *mut f32, ldc: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasSgemmBatched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch)) }
-    fn cublasDgemmBatched_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const f64, a: *const *const f64, lda: i64, b: *const *const f64, ldb: i64, beta: *const f64, c: *const *mut f64, ldc: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasDgemmBatched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch)) }
-    fn cublasHgemm_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const u16, a: *const u16, lda: i64, b: *const u16, ldb: i64, beta: *const u16, c: *mut u16, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasHgemm(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasHgemmStridedBatched_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const u16, a: *const u16, lda: i64, sa: i64, b: *const u16, ldb: i64, sb: i64, beta: *const u16, c: *mut u16, ldc: i64, sc: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasHgemmStridedBatched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch)) }
-    fn cublasGemmEx_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const c_void, a: *const c_void, at: c_int, lda: i64, b: *const c_void, bt: c_int, ldb: i64, beta: *const c_void, c: *mut c_void, ct: c_int, ldc: i64, compute: c_int, _algo: c_int) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasGemmEx(h, ta, tb, m, n, k, alpha, a, at, lda, b, bt, ldb, beta, c, ct, ldc, compute, _algo)) }
-    fn cublasGemmStridedBatchedEx_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const c_void, a: *const c_void, at: c_int, lda: i64, sa: i64, b: *const c_void, bt: c_int, ldb: i64, sb: i64, beta: *const c_void, c: *mut c_void, ct: c_int, ldc: i64, sc: i64, batch: i64, compute: c_int, _algo: c_int) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasGemmStridedBatchedEx(h, ta, tb, m, n, k, alpha, a, at, lda, sa, b, bt, ldb, sb, beta, c, ct, ldc, sc, batch, compute, _algo)) }
-    fn cublasGemmBatchedEx_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const c_void, a: *const *const c_void, at: c_int, lda: i64, b: *const *const c_void, bt: c_int, ldb: i64, beta: *const c_void, c: *const *mut c_void, ct: c_int, ldc: i64, batch: i64, compute: c_int, _algo: c_int) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasGemmBatchedEx(h, ta, tb, m, n, k, alpha, a, at, lda, b, bt, ldb, beta, c, ct, ldc, batch, compute, _algo)) }
-    fn cublasSrot_v2_64(h: cublasHandle_t, n: i64, x: *mut f32, incx: i64, y: *mut f32, incy: i64, c: *const f32, s: *const f32) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSrot_v2(h, n, x, incx, y, incy, c, s)) }
-    fn cublasSrotm_v2_64(h: cublasHandle_t, n: i64, x: *mut f32, incx: i64, y: *mut f32, incy: i64, param: *const f32) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSrotm_v2(h, n, x, incx, y, incy, param)) }
-    fn cublasSger_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const f32, x: *const f32, incx: i64, y: *const f32, incy: i64, a: *mut f32, lda: i64) { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasSger_v2(h, m, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasSsyr_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f32, x: *const f32, incx: i64, a: *mut f32, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; ok(cublasSsyr_v2(h, uplo, n, alpha, x, incx, a, lda)) }
-    fn cublasSsyr2_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f32, x: *const f32, incx: i64, y: *const f32, incy: i64, a: *mut f32, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasSsyr2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasSgemvStridedBatched_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, sa: i64, x: *const f32, incx: i64, sx: i64, beta: *const f32, y: *mut f32, incy: i64, sy: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; ok(cublasSgemvStridedBatched(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch)) }
-    fn cublasSgemvBatched_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const f32, a: *const *const f32, lda: i64, x: *const *const f32, incx: i64, beta: *const f32, y: *const *mut f32, incy: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; ok(cublasSgemvBatched(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy, batch)) }
-    fn cublasSsymv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f32, a: *const f32, lda: i64, x: *const f32, incx: i64, beta: *const f32, y: *mut f32, incy: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSsymv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasSsbmv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, x: *const f32, incx: i64, beta: *const f32, y: *mut f32, incy: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSsbmv_v2(h, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasSspmv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f32, ap: *const f32, x: *const f32, incx: i64, beta: *const f32, y: *mut f32, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSspmv_v2(h, uplo, n, alpha, ap, x, incx, beta, y, incy)) }
-    fn cublasSgbmv_v2_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, kl: i64, ku: i64, alpha: *const f32, a: *const f32, lda: i64, x: *const f32, incx: i64, beta: *const f32, y: *mut f32, incy: i64) { let m = n32(m)?; let n = n32(n)?; let kl = n32(kl)?; let ku = n32(ku)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSgbmv_v2(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasStrmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const f32, lda: i64, x: *mut f32, incx: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasStrmv_v2(h, uplo, t, diag, n, a, lda, x, incx)) }
-    fn cublasStbmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, k: i64, a: *const f32, lda: i64, x: *mut f32, incx: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasStbmv_v2(h, uplo, t, diag, n, k, a, lda, x, incx)) }
-    fn cublasStpmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, ap: *const f32, x: *mut f32, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasStpmv_v2(h, uplo, t, diag, n, ap, x, incx)) }
-    fn cublasStrsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const f32, lda: i64, x: *mut f32, incx: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasStrsv_v2(h, uplo, t, diag, n, a, lda, x, incx)) }
-    fn cublasStbsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, k: i64, a: *const f32, lda: i64, x: *mut f32, incx: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasStbsv_v2(h, uplo, t, diag, n, k, a, lda, x, incx)) }
-    fn cublasStpsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, ap: *const f32, x: *mut f32, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasStpsv_v2(h, uplo, t, diag, n, ap, x, incx)) }
-    fn cublasSsymm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, b: *const f32, ldb: i64, beta: *const f32, c: *mut f32, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasSsymm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasSsyrk_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, beta: *const f32, c: *mut f32, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; ok(cublasSsyrk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc)) }
-    fn cublasSsyr2k_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, b: *const f32, ldb: i64, beta: *const f32, c: *mut f32, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasSsyr2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasSsyrkx_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, b: *const f32, ldb: i64, beta: *const f32, c: *mut f32, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasSsyrkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasStrmm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, b: *const f32, ldb: i64, c: *mut f32, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasStrmm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc)) }
-    fn cublasStrsm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, b: *mut f32, ldb: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; ok(cublasStrsm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb)) }
-    fn cublasStrsmBatched_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const f32, a: *const *const f32, lda: i64, b: *const *mut f32, ldb: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let batch = n32(batch)?; ok(cublasStrsmBatched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch)) }
-    fn cublasSgeam_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, beta: *const f32, b: *const f32, ldb: i64, c: *mut f32, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasSgeam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc)) }
-    fn cublasSdgmm_64(h: cublasHandle_t, side: c_int, m: i64, n: i64, a: *const f32, lda: i64, x: *const f32, incx: i64, c: *mut f32, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let ldc = n32(ldc)?; ok(cublasSdgmm(h, side, m, n, a, lda, x, incx, c, ldc)) }
-    fn cublasDrot_v2_64(h: cublasHandle_t, n: i64, x: *mut f64, incx: i64, y: *mut f64, incy: i64, c: *const f64, s: *const f64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDrot_v2(h, n, x, incx, y, incy, c, s)) }
-    fn cublasDrotm_v2_64(h: cublasHandle_t, n: i64, x: *mut f64, incx: i64, y: *mut f64, incy: i64, param: *const f64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDrotm_v2(h, n, x, incx, y, incy, param)) }
-    fn cublasDger_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const f64, x: *const f64, incx: i64, y: *const f64, incy: i64, a: *mut f64, lda: i64) { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasDger_v2(h, m, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasDsyr_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f64, x: *const f64, incx: i64, a: *mut f64, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; ok(cublasDsyr_v2(h, uplo, n, alpha, x, incx, a, lda)) }
-    fn cublasDsyr2_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f64, x: *const f64, incx: i64, y: *const f64, incy: i64, a: *mut f64, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasDsyr2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasDgemvStridedBatched_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, sa: i64, x: *const f64, incx: i64, sx: i64, beta: *const f64, y: *mut f64, incy: i64, sy: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; ok(cublasDgemvStridedBatched(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch)) }
-    fn cublasDgemvBatched_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const f64, a: *const *const f64, lda: i64, x: *const *const f64, incx: i64, beta: *const f64, y: *const *mut f64, incy: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; ok(cublasDgemvBatched(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy, batch)) }
-    fn cublasDsymv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f64, a: *const f64, lda: i64, x: *const f64, incx: i64, beta: *const f64, y: *mut f64, incy: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDsymv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasDsbmv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, x: *const f64, incx: i64, beta: *const f64, y: *mut f64, incy: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDsbmv_v2(h, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasDspmv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f64, ap: *const f64, x: *const f64, incx: i64, beta: *const f64, y: *mut f64, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDspmv_v2(h, uplo, n, alpha, ap, x, incx, beta, y, incy)) }
-    fn cublasDgbmv_v2_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, kl: i64, ku: i64, alpha: *const f64, a: *const f64, lda: i64, x: *const f64, incx: i64, beta: *const f64, y: *mut f64, incy: i64) { let m = n32(m)?; let n = n32(n)?; let kl = n32(kl)?; let ku = n32(ku)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDgbmv_v2(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasDtrmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const f64, lda: i64, x: *mut f64, incx: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasDtrmv_v2(h, uplo, t, diag, n, a, lda, x, incx)) }
-    fn cublasDtbmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, k: i64, a: *const f64, lda: i64, x: *mut f64, incx: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasDtbmv_v2(h, uplo, t, diag, n, k, a, lda, x, incx)) }
-    fn cublasDtpmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, ap: *const f64, x: *mut f64, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasDtpmv_v2(h, uplo, t, diag, n, ap, x, incx)) }
-    fn cublasDtrsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const f64, lda: i64, x: *mut f64, incx: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasDtrsv_v2(h, uplo, t, diag, n, a, lda, x, incx)) }
-    fn cublasDtbsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, k: i64, a: *const f64, lda: i64, x: *mut f64, incx: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasDtbsv_v2(h, uplo, t, diag, n, k, a, lda, x, incx)) }
-    fn cublasDtpsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, ap: *const f64, x: *mut f64, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasDtpsv_v2(h, uplo, t, diag, n, ap, x, incx)) }
-    fn cublasDsymm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, b: *const f64, ldb: i64, beta: *const f64, c: *mut f64, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasDsymm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasDsyrk_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, beta: *const f64, c: *mut f64, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; ok(cublasDsyrk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc)) }
-    fn cublasDsyr2k_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, b: *const f64, ldb: i64, beta: *const f64, c: *mut f64, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasDsyr2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasDsyrkx_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, b: *const f64, ldb: i64, beta: *const f64, c: *mut f64, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasDsyrkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasDtrmm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, b: *const f64, ldb: i64, c: *mut f64, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasDtrmm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc)) }
-    fn cublasDtrsm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, b: *mut f64, ldb: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; ok(cublasDtrsm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb)) }
-    fn cublasDtrsmBatched_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const f64, a: *const *const f64, lda: i64, b: *const *mut f64, ldb: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let batch = n32(batch)?; ok(cublasDtrsmBatched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch)) }
-    fn cublasDgeam_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, beta: *const f64, b: *const f64, ldb: i64, c: *mut f64, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasDgeam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc)) }
-    fn cublasDdgmm_64(h: cublasHandle_t, side: c_int, m: i64, n: i64, a: *const f64, lda: i64, x: *const f64, incx: i64, c: *mut f64, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let ldc = n32(ldc)?; ok(cublasDdgmm(h, side, m, n, a, lda, x, incx, c, ldc)) }
-    fn cublasCaxpy_v2_64(h: cublasHandle_t, n: i64, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: i64, y: *mut Cx<f32>, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasCaxpy_v2(h, n, alpha, x, incx, y, incy)) }
-    fn cublasCscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const Cx<f32>, x: *mut Cx<f32>, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasCscal_v2(h, n, alpha, x, incx)) }
-    fn cublasCsscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const f32, x: *mut Cx<f32>, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasCsscal_v2(h, n, alpha, x, incx)) }
-    fn cublasCcopy_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f32>, incx: i64, y: *mut Cx<f32>, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasCcopy_v2(h, n, x, incx, y, incy)) }
-    fn cublasCswap_v2_64(h: cublasHandle_t, n: i64, x: *mut Cx<f32>, incx: i64, y: *mut Cx<f32>, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasCswap_v2(h, n, x, incx, y, incy)) }
-    fn cublasCdotu_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f32>, incx: i64, y: *const Cx<f32>, incy: i64, r: *mut Cx<f32>) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasCdotu_v2(h, n, x, incx, y, incy, r)) }
-    fn cublasCdotc_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f32>, incx: i64, y: *const Cx<f32>, incy: i64, r: *mut Cx<f32>) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasCdotc_v2(h, n, x, incx, y, incy, r)) }
-    fn cublasScnrm2_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f32>, incx: i64, r: *mut f32) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasScnrm2_v2(h, n, x, incx, r)) }
-    fn cublasScasum_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f32>, incx: i64, r: *mut f32) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasScasum_v2(h, n, x, incx, r)) }
-    fn cublasCsrot_v2_64(h: cublasHandle_t, n: i64, x: *mut Cx<f32>, incx: i64, y: *mut Cx<f32>, incy: i64, c: *const f32, s: *const f32) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasCsrot_v2(h, n, x, incx, y, incy, c, s)) }
-    fn cublasCgemv_v2_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, x: *const Cx<f32>, incx: i64, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasCgemv_v2(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasCgemm_v2_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, b: *const Cx<f32>, ldb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasCgemm_v2(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasCgemm3m_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, b: *const Cx<f32>, ldb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasCgemm3m(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasCgemmStridedBatched_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, sa: i64, b: *const Cx<f32>, ldb: i64, sb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: i64, sc: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasCgemmStridedBatched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch)) }
-    fn cublasCgemmBatched_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const Cx<f32>, a: *const *const Cx<f32>, lda: i64, b: *const *const Cx<f32>, ldb: i64, beta: *const Cx<f32>, c: *const *mut Cx<f32>, ldc: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasCgemmBatched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch)) }
-    fn cublasZaxpy_v2_64(h: cublasHandle_t, n: i64, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: i64, y: *mut Cx<f64>, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZaxpy_v2(h, n, alpha, x, incx, y, incy)) }
-    fn cublasZscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const Cx<f64>, x: *mut Cx<f64>, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasZscal_v2(h, n, alpha, x, incx)) }
-    fn cublasZdscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const f64, x: *mut Cx<f64>, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasZdscal_v2(h, n, alpha, x, incx)) }
-    fn cublasZcopy_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f64>, incx: i64, y: *mut Cx<f64>, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZcopy_v2(h, n, x, incx, y, incy)) }
-    fn cublasZswap_v2_64(h: cublasHandle_t, n: i64, x: *mut Cx<f64>, incx: i64, y: *mut Cx<f64>, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZswap_v2(h, n, x, incx, y, incy)) }
-    fn cublasZdotu_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f64>, incx: i64, y: *const Cx<f64>, incy: i64, r: *mut Cx<f64>) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZdotu_v2(h, n, x, incx, y, incy, r)) }
-    fn cublasZdotc_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f64>, incx: i64, y: *const Cx<f64>, incy: i64, r: *mut Cx<f64>) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZdotc_v2(h, n, x, incx, y, incy, r)) }
-    fn cublasDznrm2_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f64>, incx: i64, r: *mut f64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasDznrm2_v2(h, n, x, incx, r)) }
-    fn cublasDzasum_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f64>, incx: i64, r: *mut f64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasDzasum_v2(h, n, x, incx, r)) }
-    fn cublasZdrot_v2_64(h: cublasHandle_t, n: i64, x: *mut Cx<f64>, incx: i64, y: *mut Cx<f64>, incy: i64, c: *const f64, s: *const f64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZdrot_v2(h, n, x, incx, y, incy, c, s)) }
-    fn cublasZgemv_v2_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, x: *const Cx<f64>, incx: i64, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZgemv_v2(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasZgemm_v2_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, b: *const Cx<f64>, ldb: i64, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasZgemm_v2(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasSspr_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f32, x: *const f32, incx: i64, ap: *mut f32) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasSspr_v2(h, uplo, n, alpha, x, incx, ap)) }
-    fn cublasSspr2_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f32, x: *const f32, incx: i64, y: *const f32, incy: i64, ap: *mut f32) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasSspr2_v2(h, uplo, n, alpha, x, incx, y, incy, ap)) }
-    fn cublasDspr_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f64, x: *const f64, incx: i64, ap: *mut f64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasDspr_v2(h, uplo, n, alpha, x, incx, ap)) }
-    fn cublasDspr2_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f64, x: *const f64, incx: i64, y: *const f64, incy: i64, ap: *mut f64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasDspr2_v2(h, uplo, n, alpha, x, incx, y, incy, ap)) }
-    fn cublasChpr_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f32, x: *const Cx<f32>, incx: i64, ap: *mut Cx<f32>) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasChpr_v2(h, uplo, n, alpha, x, incx, ap)) }
-    fn cublasChpr2_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: i64, y: *const Cx<f32>, incy: i64, ap: *mut Cx<f32>) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasChpr2_v2(h, uplo, n, alpha, x, incx, y, incy, ap)) }
-    fn cublasCrot_v2_64(h: cublasHandle_t, n: i64, x: *mut Cx<f32>, incx: i64, y: *mut Cx<f32>, incy: i64, c: *const f32, s: *const Cx<f32>) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasCrot_v2(h, n, x, incx, y, incy, c, s)) }
-    fn cublasZhpr_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f64, x: *const Cx<f64>, incx: i64, ap: *mut Cx<f64>) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasZhpr_v2(h, uplo, n, alpha, x, incx, ap)) }
-    fn cublasZhpr2_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: i64, y: *const Cx<f64>, incy: i64, ap: *mut Cx<f64>) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZhpr2_v2(h, uplo, n, alpha, x, incx, y, incy, ap)) }
-    fn cublasZrot_v2_64(h: cublasHandle_t, n: i64, x: *mut Cx<f64>, incx: i64, y: *mut Cx<f64>, incy: i64, c: *const f64, s: *const Cx<f64>) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZrot_v2(h, n, x, incx, y, incy, c, s)) }
-    fn cublasCgeru_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: i64, y: *const Cx<f32>, incy: i64, a: *mut Cx<f32>, lda: i64) { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasCgeru_v2(h, m, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasCgerc_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: i64, y: *const Cx<f32>, incy: i64, a: *mut Cx<f32>, lda: i64) { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasCgerc_v2(h, m, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasChemv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, x: *const Cx<f32>, incx: i64, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasChemv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasCsymv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, x: *const Cx<f32>, incx: i64, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasCsymv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasChbmv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, k: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, x: *const Cx<f32>, incx: i64, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasChbmv_v2(h, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasChpmv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, x: *const Cx<f32>, incx: i64, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasChpmv_v2(h, uplo, n, alpha, a, x, incx, beta, y, incy)) }
-    fn cublasCher_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f32, x: *const Cx<f32>, incx: i64, a: *mut Cx<f32>, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; ok(cublasCher_v2(h, uplo, n, alpha, x, incx, a, lda)) }
-    fn cublasCher2_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: i64, y: *const Cx<f32>, incy: i64, a: *mut Cx<f32>, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasCher2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasCsyr_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: i64, a: *mut Cx<f32>, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; ok(cublasCsyr_v2(h, uplo, n, alpha, x, incx, a, lda)) }
-    fn cublasCsyr2_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f32>, x: *const Cx<f32>, incx: i64, y: *const Cx<f32>, incy: i64, a: *mut Cx<f32>, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasCsyr2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasCtrmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const Cx<f32>, lda: i64, x: *mut Cx<f32>, incx: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasCtrmv_v2(h, uplo, t, diag, n, a, lda, x, incx)) }
-    fn cublasCtbmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, k: i64, a: *const Cx<f32>, lda: i64, x: *mut Cx<f32>, incx: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasCtbmv_v2(h, uplo, t, diag, n, k, a, lda, x, incx)) }
-    fn cublasCtpmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const Cx<f32>, x: *mut Cx<f32>, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasCtpmv_v2(h, uplo, t, diag, n, a, x, incx)) }
-    fn cublasCtrsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const Cx<f32>, lda: i64, x: *mut Cx<f32>, incx: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasCtrsv_v2(h, uplo, t, diag, n, a, lda, x, incx)) }
-    fn cublasCtbsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, k: i64, a: *const Cx<f32>, lda: i64, x: *mut Cx<f32>, incx: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasCtbsv_v2(h, uplo, t, diag, n, k, a, lda, x, incx)) }
-    fn cublasCtpsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const Cx<f32>, x: *mut Cx<f32>, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasCtpsv_v2(h, uplo, t, diag, n, a, x, incx)) }
-    fn cublasCgbmv_v2_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, kl: i64, ku: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, x: *const Cx<f32>, incx: i64, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: i64) { let m = n32(m)?; let n = n32(n)?; let kl = n32(kl)?; let ku = n32(ku)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasCgbmv_v2(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasCgemvStridedBatched_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, sa: i64, x: *const Cx<f32>, incx: i64, sx: i64, beta: *const Cx<f32>, y: *mut Cx<f32>, incy: i64, sy: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; ok(cublasCgemvStridedBatched(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch)) }
-    fn cublasCgemvBatched_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const Cx<f32>, a: *const *const Cx<f32>, lda: i64, x: *const *const Cx<f32>, incx: i64, beta: *const Cx<f32>, y: *const *mut Cx<f32>, incy: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; ok(cublasCgemvBatched(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy, batch)) }
-    fn cublasChemm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, m: i64, n: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, b: *const Cx<f32>, ldb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasChemm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasCsymm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, m: i64, n: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, b: *const Cx<f32>, ldb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasCsymm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasCherk_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const f32, a: *const Cx<f32>, lda: i64, beta: *const f32, c: *mut Cx<f32>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; ok(cublasCherk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc)) }
-    fn cublasCsyrk_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; ok(cublasCsyrk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc)) }
-    fn cublasCher2k_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, b: *const Cx<f32>, ldb: i64, beta: *const f32, c: *mut Cx<f32>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasCher2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasCsyr2k_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, b: *const Cx<f32>, ldb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasCsyr2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasCherkx_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, b: *const Cx<f32>, ldb: i64, beta: *const f32, c: *mut Cx<f32>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasCherkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasCsyrkx_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, b: *const Cx<f32>, ldb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasCsyrkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasCtrmm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, b: *const Cx<f32>, ldb: i64, c: *mut Cx<f32>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasCtrmm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc)) }
-    fn cublasCtrsm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, b: *mut Cx<f32>, ldb: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; ok(cublasCtrsm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb)) }
-    fn cublasCtrsmBatched_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const Cx<f32>, a: *const *const Cx<f32>, lda: i64, b: *const *mut Cx<f32>, ldb: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let batch = n32(batch)?; ok(cublasCtrsmBatched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch)) }
-    fn cublasCgeam_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: i64, beta: *const Cx<f32>, b: *const Cx<f32>, ldb: i64, c: *mut Cx<f32>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasCgeam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc)) }
-    fn cublasCdgmm_64(h: cublasHandle_t, side: c_int, m: i64, n: i64, a: *const Cx<f32>, lda: i64, x: *const Cx<f32>, incx: i64, c: *mut Cx<f32>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let ldc = n32(ldc)?; ok(cublasCdgmm(h, side, m, n, a, lda, x, incx, c, ldc)) }
-    fn cublasIcamax_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f32>, incx: i64, r: *mut i64) { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = (*h).pointer_mode; let mut r32: c_int = 0; (*h).pointer_mode = 0; let st = cublasIcamax_v2(h, n, x, incx, &mut r32 as *mut c_int); (*h).pointer_mode = mode; ok(st)?; result(h, r, r32 as i64) }
-    fn cublasIcamin_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f32>, incx: i64, r: *mut i64) { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = (*h).pointer_mode; let mut r32: c_int = 0; (*h).pointer_mode = 0; let st = cublasIcamin_v2(h, n, x, incx, &mut r32 as *mut c_int); (*h).pointer_mode = mode; ok(st)?; result(h, r, r32 as i64) }
-    fn cublasZgeru_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: i64, y: *const Cx<f64>, incy: i64, a: *mut Cx<f64>, lda: i64) { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasZgeru_v2(h, m, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasZgerc_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: i64, y: *const Cx<f64>, incy: i64, a: *mut Cx<f64>, lda: i64) { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasZgerc_v2(h, m, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasZhemv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, x: *const Cx<f64>, incx: i64, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZhemv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasZsymv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, x: *const Cx<f64>, incx: i64, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZsymv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasZhbmv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, k: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, x: *const Cx<f64>, incx: i64, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZhbmv_v2(h, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasZhpmv_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, x: *const Cx<f64>, incx: i64, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZhpmv_v2(h, uplo, n, alpha, a, x, incx, beta, y, incy)) }
-    fn cublasZher_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const f64, x: *const Cx<f64>, incx: i64, a: *mut Cx<f64>, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; ok(cublasZher_v2(h, uplo, n, alpha, x, incx, a, lda)) }
-    fn cublasZher2_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: i64, y: *const Cx<f64>, incy: i64, a: *mut Cx<f64>, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasZher2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasZsyr_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: i64, a: *mut Cx<f64>, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; ok(cublasZsyr_v2(h, uplo, n, alpha, x, incx, a, lda)) }
-    fn cublasZsyr2_v2_64(h: cublasHandle_t, uplo: c_int, n: i64, alpha: *const Cx<f64>, x: *const Cx<f64>, incx: i64, y: *const Cx<f64>, incy: i64, a: *mut Cx<f64>, lda: i64) { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ok(cublasZsyr2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda)) }
-    fn cublasZtrmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const Cx<f64>, lda: i64, x: *mut Cx<f64>, incx: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasZtrmv_v2(h, uplo, t, diag, n, a, lda, x, incx)) }
-    fn cublasZtbmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, k: i64, a: *const Cx<f64>, lda: i64, x: *mut Cx<f64>, incx: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasZtbmv_v2(h, uplo, t, diag, n, k, a, lda, x, incx)) }
-    fn cublasZtpmv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const Cx<f64>, x: *mut Cx<f64>, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasZtpmv_v2(h, uplo, t, diag, n, a, x, incx)) }
-    fn cublasZtrsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const Cx<f64>, lda: i64, x: *mut Cx<f64>, incx: i64) { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasZtrsv_v2(h, uplo, t, diag, n, a, lda, x, incx)) }
-    fn cublasZtbsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, k: i64, a: *const Cx<f64>, lda: i64, x: *mut Cx<f64>, incx: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ok(cublasZtbsv_v2(h, uplo, t, diag, n, k, a, lda, x, incx)) }
-    fn cublasZtpsv_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, diag: c_int, n: i64, a: *const Cx<f64>, x: *mut Cx<f64>, incx: i64) { let n = n32(n)?; let incx = n32(incx)?; ok(cublasZtpsv_v2(h, uplo, t, diag, n, a, x, incx)) }
-    fn cublasZgbmv_v2_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, kl: i64, ku: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, x: *const Cx<f64>, incx: i64, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: i64) { let m = n32(m)?; let n = n32(n)?; let kl = n32(kl)?; let ku = n32(ku)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ok(cublasZgbmv_v2(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy)) }
-    fn cublasZgemvStridedBatched_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, sa: i64, x: *const Cx<f64>, incx: i64, sx: i64, beta: *const Cx<f64>, y: *mut Cx<f64>, incy: i64, sy: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; ok(cublasZgemvStridedBatched(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch)) }
-    fn cublasZgemvBatched_64(h: cublasHandle_t, t: c_int, m: i64, n: i64, alpha: *const Cx<f64>, a: *const *const Cx<f64>, lda: i64, x: *const *const Cx<f64>, incx: i64, beta: *const Cx<f64>, y: *const *mut Cx<f64>, incy: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; ok(cublasZgemvBatched(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy, batch)) }
-    fn cublasZhemm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, m: i64, n: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, b: *const Cx<f64>, ldb: i64, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasZhemm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasZsymm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, m: i64, n: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, b: *const Cx<f64>, ldb: i64, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasZsymm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasZherk_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const f64, a: *const Cx<f64>, lda: i64, beta: *const f64, c: *mut Cx<f64>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; ok(cublasZherk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc)) }
-    fn cublasZsyrk_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; ok(cublasZsyrk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc)) }
-    fn cublasZher2k_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, b: *const Cx<f64>, ldb: i64, beta: *const f64, c: *mut Cx<f64>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasZher2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasZsyr2k_v2_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, b: *const Cx<f64>, ldb: i64, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasZsyr2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasZherkx_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, b: *const Cx<f64>, ldb: i64, beta: *const f64, c: *mut Cx<f64>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasZherkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasZsyrkx_64(h: cublasHandle_t, uplo: c_int, t: c_int, n: i64, k: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, b: *const Cx<f64>, ldb: i64, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: i64) { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasZsyrkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasZtrmm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, b: *const Cx<f64>, ldb: i64, c: *mut Cx<f64>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasZtrmm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc)) }
-    fn cublasZtrsm_v2_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, b: *mut Cx<f64>, ldb: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; ok(cublasZtrsm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb)) }
-    fn cublasZtrsmBatched_64(h: cublasHandle_t, side: c_int, uplo: c_int, t: c_int, diag: c_int, m: i64, n: i64, alpha: *const Cx<f64>, a: *const *const Cx<f64>, lda: i64, b: *const *mut Cx<f64>, ldb: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let batch = n32(batch)?; ok(cublasZtrsmBatched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch)) }
-    fn cublasZgeam_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, beta: *const Cx<f64>, b: *const Cx<f64>, ldb: i64, c: *mut Cx<f64>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasZgeam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc)) }
-    fn cublasZdgmm_64(h: cublasHandle_t, side: c_int, m: i64, n: i64, a: *const Cx<f64>, lda: i64, x: *const Cx<f64>, incx: i64, c: *mut Cx<f64>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let ldc = n32(ldc)?; ok(cublasZdgmm(h, side, m, n, a, lda, x, incx, c, ldc)) }
-    fn cublasIzamax_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f64>, incx: i64, r: *mut i64) { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = (*h).pointer_mode; let mut r32: c_int = 0; (*h).pointer_mode = 0; let st = cublasIzamax_v2(h, n, x, incx, &mut r32 as *mut c_int); (*h).pointer_mode = mode; ok(st)?; result(h, r, r32 as i64) }
-    fn cublasIzamin_v2_64(h: cublasHandle_t, n: i64, x: *const Cx<f64>, incx: i64, r: *mut i64) { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = (*h).pointer_mode; let mut r32: c_int = 0; (*h).pointer_mode = 0; let st = cublasIzamin_v2(h, n, x, incx, &mut r32 as *mut c_int); (*h).pointer_mode = mode; ok(st)?; result(h, r, r32 as i64) }
-    fn cublasZgemm3m_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, b: *const Cx<f64>, ldb: i64, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ok(cublasZgemm3m(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) }
-    fn cublasZgemmStridedBatched_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const Cx<f64>, a: *const Cx<f64>, lda: i64, sa: i64, b: *const Cx<f64>, ldb: i64, sb: i64, beta: *const Cx<f64>, c: *mut Cx<f64>, ldc: i64, sc: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasZgemmStridedBatched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch)) }
-    fn cublasZgemmBatched_64(h: cublasHandle_t, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: *const Cx<f64>, a: *const *const Cx<f64>, lda: i64, b: *const *const Cx<f64>, ldb: i64, beta: *const Cx<f64>, c: *const *mut Cx<f64>, ldc: i64, batch: i64) { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; ok(cublasZgemmBatched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch)) }
-}
+pub(crate) unsafe fn set_vector_async_64(n: i64, elem: i64, x: *const c_void, incx: i64, y: *mut c_void, incy: i64, _s: cudaStream_t) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; set_vector_async(n, n32(elem)?, x, incx, y, incy, _s) }
+pub(crate) unsafe fn get_vector_async_64(n: i64, elem: i64, x: *const c_void, incx: i64, y: *mut c_void, incy: i64, _s: cudaStream_t) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; get_vector_async(n, n32(elem)?, x, incx, y, incy, _s) }
+pub(crate) unsafe fn set_matrix_async_64(rows: i64, cols: i64, elem: i64, a: *const c_void, lda: i64, b: *mut c_void, ldb: i64, _s: cudaStream_t) -> R { let rows = n32(rows)?; let cols = n32(cols)?; let lda = n32(lda)?; let ldb = n32(ldb)?; set_matrix_async(rows, cols, n32(elem)?, a, lda, b, ldb, _s) }
+pub(crate) unsafe fn get_matrix_async_64(rows: i64, cols: i64, elem: i64, a: *const c_void, lda: i64, b: *mut c_void, ldb: i64, _s: cudaStream_t) -> R { let rows = n32(rows)?; let cols = n32(cols)?; let lda = n32(lda)?; let ldb = n32(ldb)?; get_matrix_async(rows, cols, n32(elem)?, a, lda, b, ldb, _s) }
+pub(crate) unsafe fn set_vector_64(n: i64, elem: i64, x: *const c_void, incx: i64, y: *mut c_void, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; set_vector(n, n32(elem)?, x, incx, y, incy) }
+pub(crate) unsafe fn get_vector_64(n: i64, elem: i64, x: *const c_void, incx: i64, y: *mut c_void, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; get_vector(n, n32(elem)?, x, incx, y, incy) }
+pub(crate) unsafe fn set_matrix_64(rows: i64, cols: i64, elem: i64, a: *const c_void, lda: i64, b: *mut c_void, ldb: i64) -> R { let rows = n32(rows)?; let cols = n32(cols)?; let lda = n32(lda)?; let ldb = n32(ldb)?; set_matrix(rows, cols, n32(elem)?, a, lda, b, ldb) }
+pub(crate) unsafe fn get_matrix_64(rows: i64, cols: i64, elem: i64, a: *const c_void, lda: i64, b: *mut c_void, ldb: i64) -> R { let rows = n32(rows)?; let cols = n32(cols)?; let lda = n32(lda)?; let ldb = n32(ldb)?; get_matrix(rows, cols, n32(elem)?, a, lda, b, ldb) }
+pub(crate) unsafe fn saxpy_v2_64(h: cublasHandle_t, n: i64, alpha: *const f32, x: *const f32, incx: i64, y: *mut f32, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; saxpy_v2(h, n, alpha, x, incx, y, incy) }
+pub(crate) unsafe fn daxpy_v2_64(h: cublasHandle_t, n: i64, alpha: *const f64, x: *const f64, incx: i64, y: *mut f64, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; daxpy_v2(h, n, alpha, x, incx, y, incy) }
+pub(crate) unsafe fn sscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const f32, x: *mut f32, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; sscal_v2(h, n, alpha, x, incx) }
+pub(crate) unsafe fn dscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const f64, x: *mut f64, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; dscal_v2(h, n, alpha, x, incx) }
+pub(crate) unsafe fn scopy_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, y: *mut f32, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; scopy_v2(h, n, x, incx, y, incy) }
+pub(crate) unsafe fn dcopy_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, y: *mut f64, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; dcopy_v2(h, n, x, incx, y, incy) }
+pub(crate) unsafe fn sswap_v2_64(h: cublasHandle_t, n: i64, x: *mut f32, incx: i64, y: *mut f32, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; sswap_v2(h, n, x, incx, y, incy) }
+pub(crate) unsafe fn dswap_v2_64(h: cublasHandle_t, n: i64, x: *mut f64, incx: i64, y: *mut f64, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; dswap_v2(h, n, x, incx, y, incy) }
+pub(crate) unsafe fn sdot_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, y: *const f32, incy: i64, r: *mut f32) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; sdot_v2(h, n, x, incx, y, incy, r) }
+pub(crate) unsafe fn ddot_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, y: *const f64, incy: i64, r: *mut f64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ddot_v2(h, n, x, incx, y, incy, r) }
+pub(crate) unsafe fn snrm2_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, r: *mut f32) -> R { let n = n32(n)?; let incx = n32(incx)?; snrm2_v2(h, n, x, incx, r) }
+pub(crate) unsafe fn dnrm2_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, r: *mut f64) -> R { let n = n32(n)?; let incx = n32(incx)?; dnrm2_v2(h, n, x, incx, r) }
+pub(crate) unsafe fn sasum_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, r: *mut f32) -> R { let n = n32(n)?; let incx = n32(incx)?; sasum_v2(h, n, x, incx, r) }
+pub(crate) unsafe fn dasum_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, r: *mut f64) -> R { let n = n32(n)?; let incx = n32(incx)?; dasum_v2(h, n, x, incx, r) }
+pub(crate) unsafe fn isamax_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, r: *mut i64) -> R { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = hd(h).pointer_mode; let mut r32: c_int = 0; hd(h).pointer_mode = 0; let st = isamax_v2(h, n, x, incx, &mut r32 as *mut c_int); hd(h).pointer_mode = mode; st?; result(h, r, r32 as i64) }
+pub(crate) unsafe fn idamax_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, r: *mut i64) -> R { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = hd(h).pointer_mode; let mut r32: c_int = 0; hd(h).pointer_mode = 0; let st = idamax_v2(h, n, x, incx, &mut r32 as *mut c_int); hd(h).pointer_mode = mode; st?; result(h, r, r32 as i64) }
+pub(crate) unsafe fn isamin_v2_64(h: cublasHandle_t, n: i64, x: *const f32, incx: i64, r: *mut i64) -> R { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = hd(h).pointer_mode; let mut r32: c_int = 0; hd(h).pointer_mode = 0; let st = isamin_v2(h, n, x, incx, &mut r32 as *mut c_int); hd(h).pointer_mode = mode; st?; result(h, r, r32 as i64) }
+pub(crate) unsafe fn idamin_v2_64(h: cublasHandle_t, n: i64, x: *const f64, incx: i64, r: *mut i64) -> R { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = hd(h).pointer_mode; let mut r32: c_int = 0; hd(h).pointer_mode = 0; let st = idamin_v2(h, n, x, incx, &mut r32 as *mut c_int); hd(h).pointer_mode = mode; st?; result(h, r, r32 as i64) }
+pub(crate) unsafe fn sgemv_v2_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, x: *const f32, incx: i64, beta: *const f32, y: *mut f32, incy: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; sgemv_v2(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn dgemv_v2_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, x: *const f64, incx: i64, beta: *const f64, y: *mut f64, incy: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; dgemv_v2(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn sgemm_v2_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, b: *const f32, ldb: i64, beta: *const f32, c: *mut f32, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; sgemm_v2(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn dgemm_v2_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, b: *const f64, ldb: i64, beta: *const f64, c: *mut f64, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; dgemm_v2(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn sgemm_strided_batched_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, sa: i64, b: *const f32, ldb: i64, sb: i64, beta: *const f32, c: *mut f32, ldc: i64, sc: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; sgemm_strided_batched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch) }
+pub(crate) unsafe fn dgemm_strided_batched_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, sa: i64, b: *const f64, ldb: i64, sb: i64, beta: *const f64, c: *mut f64, ldc: i64, sc: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; dgemm_strided_batched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch) }
+pub(crate) unsafe fn sgemm_batched_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const f32, a: *const *const f32, lda: i64, b: *const *const f32, ldb: i64, beta: *const f32, c: *const *mut f32, ldc: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; sgemm_batched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch) }
+pub(crate) unsafe fn dgemm_batched_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const f64, a: *const *const f64, lda: i64, b: *const *const f64, ldb: i64, beta: *const f64, c: *const *mut f64, ldc: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; dgemm_batched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch) }
+pub(crate) unsafe fn hgemm_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const __half, a: *const __half, lda: i64, b: *const __half, ldb: i64, beta: *const __half, c: *mut __half, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; hgemm(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn hgemm_strided_batched_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const __half, a: *const __half, lda: i64, sa: i64, b: *const __half, ldb: i64, sb: i64, beta: *const __half, c: *mut __half, ldc: i64, sc: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; hgemm_strided_batched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch) }
+pub(crate) unsafe fn gemm_ex_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const c_void, a: *const c_void, at: cudaDataType, lda: i64, b: *const c_void, bt: cudaDataType, ldb: i64, beta: *const c_void, c: *mut c_void, ct: cudaDataType, ldc: i64, compute: cublasComputeType_t, _algo: cublasGemmAlgo_t) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; gemm_ex(h, ta, tb, m, n, k, alpha, a, at, lda, b, bt, ldb, beta, c, ct, ldc, compute, _algo) }
+pub(crate) unsafe fn gemm_strided_batched_ex_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const c_void, a: *const c_void, at: cudaDataType, lda: i64, sa: i64, b: *const c_void, bt: cudaDataType, ldb: i64, sb: i64, beta: *const c_void, c: *mut c_void, ct: cudaDataType, ldc: i64, sc: i64, batch: i64, compute: cublasComputeType_t, _algo: cublasGemmAlgo_t) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; gemm_strided_batched_ex(h, ta, tb, m, n, k, alpha, a, at, lda, sa, b, bt, ldb, sb, beta, c, ct, ldc, sc, batch, compute, _algo) }
+pub(crate) unsafe fn gemm_batched_ex_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const c_void, a: *const *const c_void, at: cudaDataType, lda: i64, b: *const *const c_void, bt: cudaDataType, ldb: i64, beta: *const c_void, c: *const *mut c_void, ct: cudaDataType, ldc: i64, batch: i64, compute: cublasComputeType_t, _algo: cublasGemmAlgo_t) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; gemm_batched_ex(h, ta, tb, m, n, k, alpha, a, at, lda, b, bt, ldb, beta, c, ct, ldc, batch, compute, _algo) }
+pub(crate) unsafe fn srot_v2_64(h: cublasHandle_t, n: i64, x: *mut f32, incx: i64, y: *mut f32, incy: i64, c: *const f32, s: *const f32) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; srot_v2(h, n, x, incx, y, incy, c, s) }
+pub(crate) unsafe fn srotm_v2_64(h: cublasHandle_t, n: i64, x: *mut f32, incx: i64, y: *mut f32, incy: i64, param: *const f32) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; srotm_v2(h, n, x, incx, y, incy, param) }
+pub(crate) unsafe fn sger_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const f32, x: *const f32, incx: i64, y: *const f32, incy: i64, a: *mut f32, lda: i64) -> R { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; sger_v2(h, m, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn ssyr_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f32, x: *const f32, incx: i64, a: *mut f32, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; ssyr_v2(h, uplo, n, alpha, x, incx, a, lda) }
+pub(crate) unsafe fn ssyr2_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f32, x: *const f32, incx: i64, y: *const f32, incy: i64, a: *mut f32, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; ssyr2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn sgemv_strided_batched_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, sa: i64, x: *const f32, incx: i64, sx: i64, beta: *const f32, y: *mut f32, incy: i64, sy: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; sgemv_strided_batched(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch) }
+pub(crate) unsafe fn sgemv_batched_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const f32, a: *const *const f32, lda: i64, x: *const *const f32, incx: i64, beta: *const f32, y: *const *mut f32, incy: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; sgemv_batched(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy, batch) }
+pub(crate) unsafe fn ssymv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f32, a: *const f32, lda: i64, x: *const f32, incx: i64, beta: *const f32, y: *mut f32, incy: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ssymv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn ssbmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, x: *const f32, incx: i64, beta: *const f32, y: *mut f32, incy: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; ssbmv_v2(h, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn sspmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f32, ap: *const f32, x: *const f32, incx: i64, beta: *const f32, y: *mut f32, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; sspmv_v2(h, uplo, n, alpha, ap, x, incx, beta, y, incy) }
+pub(crate) unsafe fn sgbmv_v2_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, kl: i64, ku: i64, alpha: *const f32, a: *const f32, lda: i64, x: *const f32, incx: i64, beta: *const f32, y: *mut f32, incy: i64) -> R { let m = n32(m)?; let n = n32(n)?; let kl = n32(kl)?; let ku = n32(ku)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; sgbmv_v2(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn strmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const f32, lda: i64, x: *mut f32, incx: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; strmv_v2(h, uplo, t, diag, n, a, lda, x, incx) }
+pub(crate) unsafe fn stbmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, k: i64, a: *const f32, lda: i64, x: *mut f32, incx: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; stbmv_v2(h, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn stpmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, ap: *const f32, x: *mut f32, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; stpmv_v2(h, uplo, t, diag, n, ap, x, incx) }
+pub(crate) unsafe fn strsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const f32, lda: i64, x: *mut f32, incx: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; strsv_v2(h, uplo, t, diag, n, a, lda, x, incx) }
+pub(crate) unsafe fn stbsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, k: i64, a: *const f32, lda: i64, x: *mut f32, incx: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; stbsv_v2(h, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn stpsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, ap: *const f32, x: *mut f32, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; stpsv_v2(h, uplo, t, diag, n, ap, x, incx) }
+pub(crate) unsafe fn ssymm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, b: *const f32, ldb: i64, beta: *const f32, c: *mut f32, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ssymm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn ssyrk_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, beta: *const f32, c: *mut f32, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; ssyrk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc) }
+pub(crate) unsafe fn ssyr2k_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, b: *const f32, ldb: i64, beta: *const f32, c: *mut f32, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ssyr2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn ssyrkx_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const f32, a: *const f32, lda: i64, b: *const f32, ldb: i64, beta: *const f32, c: *mut f32, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ssyrkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn strmm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, b: *const f32, ldb: i64, c: *mut f32, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; strmm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc) }
+pub(crate) unsafe fn strsm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, b: *mut f32, ldb: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; strsm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb) }
+pub(crate) unsafe fn strsm_batched_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const f32, a: *const *const f32, lda: i64, b: *const *mut f32, ldb: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let batch = n32(batch)?; strsm_batched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch) }
+pub(crate) unsafe fn sgeam_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, alpha: *const f32, a: *const f32, lda: i64, beta: *const f32, b: *const f32, ldb: i64, c: *mut f32, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; sgeam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc) }
+pub(crate) unsafe fn sdgmm_64(h: cublasHandle_t, side: cublasSideMode_t, m: i64, n: i64, a: *const f32, lda: i64, x: *const f32, incx: i64, c: *mut f32, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let ldc = n32(ldc)?; sdgmm(h, side, m, n, a, lda, x, incx, c, ldc) }
+pub(crate) unsafe fn drot_v2_64(h: cublasHandle_t, n: i64, x: *mut f64, incx: i64, y: *mut f64, incy: i64, c: *const f64, s: *const f64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; drot_v2(h, n, x, incx, y, incy, c, s) }
+pub(crate) unsafe fn drotm_v2_64(h: cublasHandle_t, n: i64, x: *mut f64, incx: i64, y: *mut f64, incy: i64, param: *const f64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; drotm_v2(h, n, x, incx, y, incy, param) }
+pub(crate) unsafe fn dger_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const f64, x: *const f64, incx: i64, y: *const f64, incy: i64, a: *mut f64, lda: i64) -> R { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; dger_v2(h, m, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn dsyr_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f64, x: *const f64, incx: i64, a: *mut f64, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; dsyr_v2(h, uplo, n, alpha, x, incx, a, lda) }
+pub(crate) unsafe fn dsyr2_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f64, x: *const f64, incx: i64, y: *const f64, incy: i64, a: *mut f64, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; dsyr2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn dgemv_strided_batched_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, sa: i64, x: *const f64, incx: i64, sx: i64, beta: *const f64, y: *mut f64, incy: i64, sy: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; dgemv_strided_batched(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch) }
+pub(crate) unsafe fn dgemv_batched_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const f64, a: *const *const f64, lda: i64, x: *const *const f64, incx: i64, beta: *const f64, y: *const *mut f64, incy: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; dgemv_batched(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy, batch) }
+pub(crate) unsafe fn dsymv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f64, a: *const f64, lda: i64, x: *const f64, incx: i64, beta: *const f64, y: *mut f64, incy: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; dsymv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn dsbmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, x: *const f64, incx: i64, beta: *const f64, y: *mut f64, incy: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; dsbmv_v2(h, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn dspmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f64, ap: *const f64, x: *const f64, incx: i64, beta: *const f64, y: *mut f64, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; dspmv_v2(h, uplo, n, alpha, ap, x, incx, beta, y, incy) }
+pub(crate) unsafe fn dgbmv_v2_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, kl: i64, ku: i64, alpha: *const f64, a: *const f64, lda: i64, x: *const f64, incx: i64, beta: *const f64, y: *mut f64, incy: i64) -> R { let m = n32(m)?; let n = n32(n)?; let kl = n32(kl)?; let ku = n32(ku)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; dgbmv_v2(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn dtrmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const f64, lda: i64, x: *mut f64, incx: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; dtrmv_v2(h, uplo, t, diag, n, a, lda, x, incx) }
+pub(crate) unsafe fn dtbmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, k: i64, a: *const f64, lda: i64, x: *mut f64, incx: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; dtbmv_v2(h, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn dtpmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, ap: *const f64, x: *mut f64, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; dtpmv_v2(h, uplo, t, diag, n, ap, x, incx) }
+pub(crate) unsafe fn dtrsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const f64, lda: i64, x: *mut f64, incx: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; dtrsv_v2(h, uplo, t, diag, n, a, lda, x, incx) }
+pub(crate) unsafe fn dtbsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, k: i64, a: *const f64, lda: i64, x: *mut f64, incx: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; dtbsv_v2(h, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn dtpsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, ap: *const f64, x: *mut f64, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; dtpsv_v2(h, uplo, t, diag, n, ap, x, incx) }
+pub(crate) unsafe fn dsymm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, b: *const f64, ldb: i64, beta: *const f64, c: *mut f64, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; dsymm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn dsyrk_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, beta: *const f64, c: *mut f64, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; dsyrk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc) }
+pub(crate) unsafe fn dsyr2k_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, b: *const f64, ldb: i64, beta: *const f64, c: *mut f64, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; dsyr2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn dsyrkx_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const f64, a: *const f64, lda: i64, b: *const f64, ldb: i64, beta: *const f64, c: *mut f64, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; dsyrkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn dtrmm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, b: *const f64, ldb: i64, c: *mut f64, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; dtrmm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc) }
+pub(crate) unsafe fn dtrsm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, b: *mut f64, ldb: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; dtrsm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb) }
+pub(crate) unsafe fn dtrsm_batched_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const f64, a: *const *const f64, lda: i64, b: *const *mut f64, ldb: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let batch = n32(batch)?; dtrsm_batched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch) }
+pub(crate) unsafe fn dgeam_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, alpha: *const f64, a: *const f64, lda: i64, beta: *const f64, b: *const f64, ldb: i64, c: *mut f64, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; dgeam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc) }
+pub(crate) unsafe fn ddgmm_64(h: cublasHandle_t, side: cublasSideMode_t, m: i64, n: i64, a: *const f64, lda: i64, x: *const f64, incx: i64, c: *mut f64, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let ldc = n32(ldc)?; ddgmm(h, side, m, n, a, lda, x, incx, c, ldc) }
+pub(crate) unsafe fn caxpy_v2_64(h: cublasHandle_t, n: i64, alpha: *const cuComplex, x: *const cuComplex, incx: i64, y: *mut cuComplex, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; caxpy_v2(h, n, alpha, x, incx, y, incy) }
+pub(crate) unsafe fn cscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const cuComplex, x: *mut cuComplex, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; cscal_v2(h, n, alpha, x, incx) }
+pub(crate) unsafe fn csscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const f32, x: *mut cuComplex, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; csscal_v2(h, n, alpha, x, incx) }
+pub(crate) unsafe fn ccopy_v2_64(h: cublasHandle_t, n: i64, x: *const cuComplex, incx: i64, y: *mut cuComplex, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; ccopy_v2(h, n, x, incx, y, incy) }
+pub(crate) unsafe fn cswap_v2_64(h: cublasHandle_t, n: i64, x: *mut cuComplex, incx: i64, y: *mut cuComplex, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; cswap_v2(h, n, x, incx, y, incy) }
+pub(crate) unsafe fn cdotu_v2_64(h: cublasHandle_t, n: i64, x: *const cuComplex, incx: i64, y: *const cuComplex, incy: i64, r: *mut cuComplex) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; cdotu_v2(h, n, x, incx, y, incy, r) }
+pub(crate) unsafe fn cdotc_v2_64(h: cublasHandle_t, n: i64, x: *const cuComplex, incx: i64, y: *const cuComplex, incy: i64, r: *mut cuComplex) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; cdotc_v2(h, n, x, incx, y, incy, r) }
+pub(crate) unsafe fn scnrm2_v2_64(h: cublasHandle_t, n: i64, x: *const cuComplex, incx: i64, r: *mut f32) -> R { let n = n32(n)?; let incx = n32(incx)?; scnrm2_v2(h, n, x, incx, r) }
+pub(crate) unsafe fn scasum_v2_64(h: cublasHandle_t, n: i64, x: *const cuComplex, incx: i64, r: *mut f32) -> R { let n = n32(n)?; let incx = n32(incx)?; scasum_v2(h, n, x, incx, r) }
+pub(crate) unsafe fn csrot_v2_64(h: cublasHandle_t, n: i64, x: *mut cuComplex, incx: i64, y: *mut cuComplex, incy: i64, c: *const f32, s: *const f32) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; csrot_v2(h, n, x, incx, y, incy, c, s) }
+pub(crate) unsafe fn cgemv_v2_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, x: *const cuComplex, incx: i64, beta: *const cuComplex, y: *mut cuComplex, incy: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; cgemv_v2(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn cgemm_v2_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, b: *const cuComplex, ldb: i64, beta: *const cuComplex, c: *mut cuComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; cgemm_v2(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn cgemm3m_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, b: *const cuComplex, ldb: i64, beta: *const cuComplex, c: *mut cuComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; cgemm3m(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn cgemm_strided_batched_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, sa: i64, b: *const cuComplex, ldb: i64, sb: i64, beta: *const cuComplex, c: *mut cuComplex, ldc: i64, sc: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; cgemm_strided_batched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch) }
+pub(crate) unsafe fn cgemm_batched_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const cuComplex, a: *const *const cuComplex, lda: i64, b: *const *const cuComplex, ldb: i64, beta: *const cuComplex, c: *const *mut cuComplex, ldc: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; cgemm_batched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch) }
+pub(crate) unsafe fn zaxpy_v2_64(h: cublasHandle_t, n: i64, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: i64, y: *mut cuDoubleComplex, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; zaxpy_v2(h, n, alpha, x, incx, y, incy) }
+pub(crate) unsafe fn zscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const cuDoubleComplex, x: *mut cuDoubleComplex, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; zscal_v2(h, n, alpha, x, incx) }
+pub(crate) unsafe fn zdscal_v2_64(h: cublasHandle_t, n: i64, alpha: *const f64, x: *mut cuDoubleComplex, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; zdscal_v2(h, n, alpha, x, incx) }
+pub(crate) unsafe fn zcopy_v2_64(h: cublasHandle_t, n: i64, x: *const cuDoubleComplex, incx: i64, y: *mut cuDoubleComplex, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; zcopy_v2(h, n, x, incx, y, incy) }
+pub(crate) unsafe fn zswap_v2_64(h: cublasHandle_t, n: i64, x: *mut cuDoubleComplex, incx: i64, y: *mut cuDoubleComplex, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; zswap_v2(h, n, x, incx, y, incy) }
+pub(crate) unsafe fn zdotu_v2_64(h: cublasHandle_t, n: i64, x: *const cuDoubleComplex, incx: i64, y: *const cuDoubleComplex, incy: i64, r: *mut cuDoubleComplex) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; zdotu_v2(h, n, x, incx, y, incy, r) }
+pub(crate) unsafe fn zdotc_v2_64(h: cublasHandle_t, n: i64, x: *const cuDoubleComplex, incx: i64, y: *const cuDoubleComplex, incy: i64, r: *mut cuDoubleComplex) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; zdotc_v2(h, n, x, incx, y, incy, r) }
+pub(crate) unsafe fn dznrm2_v2_64(h: cublasHandle_t, n: i64, x: *const cuDoubleComplex, incx: i64, r: *mut f64) -> R { let n = n32(n)?; let incx = n32(incx)?; dznrm2_v2(h, n, x, incx, r) }
+pub(crate) unsafe fn dzasum_v2_64(h: cublasHandle_t, n: i64, x: *const cuDoubleComplex, incx: i64, r: *mut f64) -> R { let n = n32(n)?; let incx = n32(incx)?; dzasum_v2(h, n, x, incx, r) }
+pub(crate) unsafe fn zdrot_v2_64(h: cublasHandle_t, n: i64, x: *mut cuDoubleComplex, incx: i64, y: *mut cuDoubleComplex, incy: i64, c: *const f64, s: *const f64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; zdrot_v2(h, n, x, incx, y, incy, c, s) }
+pub(crate) unsafe fn zgemv_v2_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, x: *const cuDoubleComplex, incx: i64, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; zgemv_v2(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn zgemm_v2_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, b: *const cuDoubleComplex, ldb: i64, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; zgemm_v2(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn sspr_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f32, x: *const f32, incx: i64, ap: *mut f32) -> R { let n = n32(n)?; let incx = n32(incx)?; sspr_v2(h, uplo, n, alpha, x, incx, ap) }
+pub(crate) unsafe fn sspr2_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f32, x: *const f32, incx: i64, y: *const f32, incy: i64, ap: *mut f32) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; sspr2_v2(h, uplo, n, alpha, x, incx, y, incy, ap) }
+pub(crate) unsafe fn dspr_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f64, x: *const f64, incx: i64, ap: *mut f64) -> R { let n = n32(n)?; let incx = n32(incx)?; dspr_v2(h, uplo, n, alpha, x, incx, ap) }
+pub(crate) unsafe fn dspr2_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f64, x: *const f64, incx: i64, y: *const f64, incy: i64, ap: *mut f64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; dspr2_v2(h, uplo, n, alpha, x, incx, y, incy, ap) }
+pub(crate) unsafe fn chpr_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f32, x: *const cuComplex, incx: i64, ap: *mut cuComplex) -> R { let n = n32(n)?; let incx = n32(incx)?; chpr_v2(h, uplo, n, alpha, x, incx, ap) }
+pub(crate) unsafe fn chpr2_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuComplex, x: *const cuComplex, incx: i64, y: *const cuComplex, incy: i64, ap: *mut cuComplex) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; chpr2_v2(h, uplo, n, alpha, x, incx, y, incy, ap) }
+pub(crate) unsafe fn crot_v2_64(h: cublasHandle_t, n: i64, x: *mut cuComplex, incx: i64, y: *mut cuComplex, incy: i64, c: *const f32, s: *const cuComplex) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; crot_v2(h, n, x, incx, y, incy, c, s) }
+pub(crate) unsafe fn zhpr_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f64, x: *const cuDoubleComplex, incx: i64, ap: *mut cuDoubleComplex) -> R { let n = n32(n)?; let incx = n32(incx)?; zhpr_v2(h, uplo, n, alpha, x, incx, ap) }
+pub(crate) unsafe fn zhpr2_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: i64, y: *const cuDoubleComplex, incy: i64, ap: *mut cuDoubleComplex) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; zhpr2_v2(h, uplo, n, alpha, x, incx, y, incy, ap) }
+pub(crate) unsafe fn zrot_v2_64(h: cublasHandle_t, n: i64, x: *mut cuDoubleComplex, incx: i64, y: *mut cuDoubleComplex, incy: i64, c: *const f64, s: *const cuDoubleComplex) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; zrot_v2(h, n, x, incx, y, incy, c, s) }
+pub(crate) unsafe fn cgeru_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const cuComplex, x: *const cuComplex, incx: i64, y: *const cuComplex, incy: i64, a: *mut cuComplex, lda: i64) -> R { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; cgeru_v2(h, m, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn cgerc_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const cuComplex, x: *const cuComplex, incx: i64, y: *const cuComplex, incy: i64, a: *mut cuComplex, lda: i64) -> R { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; cgerc_v2(h, m, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn chemv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, x: *const cuComplex, incx: i64, beta: *const cuComplex, y: *mut cuComplex, incy: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; chemv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn csymv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, x: *const cuComplex, incx: i64, beta: *const cuComplex, y: *mut cuComplex, incy: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; csymv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn chbmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, k: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, x: *const cuComplex, incx: i64, beta: *const cuComplex, y: *mut cuComplex, incy: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; chbmv_v2(h, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn chpmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuComplex, a: *const cuComplex, x: *const cuComplex, incx: i64, beta: *const cuComplex, y: *mut cuComplex, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; chpmv_v2(h, uplo, n, alpha, a, x, incx, beta, y, incy) }
+pub(crate) unsafe fn cher_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f32, x: *const cuComplex, incx: i64, a: *mut cuComplex, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; cher_v2(h, uplo, n, alpha, x, incx, a, lda) }
+pub(crate) unsafe fn cher2_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuComplex, x: *const cuComplex, incx: i64, y: *const cuComplex, incy: i64, a: *mut cuComplex, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; cher2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn csyr_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuComplex, x: *const cuComplex, incx: i64, a: *mut cuComplex, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; csyr_v2(h, uplo, n, alpha, x, incx, a, lda) }
+pub(crate) unsafe fn csyr2_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuComplex, x: *const cuComplex, incx: i64, y: *const cuComplex, incy: i64, a: *mut cuComplex, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; csyr2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn ctrmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const cuComplex, lda: i64, x: *mut cuComplex, incx: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ctrmv_v2(h, uplo, t, diag, n, a, lda, x, incx) }
+pub(crate) unsafe fn ctbmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, k: i64, a: *const cuComplex, lda: i64, x: *mut cuComplex, incx: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ctbmv_v2(h, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn ctpmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const cuComplex, x: *mut cuComplex, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; ctpmv_v2(h, uplo, t, diag, n, a, x, incx) }
+pub(crate) unsafe fn ctrsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const cuComplex, lda: i64, x: *mut cuComplex, incx: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ctrsv_v2(h, uplo, t, diag, n, a, lda, x, incx) }
+pub(crate) unsafe fn ctbsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, k: i64, a: *const cuComplex, lda: i64, x: *mut cuComplex, incx: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ctbsv_v2(h, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn ctpsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const cuComplex, x: *mut cuComplex, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; ctpsv_v2(h, uplo, t, diag, n, a, x, incx) }
+pub(crate) unsafe fn cgbmv_v2_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, kl: i64, ku: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, x: *const cuComplex, incx: i64, beta: *const cuComplex, y: *mut cuComplex, incy: i64) -> R { let m = n32(m)?; let n = n32(n)?; let kl = n32(kl)?; let ku = n32(ku)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; cgbmv_v2(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn cgemv_strided_batched_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, sa: i64, x: *const cuComplex, incx: i64, sx: i64, beta: *const cuComplex, y: *mut cuComplex, incy: i64, sy: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; cgemv_strided_batched(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch) }
+pub(crate) unsafe fn cgemv_batched_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const cuComplex, a: *const *const cuComplex, lda: i64, x: *const *const cuComplex, incx: i64, beta: *const cuComplex, y: *const *mut cuComplex, incy: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; cgemv_batched(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy, batch) }
+pub(crate) unsafe fn chemm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: i64, n: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, b: *const cuComplex, ldb: i64, beta: *const cuComplex, c: *mut cuComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; chemm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn csymm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: i64, n: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, b: *const cuComplex, ldb: i64, beta: *const cuComplex, c: *mut cuComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; csymm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn cherk_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const f32, a: *const cuComplex, lda: i64, beta: *const f32, c: *mut cuComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; cherk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc) }
+pub(crate) unsafe fn csyrk_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, beta: *const cuComplex, c: *mut cuComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; csyrk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc) }
+pub(crate) unsafe fn cher2k_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, b: *const cuComplex, ldb: i64, beta: *const f32, c: *mut cuComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; cher2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn csyr2k_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, b: *const cuComplex, ldb: i64, beta: *const cuComplex, c: *mut cuComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; csyr2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn cherkx_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, b: *const cuComplex, ldb: i64, beta: *const f32, c: *mut cuComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; cherkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn csyrkx_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, b: *const cuComplex, ldb: i64, beta: *const cuComplex, c: *mut cuComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; csyrkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn ctrmm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, b: *const cuComplex, ldb: i64, c: *mut cuComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ctrmm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc) }
+pub(crate) unsafe fn ctrsm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, b: *mut cuComplex, ldb: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; ctrsm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb) }
+pub(crate) unsafe fn ctrsm_batched_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const cuComplex, a: *const *const cuComplex, lda: i64, b: *const *mut cuComplex, ldb: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let batch = n32(batch)?; ctrsm_batched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch) }
+pub(crate) unsafe fn cgeam_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, alpha: *const cuComplex, a: *const cuComplex, lda: i64, beta: *const cuComplex, b: *const cuComplex, ldb: i64, c: *mut cuComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; cgeam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc) }
+pub(crate) unsafe fn cdgmm_64(h: cublasHandle_t, side: cublasSideMode_t, m: i64, n: i64, a: *const cuComplex, lda: i64, x: *const cuComplex, incx: i64, c: *mut cuComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let ldc = n32(ldc)?; cdgmm(h, side, m, n, a, lda, x, incx, c, ldc) }
+pub(crate) unsafe fn icamax_v2_64(h: cublasHandle_t, n: i64, x: *const cuComplex, incx: i64, r: *mut i64) -> R { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = hd(h).pointer_mode; let mut r32: c_int = 0; hd(h).pointer_mode = 0; let st = icamax_v2(h, n, x, incx, &mut r32 as *mut c_int); hd(h).pointer_mode = mode; st?; result(h, r, r32 as i64) }
+pub(crate) unsafe fn icamin_v2_64(h: cublasHandle_t, n: i64, x: *const cuComplex, incx: i64, r: *mut i64) -> R { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = hd(h).pointer_mode; let mut r32: c_int = 0; hd(h).pointer_mode = 0; let st = icamin_v2(h, n, x, incx, &mut r32 as *mut c_int); hd(h).pointer_mode = mode; st?; result(h, r, r32 as i64) }
+pub(crate) unsafe fn zgeru_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: i64, y: *const cuDoubleComplex, incy: i64, a: *mut cuDoubleComplex, lda: i64) -> R { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; zgeru_v2(h, m, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn zgerc_v2_64(h: cublasHandle_t, m: i64, n: i64, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: i64, y: *const cuDoubleComplex, incy: i64, a: *mut cuDoubleComplex, lda: i64) -> R { let m = n32(m)?; let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; zgerc_v2(h, m, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn zhemv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, x: *const cuDoubleComplex, incx: i64, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; zhemv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn zsymv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, x: *const cuDoubleComplex, incx: i64, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; zsymv_v2(h, uplo, n, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn zhbmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, k: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, x: *const cuDoubleComplex, incx: i64, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; zhbmv_v2(h, uplo, n, k, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn zhpmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: i64, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; zhpmv_v2(h, uplo, n, alpha, a, x, incx, beta, y, incy) }
+pub(crate) unsafe fn zher_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const f64, x: *const cuDoubleComplex, incx: i64, a: *mut cuDoubleComplex, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; zher_v2(h, uplo, n, alpha, x, incx, a, lda) }
+pub(crate) unsafe fn zher2_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: i64, y: *const cuDoubleComplex, incy: i64, a: *mut cuDoubleComplex, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; zher2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn zsyr_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: i64, a: *mut cuDoubleComplex, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let lda = n32(lda)?; zsyr_v2(h, uplo, n, alpha, x, incx, a, lda) }
+pub(crate) unsafe fn zsyr2_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, n: i64, alpha: *const cuDoubleComplex, x: *const cuDoubleComplex, incx: i64, y: *const cuDoubleComplex, incy: i64, a: *mut cuDoubleComplex, lda: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; let incy = n32(incy)?; let lda = n32(lda)?; zsyr2_v2(h, uplo, n, alpha, x, incx, y, incy, a, lda) }
+pub(crate) unsafe fn ztrmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const cuDoubleComplex, lda: i64, x: *mut cuDoubleComplex, incx: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ztrmv_v2(h, uplo, t, diag, n, a, lda, x, incx) }
+pub(crate) unsafe fn ztbmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, k: i64, a: *const cuDoubleComplex, lda: i64, x: *mut cuDoubleComplex, incx: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ztbmv_v2(h, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn ztpmv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const cuDoubleComplex, x: *mut cuDoubleComplex, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; ztpmv_v2(h, uplo, t, diag, n, a, x, incx) }
+pub(crate) unsafe fn ztrsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const cuDoubleComplex, lda: i64, x: *mut cuDoubleComplex, incx: i64) -> R { let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; ztrsv_v2(h, uplo, t, diag, n, a, lda, x, incx) }
+pub(crate) unsafe fn ztbsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, k: i64, a: *const cuDoubleComplex, lda: i64, x: *mut cuDoubleComplex, incx: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let incx = n32(incx)?; ztbsv_v2(h, uplo, t, diag, n, k, a, lda, x, incx) }
+pub(crate) unsafe fn ztpsv_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, n: i64, a: *const cuDoubleComplex, x: *mut cuDoubleComplex, incx: i64) -> R { let n = n32(n)?; let incx = n32(incx)?; ztpsv_v2(h, uplo, t, diag, n, a, x, incx) }
+pub(crate) unsafe fn zgbmv_v2_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, kl: i64, ku: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, x: *const cuDoubleComplex, incx: i64, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: i64) -> R { let m = n32(m)?; let n = n32(n)?; let kl = n32(kl)?; let ku = n32(ku)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; zgbmv_v2(h, t, m, n, kl, ku, alpha, a, lda, x, incx, beta, y, incy) }
+pub(crate) unsafe fn zgemv_strided_batched_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, sa: i64, x: *const cuDoubleComplex, incx: i64, sx: i64, beta: *const cuDoubleComplex, y: *mut cuDoubleComplex, incy: i64, sy: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; zgemv_strided_batched(h, t, m, n, alpha, a, lda, sa, x, incx, sx, beta, y, incy, sy, batch) }
+pub(crate) unsafe fn zgemv_batched_64(h: cublasHandle_t, t: cublasOperation_t, m: i64, n: i64, alpha: *const cuDoubleComplex, a: *const *const cuDoubleComplex, lda: i64, x: *const *const cuDoubleComplex, incx: i64, beta: *const cuDoubleComplex, y: *const *mut cuDoubleComplex, incy: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let incy = n32(incy)?; let batch = n32(batch)?; zgemv_batched(h, t, m, n, alpha, a, lda, x, incx, beta, y, incy, batch) }
+pub(crate) unsafe fn zhemm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: i64, n: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, b: *const cuDoubleComplex, ldb: i64, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; zhemm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn zsymm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, m: i64, n: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, b: *const cuDoubleComplex, ldb: i64, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; zsymm_v2(h, side, uplo, m, n, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn zherk_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const f64, a: *const cuDoubleComplex, lda: i64, beta: *const f64, c: *mut cuDoubleComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; zherk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc) }
+pub(crate) unsafe fn zsyrk_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldc = n32(ldc)?; zsyrk_v2(h, uplo, t, n, k, alpha, a, lda, beta, c, ldc) }
+pub(crate) unsafe fn zher2k_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, b: *const cuDoubleComplex, ldb: i64, beta: *const f64, c: *mut cuDoubleComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; zher2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn zsyr2k_v2_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, b: *const cuDoubleComplex, ldb: i64, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; zsyr2k_v2(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn zherkx_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, b: *const cuDoubleComplex, ldb: i64, beta: *const f64, c: *mut cuDoubleComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; zherkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn zsyrkx_64(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: i64, k: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, b: *const cuDoubleComplex, ldb: i64, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: i64) -> R { let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; zsyrkx(h, uplo, t, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn ztrmm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, b: *const cuDoubleComplex, ldb: i64, c: *mut cuDoubleComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; ztrmm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, c, ldc) }
+pub(crate) unsafe fn ztrsm_v2_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, b: *mut cuDoubleComplex, ldb: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; ztrsm_v2(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb) }
+pub(crate) unsafe fn ztrsm_batched_64(h: cublasHandle_t, side: cublasSideMode_t, uplo: cublasFillMode_t, t: cublasOperation_t, diag: cublasDiagType_t, m: i64, n: i64, alpha: *const cuDoubleComplex, a: *const *const cuDoubleComplex, lda: i64, b: *const *mut cuDoubleComplex, ldb: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let batch = n32(batch)?; ztrsm_batched(h, side, uplo, t, diag, m, n, alpha, a, lda, b, ldb, batch) }
+pub(crate) unsafe fn zgeam_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, beta: *const cuDoubleComplex, b: *const cuDoubleComplex, ldb: i64, c: *mut cuDoubleComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; zgeam(h, ta, tb, m, n, alpha, a, lda, beta, b, ldb, c, ldc) }
+pub(crate) unsafe fn zdgmm_64(h: cublasHandle_t, side: cublasSideMode_t, m: i64, n: i64, a: *const cuDoubleComplex, lda: i64, x: *const cuDoubleComplex, incx: i64, c: *mut cuDoubleComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let lda = n32(lda)?; let incx = n32(incx)?; let ldc = n32(ldc)?; zdgmm(h, side, m, n, a, lda, x, incx, c, ldc) }
+pub(crate) unsafe fn izamax_v2_64(h: cublasHandle_t, n: i64, x: *const cuDoubleComplex, incx: i64, r: *mut i64) -> R { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = hd(h).pointer_mode; let mut r32: c_int = 0; hd(h).pointer_mode = 0; let st = izamax_v2(h, n, x, incx, &mut r32 as *mut c_int); hd(h).pointer_mode = mode; st?; result(h, r, r32 as i64) }
+pub(crate) unsafe fn izamin_v2_64(h: cublasHandle_t, n: i64, x: *const cuDoubleComplex, incx: i64, r: *mut i64) -> R { let n = n32(n)?; let incx = n32(incx)?; check(h)?; let mode = hd(h).pointer_mode; let mut r32: c_int = 0; hd(h).pointer_mode = 0; let st = izamin_v2(h, n, x, incx, &mut r32 as *mut c_int); hd(h).pointer_mode = mode; st?; result(h, r, r32 as i64) }
+pub(crate) unsafe fn zgemm3m_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, b: *const cuDoubleComplex, ldb: i64, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; zgemm3m(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc) }
+pub(crate) unsafe fn zgemm_strided_batched_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const cuDoubleComplex, a: *const cuDoubleComplex, lda: i64, sa: i64, b: *const cuDoubleComplex, ldb: i64, sb: i64, beta: *const cuDoubleComplex, c: *mut cuDoubleComplex, ldc: i64, sc: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; zgemm_strided_batched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch) }
+pub(crate) unsafe fn zgemm_batched_64(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: i64, n: i64, k: i64, alpha: *const cuDoubleComplex, a: *const *const cuDoubleComplex, lda: i64, b: *const *const cuDoubleComplex, ldb: i64, beta: *const cuDoubleComplex, c: *const *mut cuDoubleComplex, ldc: i64, batch: i64) -> R { let m = n32(m)?; let n = n32(n)?; let k = n32(k)?; let lda = n32(lda)?; let ldb = n32(ldb)?; let ldc = n32(ldc)?; let batch = n32(batch)?; zgemm_batched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch) }
 
 /// rows x cols elements of `elem` bytes, element (i, j) at i * inc + j * ld (in elements) on both sides; the
 /// device side (src_dev / dst_dev) through its host mapping
 unsafe fn strided_copy(rows: c_int, cols: c_int, elem: c_int, src: *const u8, sinc: i64, sld: i64, src_dev: bool,
                        dst: *mut u8, dinc: i64, dld: i64, dst_dev: bool) -> R {
     if rows < 0 || cols < 0 || elem <= 0 || sinc <= 0 || dinc <= 0 || (cols > 1 && (sld < rows as i64 || dld < rows as i64)) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let e = elem as usize;
-    let map = |p: *const u8, dev: bool| -> Result<*mut u8, cublasStatus_t> {
+    let map = |p: *const u8, dev: bool| -> Result<*mut u8, cublasError_t> {
         if !dev {
             return Ok(p as *mut u8);
         }
-        agx::host_pointer(p as u64).map(|(h, _)| h).ok_or(CUBLAS_STATUS_MAPPING_ERROR)
+        agx::host_pointer(p as u64).map(|(h, _)| h).ok_or(cublasError_t::MAPPING_ERROR)
     };
     let (s, d) = (map(src, src_dev)?, map(dst, dst_dev)?);
     for j in 0..cols as i64 {
@@ -3475,9 +3651,12 @@ unsafe fn strided_copy(rows: c_int, cols: c_int, elem: c_int, src: *const u8, si
     Ok(())
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cublasGetStatusName(s: cublasStatus_t) -> *const c_char {
-    (match s {
+pub(crate) unsafe fn get_status_name(s: cublasStatus_t) -> *const c_char {
+    let code = match s {
+        Ok(()) => 0,
+        Err(e) => e.0.get(),
+    };
+    (match code {
         0 => "CUBLAS_STATUS_SUCCESS\0",
         1 => "CUBLAS_STATUS_NOT_INITIALIZED\0",
         3 => "CUBLAS_STATUS_ALLOC_FAILED\0",
@@ -3492,14 +3671,12 @@ pub unsafe extern "system" fn cublasGetStatusName(s: cublasStatus_t) -> *const c
     .as_ptr() as *const c_char
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cublasGetCudartVersion() -> usize {
-    12040
+pub(crate) unsafe fn get_cudart_version() -> usize {
+    CUDART_VERSION
 }
 
-#[no_mangle]
-pub unsafe extern "system" fn cublasGetStatusString(s: cublasStatus_t) -> *const c_char {
-    cublasGetStatusName(s)
+pub(crate) unsafe fn get_status_string(s: cublasStatus_t) -> *const c_char {
+    get_status_name(s)
 }
 
 /// gemv_n's column groups per block: 32 (f32) / 16 (f64), fewer for short rows when the blocks alone fill the GPU
@@ -3516,17 +3693,14 @@ fn gemv_groups() -> u32 {
 
 // ------------------------------------------------------------------------------------------------- *Ex entry points
 
-const CUDA_C_32F: c_int = 4;
-const CUDA_C_64F: c_int = 5;
-
 /// The one type an *Ex level-1 call runs in: every data type and the execution type alike (f32, f64, complex f32 /
 /// f64; a scalar's type may be the real part's for scal / nrm2's result), else not supported
-fn ex_type(name: &str, types: &[c_int]) -> Result<c_int, cublasStatus_t> {
+fn ex_type(name: &str, types: &[c_int]) -> Result<c_int, cublasError_t> {
     let t = types[0];
     if types.iter().all(|&x| x == t) && matches!(t, CUDA_R_32F | CUDA_R_64F | CUDA_C_32F | CUDA_C_64F) {
         Ok(t)
     } else {
-        Err(fail(format!("{name}: types {types:?} (only f32, f64 and complex f32 / f64 throughout)"), CUBLAS_STATUS_NOT_SUPPORTED))
+        Err(fail(format!("{name}: types {types:?} (only f32, f64 and complex f32 / f64 throughout)"), cublasError_t::NOT_SUPPORTED))
     }
 }
 
@@ -3539,66 +3713,77 @@ fn real_of(t: c_int) -> c_int {
     }
 }
 
-entry! {
-    fn cublasSgemmEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const c_void, at: c_int, lda: c_int, b: *const c_void, bt: c_int, ldb: c_int, beta: *const f32, c: *mut c_void, ct: c_int, ldc: c_int) {
-        // f32 computation and scalars: GemmEx with CUBLAS_COMPUTE_32F
-        check(h)?;
-        let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, 68, alpha as *const c_void, beta as *const c_void)?;
-        gemm_launch(&name, ta, tb, m, n, k, al, a as u64, lda, 0, b as u64, ldb, 0, be, c as u64, ldc, 0, 1)
+pub(crate) unsafe fn sgemm_ex(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const c_void, at: cudaDataType, lda: c_int, b: *const c_void, bt: cudaDataType, ldb: c_int, beta: *const f32, c: *mut c_void, ct: cudaDataType, ldc: c_int) -> R {
+    let (ta, tb, at, bt, ct) = (ta.0 as c_int, tb.0 as c_int, at.0 as c_int, bt.0 as c_int, ct.0 as c_int);
+    // f32 computation and scalars: GemmEx with CUBLAS_COMPUTE_32F
+    check(h)?;
+    let (name, al, be) = gemm_ex_kernel(h, at, bt, ct, 68, alpha as *const c_void, beta as *const c_void)?;
+    gemm_launch(&name, ta, tb, m, n, k, al, a as u64, lda, 0, b as u64, ldb, 0, be, c as u64, ldc, 0, 1)
+}
+
+pub(crate) unsafe fn cgemm_ex(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuComplex, a: *const c_void, at: cudaDataType, lda: c_int, b: *const c_void, bt: cudaDataType, ldb: c_int, beta: *const cuComplex, c: *mut c_void, ct: cudaDataType, ldc: c_int) -> R {
+    let (at, bt, ct) = (at.0 as c_int, bt.0 as c_int, ct.0 as c_int);
+    if at != CUDA_C_32F || bt != CUDA_C_32F || ct != CUDA_C_32F {
+        return Err(fail(format!("cublasCgemmEx: types A {at} B {bt} C {ct} (only complex f32)"), cublasError_t::NOT_SUPPORTED));
     }
-    fn cublasCgemmEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const c_void, at: c_int, lda: c_int, b: *const c_void, bt: c_int, ldb: c_int, beta: *const Cx<f32>, c: *mut c_void, ct: c_int, ldc: c_int) {
-        if at != CUDA_C_32F || bt != CUDA_C_32F || ct != CUDA_C_32F {
-            return Err(fail(format!("cublasCgemmEx: types A {at} B {bt} C {ct} (only complex f32)"), CUBLAS_STATUS_NOT_SUPPORTED));
-        }
-        ok(cublasCgemm_v2(h, ta, tb, m, n, k, alpha, a as _, lda, b as _, ldb, beta, c as _, ldc))
+    cgemm_v2(h, ta, tb, m, n, k, alpha, a as _, lda, b as _, ldb, beta, c as _, ldc)
+}
+
+pub(crate) unsafe fn nrm2_ex(h: cublasHandle_t, n: c_int, x: *const c_void, xt: cudaDataType, incx: c_int, r: *mut c_void, rt: cudaDataType, et: cudaDataType) -> R {
+    let (xt, rt, et) = (xt.0 as c_int, rt.0 as c_int, et.0 as c_int);
+    let t = ex_type("cublasNrm2Ex", &[xt, et])?;
+    if rt != real_of(t) {
+        return Err(fail(format!("cublasNrm2Ex: result type {rt} for data {t}"), cublasError_t::NOT_SUPPORTED));
     }
-    fn cublasNrm2Ex(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, r: *mut c_void, rt: c_int, et: c_int) {
-        let t = ex_type("cublasNrm2Ex", &[xt, et])?;
-        if rt != real_of(t) {
-            return Err(fail(format!("cublasNrm2Ex: result type {rt} for data {t}"), CUBLAS_STATUS_NOT_SUPPORTED));
-        }
-        ok(match t {
-            CUDA_R_32F => cublasSnrm2_v2(h, n, x as _, incx, r as _),
-            CUDA_R_64F => cublasDnrm2_v2(h, n, x as _, incx, r as _),
-            CUDA_C_32F => cublasScnrm2_v2(h, n, x as _, incx, r as _),
-            _ => cublasDznrm2_v2(h, n, x as _, incx, r as _),
-        })
+    match t {
+        CUDA_R_32F => snrm2_v2(h, n, x as _, incx, r as _),
+        CUDA_R_64F => dnrm2_v2(h, n, x as _, incx, r as _),
+        CUDA_C_32F => scnrm2_v2(h, n, x as _, incx, r as _),
+        _ => dznrm2_v2(h, n, x as _, incx, r as _),
     }
-    fn cublasDotEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, y: *const c_void, yt: c_int, incy: c_int, r: *mut c_void, rt: c_int, et: c_int) {
-        ok(match ex_type("cublasDotEx", &[xt, yt, rt, et])? {
-            CUDA_R_32F => cublasSdot_v2(h, n, x as _, incx, y as _, incy, r as _),
-            CUDA_R_64F => cublasDdot_v2(h, n, x as _, incx, y as _, incy, r as _),
-            CUDA_C_32F => cublasCdotu_v2(h, n, x as _, incx, y as _, incy, r as _),
-            _ => cublasZdotu_v2(h, n, x as _, incx, y as _, incy, r as _),
-        })
+}
+
+pub(crate) unsafe fn dot_ex(h: cublasHandle_t, n: c_int, x: *const c_void, xt: cudaDataType, incx: c_int, y: *const c_void, yt: cudaDataType, incy: c_int, r: *mut c_void, rt: cudaDataType, et: cudaDataType) -> R {
+    let (xt, yt, rt, et) = (xt.0 as c_int, yt.0 as c_int, rt.0 as c_int, et.0 as c_int);
+    match ex_type("cublasDotEx", &[xt, yt, rt, et])? {
+        CUDA_R_32F => sdot_v2(h, n, x as _, incx, y as _, incy, r as _),
+        CUDA_R_64F => ddot_v2(h, n, x as _, incx, y as _, incy, r as _),
+        CUDA_C_32F => cdotu_v2(h, n, x as _, incx, y as _, incy, r as _),
+        _ => zdotu_v2(h, n, x as _, incx, y as _, incy, r as _),
     }
-    fn cublasDotcEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, y: *const c_void, yt: c_int, incy: c_int, r: *mut c_void, rt: c_int, et: c_int) {
-        ok(match ex_type("cublasDotcEx", &[xt, yt, rt, et])? {
-            CUDA_R_32F => cublasSdot_v2(h, n, x as _, incx, y as _, incy, r as _),
-            CUDA_R_64F => cublasDdot_v2(h, n, x as _, incx, y as _, incy, r as _),
-            CUDA_C_32F => cublasCdotc_v2(h, n, x as _, incx, y as _, incy, r as _),
-            _ => cublasZdotc_v2(h, n, x as _, incx, y as _, incy, r as _),
-        })
+}
+
+pub(crate) unsafe fn dotc_ex(h: cublasHandle_t, n: c_int, x: *const c_void, xt: cudaDataType, incx: c_int, y: *const c_void, yt: cudaDataType, incy: c_int, r: *mut c_void, rt: cudaDataType, et: cudaDataType) -> R {
+    let (xt, yt, rt, et) = (xt.0 as c_int, yt.0 as c_int, rt.0 as c_int, et.0 as c_int);
+    match ex_type("cublasDotcEx", &[xt, yt, rt, et])? {
+        CUDA_R_32F => sdot_v2(h, n, x as _, incx, y as _, incy, r as _),
+        CUDA_R_64F => ddot_v2(h, n, x as _, incx, y as _, incy, r as _),
+        CUDA_C_32F => cdotc_v2(h, n, x as _, incx, y as _, incy, r as _),
+        _ => zdotc_v2(h, n, x as _, incx, y as _, incy, r as _),
     }
-    fn cublasAxpyEx(h: cublasHandle_t, n: c_int, alpha: *const c_void, at: c_int, x: *const c_void, xt: c_int, incx: c_int, y: *mut c_void, yt: c_int, incy: c_int, et: c_int) {
-        ok(match ex_type("cublasAxpyEx", &[at, xt, yt, et])? {
-            CUDA_R_32F => cublasSaxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
-            CUDA_R_64F => cublasDaxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
-            CUDA_C_32F => cublasCaxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
-            _ => cublasZaxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
-        })
+}
+
+pub(crate) unsafe fn axpy_ex(h: cublasHandle_t, n: c_int, alpha: *const c_void, at: cudaDataType, x: *const c_void, xt: cudaDataType, incx: c_int, y: *mut c_void, yt: cudaDataType, incy: c_int, et: cudaDataType) -> R {
+    let (at, xt, yt, et) = (at.0 as c_int, xt.0 as c_int, yt.0 as c_int, et.0 as c_int);
+    match ex_type("cublasAxpyEx", &[at, xt, yt, et])? {
+        CUDA_R_32F => saxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
+        CUDA_R_64F => daxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
+        CUDA_C_32F => caxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
+        _ => zaxpy_v2(h, n, alpha as _, x as _, incx, y as _, incy),
     }
-    fn cublasScalEx(h: cublasHandle_t, n: c_int, alpha: *const c_void, at: c_int, x: *mut c_void, xt: c_int, incx: c_int, et: c_int) {
-        let t = ex_type("cublasScalEx", &[xt, et])?;
-        ok(match (t, at == t, at == real_of(t)) {
-            (CUDA_R_32F, true, _) => cublasSscal_v2(h, n, alpha as _, x as _, incx),
-            (CUDA_R_64F, true, _) => cublasDscal_v2(h, n, alpha as _, x as _, incx),
-            (CUDA_C_32F, true, _) => cublasCscal_v2(h, n, alpha as _, x as _, incx),
-            (CUDA_C_64F, true, _) => cublasZscal_v2(h, n, alpha as _, x as _, incx),
-            (CUDA_C_32F, _, true) => cublasCsscal_v2(h, n, alpha as _, x as _, incx),
-            (CUDA_C_64F, _, true) => cublasZdscal_v2(h, n, alpha as _, x as _, incx),
-            _ => return Err(fail(format!("cublasScalEx: alpha type {at} for data {t}"), CUBLAS_STATUS_NOT_SUPPORTED)),
-        })
+}
+
+pub(crate) unsafe fn scal_ex(h: cublasHandle_t, n: c_int, alpha: *const c_void, at: cudaDataType, x: *mut c_void, xt: cudaDataType, incx: c_int, et: cudaDataType) -> R {
+    let (at, xt, et) = (at.0 as c_int, xt.0 as c_int, et.0 as c_int);
+    let t = ex_type("cublasScalEx", &[xt, et])?;
+    match (t, at == t, at == real_of(t)) {
+        (CUDA_R_32F, true, _) => sscal_v2(h, n, alpha as _, x as _, incx),
+        (CUDA_R_64F, true, _) => dscal_v2(h, n, alpha as _, x as _, incx),
+        (CUDA_C_32F, true, _) => cscal_v2(h, n, alpha as _, x as _, incx),
+        (CUDA_C_64F, true, _) => zscal_v2(h, n, alpha as _, x as _, incx),
+        (CUDA_C_32F, _, true) => csscal_v2(h, n, alpha as _, x as _, incx),
+        (CUDA_C_64F, _, true) => zdscal_v2(h, n, alpha as _, x as _, incx),
+        _ => return Err(fail(format!("cublasScalEx: alpha type {at} for data {t}"), cublasError_t::NOT_SUPPORTED)),
     }
 }
 
@@ -3619,17 +3804,17 @@ unsafe fn grouped(h: cublasHandle_t, groups: c_int, sizes: *const c_int, mut eac
                   -> R {
     check(h)?;
     if groups < 0 || (groups > 0 && sizes.is_null()) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     // alpha_array / beta_array are host arrays whatever the pointer mode
-    let mode = (*h).pointer_mode;
-    (*h).pointer_mode = 0;
+    let mode = hd(h).pointer_mode;
+    hd(h).pointer_mode = 0;
     let mut off = 0u64;
     let mut out = Ok(());
     for g in 0..groups as usize {
         let n = *sizes.add(g);
         if n < 0 {
-            out = Err(CUBLAS_STATUS_INVALID_VALUE);
+            out = Err(cublasError_t::INVALID_VALUE);
             break;
         }
         if n > 0 {
@@ -3640,113 +3825,136 @@ unsafe fn grouped(h: cublasHandle_t, groups: c_int, sizes: *const c_int, mut eac
         }
         off += 8 * n as u64;
     }
-    (*h).pointer_mode = mode;
+    hd(h).pointer_mode = mode;
     out
 }
 
-entry! {
-    fn cublasCopyEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, y: *mut c_void, yt: c_int, incy: c_int) {
-        ok(match ex_type("cublasCopyEx", &[xt, yt])? {
-            CUDA_R_32F => cublasScopy_v2(h, n, x as _, incx, y as _, incy),
-            CUDA_R_64F => cublasDcopy_v2(h, n, x as _, incx, y as _, incy),
-            CUDA_C_32F => cublasCcopy_v2(h, n, x as _, incx, y as _, incy),
-            _ => cublasZcopy_v2(h, n, x as _, incx, y as _, incy),
-        })
+pub(crate) unsafe fn copy_ex(h: cublasHandle_t, n: c_int, x: *const c_void, xt: cudaDataType, incx: c_int, y: *mut c_void, yt: cudaDataType, incy: c_int) -> R {
+    let (xt, yt) = (xt.0 as c_int, yt.0 as c_int);
+    match ex_type("cublasCopyEx", &[xt, yt])? {
+        CUDA_R_32F => scopy_v2(h, n, x as _, incx, y as _, incy),
+        CUDA_R_64F => dcopy_v2(h, n, x as _, incx, y as _, incy),
+        CUDA_C_32F => ccopy_v2(h, n, x as _, incx, y as _, incy),
+        _ => zcopy_v2(h, n, x as _, incx, y as _, incy),
     }
-    fn cublasSwapEx(h: cublasHandle_t, n: c_int, x: *mut c_void, xt: c_int, incx: c_int, y: *mut c_void, yt: c_int, incy: c_int) {
-        ok(match ex_type("cublasSwapEx", &[xt, yt])? {
-            CUDA_R_32F => cublasSswap_v2(h, n, x as _, incx, y as _, incy),
-            CUDA_R_64F => cublasDswap_v2(h, n, x as _, incx, y as _, incy),
-            CUDA_C_32F => cublasCswap_v2(h, n, x as _, incx, y as _, incy),
-            _ => cublasZswap_v2(h, n, x as _, incx, y as _, incy),
-        })
+}
+
+pub(crate) unsafe fn swap_ex(h: cublasHandle_t, n: c_int, x: *mut c_void, xt: cudaDataType, incx: c_int, y: *mut c_void, yt: cudaDataType, incy: c_int) -> R {
+    let (xt, yt) = (xt.0 as c_int, yt.0 as c_int);
+    match ex_type("cublasSwapEx", &[xt, yt])? {
+        CUDA_R_32F => sswap_v2(h, n, x as _, incx, y as _, incy),
+        CUDA_R_64F => dswap_v2(h, n, x as _, incx, y as _, incy),
+        CUDA_C_32F => cswap_v2(h, n, x as _, incx, y as _, incy),
+        _ => zswap_v2(h, n, x as _, incx, y as _, incy),
     }
-    fn cublasIamaxEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, r: *mut c_int) {
-        ok(match ex_type("cublasIamaxEx", &[xt])? {
-            CUDA_R_32F => cublasIsamax_v2(h, n, x as _, incx, r),
-            CUDA_R_64F => cublasIdamax_v2(h, n, x as _, incx, r),
-            CUDA_C_32F => cublasIcamax_v2(h, n, x as _, incx, r),
-            _ => cublasIzamax_v2(h, n, x as _, incx, r),
-        })
+}
+
+pub(crate) unsafe fn iamax_ex(h: cublasHandle_t, n: c_int, x: *const c_void, xt: cudaDataType, incx: c_int, r: *mut c_int) -> R {
+    let xt = xt.0 as c_int;
+    match ex_type("cublasIamaxEx", &[xt])? {
+        CUDA_R_32F => isamax_v2(h, n, x as _, incx, r),
+        CUDA_R_64F => idamax_v2(h, n, x as _, incx, r),
+        CUDA_C_32F => icamax_v2(h, n, x as _, incx, r),
+        _ => izamax_v2(h, n, x as _, incx, r),
     }
-    fn cublasIaminEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, r: *mut c_int) {
-        ok(match ex_type("cublasIaminEx", &[xt])? {
-            CUDA_R_32F => cublasIsamin_v2(h, n, x as _, incx, r),
-            CUDA_R_64F => cublasIdamin_v2(h, n, x as _, incx, r),
-            CUDA_C_32F => cublasIcamin_v2(h, n, x as _, incx, r),
-            _ => cublasIzamin_v2(h, n, x as _, incx, r),
-        })
+}
+
+pub(crate) unsafe fn iamin_ex(h: cublasHandle_t, n: c_int, x: *const c_void, xt: cudaDataType, incx: c_int, r: *mut c_int) -> R {
+    let xt = xt.0 as c_int;
+    match ex_type("cublasIaminEx", &[xt])? {
+        CUDA_R_32F => isamin_v2(h, n, x as _, incx, r),
+        CUDA_R_64F => idamin_v2(h, n, x as _, incx, r),
+        CUDA_C_32F => icamin_v2(h, n, x as _, incx, r),
+        _ => izamin_v2(h, n, x as _, incx, r),
     }
-    fn cublasAsumEx(h: cublasHandle_t, n: c_int, x: *const c_void, xt: c_int, incx: c_int, r: *mut c_void, rt: c_int, et: c_int) {
-        let t = ex_type("cublasAsumEx", &[xt, et])?;
-        if rt != real_of(t) {
-            return Err(fail(format!("cublasAsumEx: result type {rt} for data {t}"), CUBLAS_STATUS_NOT_SUPPORTED));
-        }
-        ok(match t {
-            CUDA_R_32F => cublasSasum_v2(h, n, x as _, incx, r as _),
-            CUDA_R_64F => cublasDasum_v2(h, n, x as _, incx, r as _),
-            CUDA_C_32F => cublasScasum_v2(h, n, x as _, incx, r as _),
-            _ => cublasDzasum_v2(h, n, x as _, incx, r as _),
-        })
+}
+
+pub(crate) unsafe fn asum_ex(h: cublasHandle_t, n: c_int, x: *const c_void, xt: cudaDataType, incx: c_int, r: *mut c_void, rt: cudaDataType, et: cudaDataType) -> R {
+    let (xt, rt, et) = (xt.0 as c_int, rt.0 as c_int, et.0 as c_int);
+    let t = ex_type("cublasAsumEx", &[xt, et])?;
+    if rt != real_of(t) {
+        return Err(fail(format!("cublasAsumEx: result type {rt} for data {t}"), cublasError_t::NOT_SUPPORTED));
     }
-    fn cublasRotEx(h: cublasHandle_t, n: c_int, x: *mut c_void, xt: c_int, incx: c_int, y: *mut c_void, yt: c_int, incy: c_int, c: *const c_void, s: *const c_void, cst: c_int, et: c_int) {
-        // c is real; s has the data's type (Crot) or is real (Csrot)
-        let t = ex_type("cublasRotEx", &[xt, yt, et])?;
-        ok(match (t, cst == t, cst == real_of(t)) {
-            (CUDA_R_32F, true, _) => cublasSrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
-            (CUDA_R_64F, true, _) => cublasDrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
-            (CUDA_C_32F, true, _) => cublasCrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
-            (CUDA_C_64F, true, _) => cublasZrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
-            (CUDA_C_32F, _, true) => cublasCsrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
-            (CUDA_C_64F, _, true) => cublasZdrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
-            _ => return Err(fail(format!("cublasRotEx: c / s type {cst} for data {t}"), CUBLAS_STATUS_NOT_SUPPORTED)),
-        })
+    match t {
+        CUDA_R_32F => sasum_v2(h, n, x as _, incx, r as _),
+        CUDA_R_64F => dasum_v2(h, n, x as _, incx, r as _),
+        CUDA_C_32F => scasum_v2(h, n, x as _, incx, r as _),
+        _ => dzasum_v2(h, n, x as _, incx, r as _),
     }
-    fn cublasCsyrkEx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const c_void, at: c_int, lda: c_int, beta: *const Cx<f32>, c: *mut c_void, ct: c_int, ldc: c_int) {
-        if at != CUDA_C_32F || ct != CUDA_C_32F {
-            return Err(fail(format!("cublasCsyrkEx: types A {at} C {ct} (only complex f32)"), CUBLAS_STATUS_NOT_SUPPORTED));
-        }
-        ok(cublasCsyrk_v2(h, uplo, t, n, k, alpha, a as _, lda, beta, c as _, ldc))
+}
+
+pub(crate) unsafe fn rot_ex(h: cublasHandle_t, n: c_int, x: *mut c_void, xt: cudaDataType, incx: c_int, y: *mut c_void, yt: cudaDataType, incy: c_int, c: *const c_void, s: *const c_void, cst: cudaDataType, et: cudaDataType) -> R {
+    let (xt, yt, cst, et) = (xt.0 as c_int, yt.0 as c_int, cst.0 as c_int, et.0 as c_int);
+    // c is real; s has the data's type (Crot) or is real (Csrot)
+    let t = ex_type("cublasRotEx", &[xt, yt, et])?;
+    match (t, cst == t, cst == real_of(t)) {
+        (CUDA_R_32F, true, _) => srot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+        (CUDA_R_64F, true, _) => drot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+        (CUDA_C_32F, true, _) => crot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+        (CUDA_C_64F, true, _) => zrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+        (CUDA_C_32F, _, true) => csrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+        (CUDA_C_64F, _, true) => zdrot_v2(h, n, x as _, incx, y as _, incy, c as _, s as _),
+        _ => return Err(fail(format!("cublasRotEx: c / s type {cst} for data {t}"), cublasError_t::NOT_SUPPORTED)),
     }
-    fn cublasCsyrk3mEx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const c_void, at: c_int, lda: c_int, beta: *const Cx<f32>, c: *mut c_void, ct: c_int, ldc: c_int) {
-        ok(cublasCsyrkEx(h, uplo, t, n, k, alpha, a, at, lda, beta, c, ct, ldc))
+}
+
+pub(crate) unsafe fn csyrk_ex(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuComplex, a: *const c_void, at: cudaDataType, lda: c_int, beta: *const cuComplex, c: *mut c_void, ct: cudaDataType, ldc: c_int) -> R {
+    let (at, ct) = (at.0 as c_int, ct.0 as c_int);
+    if at != CUDA_C_32F || ct != CUDA_C_32F {
+        return Err(fail(format!("cublasCsyrkEx: types A {at} C {ct} (only complex f32)"), cublasError_t::NOT_SUPPORTED));
     }
-    fn cublasCherkEx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const c_void, at: c_int, lda: c_int, beta: *const f32, c: *mut c_void, ct: c_int, ldc: c_int) {
-        if at != CUDA_C_32F || ct != CUDA_C_32F {
-            return Err(fail(format!("cublasCherkEx: types A {at} C {ct} (only complex f32)"), CUBLAS_STATUS_NOT_SUPPORTED));
-        }
-        ok(cublasCherk_v2(h, uplo, t, n, k, alpha, a as _, lda, beta, c as _, ldc))
+    csyrk_v2(h, uplo, t, n, k, alpha, a as _, lda, beta, c as _, ldc)
+}
+
+pub(crate) unsafe fn csyrk3m_ex(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const cuComplex, a: *const c_void, at: cudaDataType, lda: c_int, beta: *const cuComplex, c: *mut c_void, ct: cudaDataType, ldc: c_int) -> R {
+    csyrk_ex(h, uplo, t, n, k, alpha, a, at, lda, beta, c, ct, ldc)
+}
+
+pub(crate) unsafe fn cherk_ex(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const f32, a: *const c_void, at: cudaDataType, lda: c_int, beta: *const f32, c: *mut c_void, ct: cudaDataType, ldc: c_int) -> R {
+    let (at, ct) = (at.0 as c_int, ct.0 as c_int);
+    if at != CUDA_C_32F || ct != CUDA_C_32F {
+        return Err(fail(format!("cublasCherkEx: types A {at} C {ct} (only complex f32)"), cublasError_t::NOT_SUPPORTED));
     }
-    fn cublasCherk3mEx(h: cublasHandle_t, uplo: c_int, t: c_int, n: c_int, k: c_int, alpha: *const f32, a: *const c_void, at: c_int, lda: c_int, beta: *const f32, c: *mut c_void, ct: c_int, ldc: c_int) {
-        ok(cublasCherkEx(h, uplo, t, n, k, alpha, a, at, lda, beta, c, ct, ldc))
+    cherk_v2(h, uplo, t, n, k, alpha, a as _, lda, beta, c as _, ldc)
+}
+
+pub(crate) unsafe fn cherk3m_ex(h: cublasHandle_t, uplo: cublasFillMode_t, t: cublasOperation_t, n: c_int, k: c_int, alpha: *const f32, a: *const c_void, at: cudaDataType, lda: c_int, beta: *const f32, c: *mut c_void, ct: cudaDataType, ldc: c_int) -> R {
+    cherk_ex(h, uplo, t, n, k, alpha, a, at, lda, beta, c, ct, ldc)
+}
+
+pub(crate) unsafe fn cgemm3m_strided_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuComplex, a: *const cuComplex, lda: c_int, sa: i64, b: *const cuComplex, ldb: c_int, sb: i64, beta: *const cuComplex, c: *mut cuComplex, ldc: c_int, sc: i64, batch: c_int) -> R {
+    cgemm_strided_batched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch)
+}
+
+pub(crate) unsafe fn cgemm3m_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuComplex, a: *const *const cuComplex, lda: c_int, b: *const *const cuComplex, ldb: c_int, beta: *const cuComplex, c: *const *mut cuComplex, ldc: c_int, batch: c_int) -> R {
+    cgemm_batched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch)
+}
+
+pub(crate) unsafe fn cgemm3m_ex(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const cuComplex, a: *const c_void, at: cudaDataType, lda: c_int, b: *const c_void, bt: cudaDataType, ldb: c_int, beta: *const cuComplex, c: *mut c_void, ct: cudaDataType, ldc: c_int) -> R {
+    cgemm_ex(h, ta, tb, m, n, k, alpha, a, at, lda, b, bt, ldb, beta, c, ct, ldc)
+}
+
+pub(crate) unsafe fn hgemm_batched(h: cublasHandle_t, ta: cublasOperation_t, tb: cublasOperation_t, m: c_int, n: c_int, k: c_int, alpha: *const __half, a: *const *const __half, lda: c_int, b: *const *const __half, ldb: c_int, beta: *const __half, c: *const *mut __half, ldc: c_int, batch: c_int) -> R {
+    let (ta, tb, alpha, beta) = (ta.0 as c_int, tb.0 as c_int, alpha as *const u16, beta as *const u16);
+    check(h)?;
+    if batch < 0 {
+        return Err(cublasError_t::INVALID_VALUE);
     }
-    fn cublasCgemm3mStridedBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const Cx<f32>, lda: c_int, sa: i64, b: *const Cx<f32>, ldb: c_int, sb: i64, beta: *const Cx<f32>, c: *mut Cx<f32>, ldc: c_int, sc: i64, batch: c_int) {
-        ok(cublasCgemmStridedBatched(h, ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, beta, c, ldc, sc, batch))
-    }
-    fn cublasCgemm3mBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const *const Cx<f32>, lda: c_int, b: *const *const Cx<f32>, ldb: c_int, beta: *const Cx<f32>, c: *const *mut Cx<f32>, ldc: c_int, batch: c_int) {
-        ok(cublasCgemmBatched(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, batch))
-    }
-    fn cublasCgemm3mEx(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const Cx<f32>, a: *const c_void, at: c_int, lda: c_int, b: *const c_void, bt: c_int, ldb: c_int, beta: *const Cx<f32>, c: *mut c_void, ct: c_int, ldc: c_int) {
-        ok(cublasCgemmEx(h, ta, tb, m, n, k, alpha, a, at, lda, b, bt, ldb, beta, c, ct, ldc))
-    }
-    fn cublasHgemmBatched(h: cublasHandle_t, ta: c_int, tb: c_int, m: c_int, n: c_int, k: c_int, alpha: *const u16, a: *const *const u16, lda: c_int, b: *const *const u16, ldb: c_int, beta: *const u16, c: *const *mut u16, ldc: c_int, batch: c_int) {
-        check(h)?;
-        if batch < 0 {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-        let (al, be) = (half_to_f32(scalar(h, alpha)?), half_to_f32(scalar(h, beta)?));
-        gemm_launch_p("gemm_f16_f16", ta, tb, m, n, k, al.to_le_bytes().to_vec(), a as u64, lda, 0, b as u64, ldb, 0, be.to_le_bytes().to_vec(), c as u64, ldc, 0, batch, Some([a as u64, b as u64, c as u64]))
-    }
-    fn cublasSgemmGroupedBatched(h: cublasHandle_t, ta: *const c_int, tb: *const c_int, m: *const c_int, n: *const c_int, k: *const c_int, alpha: *const f32, a: *const *const f32, lda: *const c_int, b: *const *const f32, ldb: *const c_int, beta: *const f32, c: *const *mut f32, ldc: *const c_int, groups: c_int, sizes: *const c_int) {
-        grouped(h, groups, sizes, |g, cnt, off| ok(cublasSgemmBatched(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), alpha.add(g), (a as u64 + off) as _, *lda.add(g), (b as u64 + off) as _, *ldb.add(g), beta.add(g), (c as u64 + off) as _, *ldc.add(g), cnt)))
-    }
-    fn cublasDgemmGroupedBatched(h: cublasHandle_t, ta: *const c_int, tb: *const c_int, m: *const c_int, n: *const c_int, k: *const c_int, alpha: *const f64, a: *const *const f64, lda: *const c_int, b: *const *const f64, ldb: *const c_int, beta: *const f64, c: *const *mut f64, ldc: *const c_int, groups: c_int, sizes: *const c_int) {
-        grouped(h, groups, sizes, |g, cnt, off| ok(cublasDgemmBatched(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), alpha.add(g), (a as u64 + off) as _, *lda.add(g), (b as u64 + off) as _, *ldb.add(g), beta.add(g), (c as u64 + off) as _, *ldc.add(g), cnt)))
-    }
-    fn cublasGemmGroupedBatchedEx(h: cublasHandle_t, ta: *const c_int, tb: *const c_int, m: *const c_int, n: *const c_int, k: *const c_int, alpha: *const c_void, a: *const *const c_void, at: c_int, lda: *const c_int, b: *const *const c_void, bt: c_int, ldb: *const c_int, beta: *const c_void, c: *const *mut c_void, ct: c_int, ldc: *const c_int, groups: c_int, sizes: *const c_int, compute: c_int) {
-        let sb = ex_scalar_bytes(compute, ct);
-        grouped(h, groups, sizes, |g, cnt, off| ok(cublasGemmBatchedEx(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), (alpha as *const u8).add(g * sb) as _, (a as u64 + off) as _, at, *lda.add(g), (b as u64 + off) as _, bt, *ldb.add(g), (beta as *const u8).add(g * sb) as _, (c as u64 + off) as _, ct, *ldc.add(g), cnt, compute, -1)))
-    }
+    let (al, be) = (half_to_f32(scalar(h, alpha)?), half_to_f32(scalar(h, beta)?));
+    gemm_launch_p("gemm_f16_f16", ta, tb, m, n, k, al.to_le_bytes().to_vec(), a as u64, lda, 0, b as u64, ldb, 0, be.to_le_bytes().to_vec(), c as u64, ldc, 0, batch, Some([a as u64, b as u64, c as u64]))
+}
+
+pub(crate) unsafe fn sgemm_grouped_batched(h: cublasHandle_t, ta: *const cublasOperation_t, tb: *const cublasOperation_t, m: *const c_int, n: *const c_int, k: *const c_int, alpha: *const f32, a: *const *const f32, lda: *const c_int, b: *const *const f32, ldb: *const c_int, beta: *const f32, c: *const *mut f32, ldc: *const c_int, groups: c_int, sizes: *const c_int) -> R {
+    grouped(h, groups, sizes, |g, cnt, off| sgemm_batched(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), alpha.add(g), (a as u64 + off) as _, *lda.add(g), (b as u64 + off) as _, *ldb.add(g), beta.add(g), (c as u64 + off) as _, *ldc.add(g), cnt))
+}
+
+pub(crate) unsafe fn dgemm_grouped_batched(h: cublasHandle_t, ta: *const cublasOperation_t, tb: *const cublasOperation_t, m: *const c_int, n: *const c_int, k: *const c_int, alpha: *const f64, a: *const *const f64, lda: *const c_int, b: *const *const f64, ldb: *const c_int, beta: *const f64, c: *const *mut f64, ldc: *const c_int, groups: c_int, sizes: *const c_int) -> R {
+    grouped(h, groups, sizes, |g, cnt, off| dgemm_batched(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), alpha.add(g), (a as u64 + off) as _, *lda.add(g), (b as u64 + off) as _, *ldb.add(g), beta.add(g), (c as u64 + off) as _, *ldc.add(g), cnt))
+}
+
+pub(crate) unsafe fn gemm_grouped_batched_ex(h: cublasHandle_t, ta: *const cublasOperation_t, tb: *const cublasOperation_t, m: *const c_int, n: *const c_int, k: *const c_int, alpha: *const c_void, a: *const *const c_void, at: cudaDataType_t, lda: *const c_int, b: *const *const c_void, bt: cudaDataType_t, ldb: *const c_int, beta: *const c_void, c: *const *mut c_void, ct: cudaDataType_t, ldc: *const c_int, groups: c_int, sizes: *const c_int, compute: cublasComputeType_t) -> R {
+    let sb = ex_scalar_bytes(compute.0 as c_int, ct.0 as c_int);
+    grouped(h, groups, sizes, |g, cnt, off| gemm_batched_ex(h, *ta.add(g), *tb.add(g), *m.add(g), *n.add(g), *k.add(g), (alpha as *const u8).add(g * sb) as _, (a as u64 + off) as _, at, *lda.add(g), (b as u64 + off) as _, bt, *ldb.add(g), (beta as *const u8).add(g * sb) as _, (c as u64 + off) as _, ct, *ldc.add(g), cnt, compute, cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT))
 }
 
 // ------------------------------------------------------------------------------------------------- tpttr / trttp
@@ -3756,16 +3964,16 @@ entry! {
 /// bytes (`es` per element) on the host, in the memory the GPU shares, after the queued work (the entry's sync).
 unsafe fn packed_copy(uplo: c_int, n: c_int, ap: u64, a: u64, lda: c_int, es: usize, to_full: bool) -> R {
     if !uplo_ok(uplo) || n < 0 || lda < n.max(1) {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     if n == 0 {
         return Ok(());
     }
     let (n, lda) = (n as usize, lda as usize);
-    let (pp, lp) = agx::host_pointer(ap).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
-    let (pa, la) = agx::host_pointer(a).ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+    let (pp, lp) = agx::host_pointer(ap).ok_or(cublasError_t::INVALID_VALUE)?;
+    let (pa, la) = agx::host_pointer(a).ok_or(cublasError_t::INVALID_VALUE)?;
     if (lp as usize) < n * (n + 1) / 2 * es || (la as usize) < ((n - 1) * lda + n) * es {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+        return Err(cublasError_t::INVALID_VALUE);
     }
     let mut k = 0usize;
     for j in 0..n {
@@ -3784,16 +3992,15 @@ unsafe fn packed_copy(uplo: c_int, n: c_int, ap: u64, a: u64, lda: c_int, es: us
     Ok(())
 }
 
-entry! {
-    fn cublasStpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const f32, a: *mut f32, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 4, true) }
-    fn cublasDtpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const f64, a: *mut f64, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, true) }
-    fn cublasCtpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const Cx<f32>, a: *mut Cx<f32>, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, true) }
-    fn cublasZtpttr(h: cublasHandle_t, uplo: c_int, n: c_int, ap: *const Cx<f64>, a: *mut Cx<f64>, lda: c_int) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 16, true) }
-    fn cublasStrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const f32, lda: c_int, ap: *mut f32) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 4, false) }
-    fn cublasDtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const f64, lda: c_int, ap: *mut f64) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, false) }
-    fn cublasCtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const Cx<f32>, lda: c_int, ap: *mut Cx<f32>) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, false) }
-    fn cublasZtrttp(h: cublasHandle_t, uplo: c_int, n: c_int, a: *const Cx<f64>, lda: c_int, ap: *mut Cx<f64>) { let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 16, false) }
-}
+pub(crate) unsafe fn stpttr(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, ap: *const f32, a: *mut f32, lda: c_int) -> R { let uplo = uplo.0 as c_int; let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 4, true) }
+pub(crate) unsafe fn dtpttr(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, ap: *const f64, a: *mut f64, lda: c_int) -> R { let uplo = uplo.0 as c_int; let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, true) }
+pub(crate) unsafe fn ctpttr(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, ap: *const cuComplex, a: *mut cuComplex, lda: c_int) -> R { let uplo = uplo.0 as c_int; let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, true) }
+pub(crate) unsafe fn ztpttr(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, ap: *const cuDoubleComplex, a: *mut cuDoubleComplex, lda: c_int) -> R { let uplo = uplo.0 as c_int; let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 16, true) }
+pub(crate) unsafe fn strttp(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, a: *const f32, lda: c_int, ap: *mut f32) -> R { let uplo = uplo.0 as c_int; let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 4, false) }
+pub(crate) unsafe fn dtrttp(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, a: *const f64, lda: c_int, ap: *mut f64) -> R { let uplo = uplo.0 as c_int; let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, false) }
+pub(crate) unsafe fn ctrttp(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, a: *const cuComplex, lda: c_int, ap: *mut cuComplex) -> R { let uplo = uplo.0 as c_int; let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 8, false) }
+pub(crate) unsafe fn ztrttp(h: cublasHandle_t, uplo: cublasFillMode_t, n: c_int, a: *const cuDoubleComplex, lda: c_int, ap: *mut cuDoubleComplex) -> R { let uplo = uplo.0 as c_int; let _ = h; packed_copy(uplo, n, ap as u64, a as u64, lda, 16, false) }
 
 mod more;
 mod xt;
+use more::*;

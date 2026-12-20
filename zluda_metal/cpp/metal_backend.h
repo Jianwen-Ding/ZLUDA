@@ -13,12 +13,12 @@ typedef struct ZmtlDeviceInfo
     uint64_t total_memory;
     uint64_t max_threads_per_threadgroup;
     uint64_t max_threadgroup_memory;
-    uint64_t simd_width;
     int unified_memory;
 } ZmtlDeviceInfo;
 
 // All functions return 0 on success. On failure `*error` (when non-null) gets
-// a malloc'ed message to release with zmtl_free_string.
+// a malloc'ed message to release with zmtl_free_string. The other output pointers
+// must be valid, and `info` zeroed.
 int zmtl_init(ZmtlDeviceInfo *info, char **error);
 void zmtl_free_string(char *s);
 

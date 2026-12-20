@@ -1,8 +1,8 @@
 //! Source-level normalisation run before lexing (PTX ISA 9.3 / 9.4 syntax the grammar does not cover):
 //!
 //! * constant expressions (4.5.4 - 4.5.6) in operands, address offsets, initializers and array sizes are evaluated
-//!   with C precedence and 64-bit .s64 / .u64 / .f64 arithmetic and replaced by their value; binary literals become
-//!   decimal; a mask initializer on constants `0xff00(expr)` (5.4.4) is evaluated;
+//!   with C precedence and 64-bit .s64 / .u64 / .f64 arithmetic and replaced by their value (binary literals
+//!   included; a lone one is the lexer's); a mask initializer on constants `0xff00(expr)` (5.4.4) is evaluated;
 //! * `generic(var)` initializers (5.4.4) become `var` (the generic address of a .global variable is its address);
 //! * directives without effect on execution are dropped: `.pragma` (any position, string lists), `.attribute(...)`,
 //!   `.loc_intermediate`, `.nv_intermediate_source_section { ... }`, `.section NAME { ... }` debug sections, `.alias`,
@@ -54,7 +54,6 @@ fn needs_work(text: &str) -> bool {
         || text.contains("compute_")
         || text.contains(".minperctamemory")
         || text.contains(".address_size 32")
-        || text.contains("0b")
         || text.contains("red.")
         || text.contains("sm_1")
         || text.contains('[')
@@ -877,17 +876,7 @@ fn fold_expressions(t: &str) -> String {
                 out.push_str(&text);
                 emit_raw(&mut out, last + 1, e);
             }
-            None => {
-                // binary literals at least
-                for k in s..e {
-                    match &items[k] {
-                        Item::Num(x) if x.starts_with("0b") || x.starts_with("0B") => {
-                            out.push_str(&parse_num(x).map(render).unwrap_or_else(|| x.to_string()))
-                        }
-                        _ => emit_raw(&mut out, k, k + 1),
-                    }
-                }
-            }
+            None => emit_raw(&mut out, s, e),
         }
         prev_sig = run.last().copied().or(prev_sig);
         i = e;
@@ -981,7 +970,6 @@ fn fold_run(items: &[Item], run: &[usize], prev: Option<&Item>, stmt: Option<&st
     let nums = toks.iter().filter(|t| matches!(t, Tok::Num(_))).count();
     let ops = toks.iter().filter(|t| matches!(t, Tok::Op(_) | Tok::Cast(_))).count();
     let has_warp = run[a..b].iter().any(|&k| matches!(items[k], Item::Word(_)));
-    let has_bin = run[a..b].iter().any(|&k| matches!(&items[k], Item::Num(x) if x.starts_with("0b") || x.starts_with("0B")));
     if nums == 0 {
         return None;
     }
@@ -996,7 +984,7 @@ fn fold_run(items: &[Item], run: &[usize], prev: Option<&Item>, stmt: Option<&st
     let has_mask = toks.windows(2).any(|w| matches!(w, [Tok::Num(Val::I(..)), Tok::LParen]));
     let simple = ops == 0 || (ops == 1 && toks.len() == 2 && matches!(toks[0], Tok::Op("-") | Tok::Op("+")));
     let parens_only = toks.iter().all(|t| matches!(t, Tok::Num(_) | Tok::LParen | Tok::RParen));
-    if (simple || parens_only) && !has_warp && !has_bin && !has_mask {
+    if (simple || parens_only) && !has_warp && !has_mask {
         if !(simple && ops == 1 && !binary_lead) {
             return None;
         }
@@ -1090,7 +1078,8 @@ mod tests {
         assert_eq!(f("$L1: bra $L1;"), "$L1: bra $L1;");
         assert_eq!(f("call (%r2), f, (1 + 2);"), "call (%r2), f, (3);");
         assert_eq!(f(".global .u32 g[2 * 2] = { 1 + 1, WARP_SZ / 4 };"), ".global .u32 g[4] = { 2, 8 };");
-        assert_eq!(f("mov.u32 %r3, 0b1111;"), "mov.u32 %r3, 15;");
+        assert_eq!(f("mov.u32 %r3, 0b1111;"), "mov.u32 %r3, 0b1111;");
+        assert_eq!(f("mov.u32 %r3, 0b1111 + 1;"), "mov.u32 %r3, 16;");
     }
 }
 

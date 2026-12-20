@@ -721,7 +721,9 @@ factors' fill: reorder first with the reorderings above and `Xcsrperm`, as with 
 
 Exported from this library for a `libnvidia-ml.so.1` link, written from the documented NVML API: init / shutdown, device count and handles (by index, UUID, PCI bus id), name, UUID,
 memory (total and in use, as `cuMemGetInfo` counts it), compute capability, clocks, PCI info, process lists
-(empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`. `tests/nvml/test_nvml.py`.
+(empty); temperature, power, fans and utilization answer `NVML_ERROR_NOT_SUPPORTED`. Every NVML entry point
+is declared by `cuda_macros::nvml_function_declarations!` (`cuda_types::nvml`'s types); the others answer
+`NVML_ERROR_NOT_SUPPORTED`. `tests/nvml/test_nvml.py`.
 
 ### cuDNN (`src/dnn.rs`)
 

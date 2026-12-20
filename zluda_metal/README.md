@@ -289,7 +289,9 @@ Twiddles are computed in f64 on the host, once per plan. `tests/fft/test_fft.py`
 (205 cases); `tests/fft/test_fft_api.py`, from the dreamy-clarke line, the plan API's argument and handle rules
 (a handle is made once: a second `cufftMakePlan*` answers `CUFFT_INVALID_PLAN`, and a `cufftSetAutoAllocation`
 or `cufftSetStream` made before the plan is kept). `tests/fft/test_fft_xt_more.py` checks the Xt descriptor API (round trips against numpy.fft) and the
-other Xt entry points' statuses.
+other Xt entry points' statuses. Every cuFFT entry point is declared by `cuda_macros::cufft_function_declarations!`
+(`cuda_types::cufft`'s types; `cufftGetVersion` / `cufftGetProperty` report its `CUFFT_VERSION`); the others
+(`cufftMakePlanGuru64`, `cufftXtMakePlanGuru64`, `cufftEnterCS`, `cufftLeaveCS`) answer `CUFFT_NOT_SUPPORTED`.
 
 * `cufftCreate Destroy Plan1d Plan2d Plan3d PlanMany MakePlan1d MakePlan2d MakePlan3d MakePlanMany MakePlanMany64
   Estimate* GetSize* SetWorkArea SetAutoAllocation SetStream GetVersion GetProperty`

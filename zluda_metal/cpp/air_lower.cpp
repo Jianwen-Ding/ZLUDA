@@ -176,6 +176,19 @@ static std::vector<CallInst *> callsTo(Function *f, Function *in = nullptr)
     return calls;
 }
 
+// Every call (direct or through a pointer cast) whose callee satisfies `pred`, collected before any is rewritten
+template <typename P>
+static std::vector<std::pair<CallInst *, Function *>> callsWhere(Module &m, P pred)
+{
+    std::vector<std::pair<CallInst *, Function *>> calls;
+    for (Function &f : m)
+        for (Instruction &i : instructions(f))
+            if (auto *ci = dyn_cast<CallInst>(&i))
+                if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()); callee && pred(ci, callee))
+                    calls.push_back({ci, callee});
+    return calls;
+}
+
 // Replace every call of the function `name` with the constant `v` (of the call's type)
 static void foldCalls(Module &m, StringRef name, uint64_t v)
 {
@@ -3607,16 +3620,11 @@ static Value *adaptValue(IRBuilder<> &b, Value *v, Type *to)
 
 static void adaptHelperCalls(Module &m)
 {
-    std::vector<CallInst *> calls;
-    for (Function &f : m)
-        for (Instruction &i : instructions(f))
-            if (auto *ci = dyn_cast<CallInst>(&i))
-                if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()))
-                    if (!callee->isDeclaration() && ci->getFunctionType() != callee->getFunctionType())
-                        calls.push_back(ci);
-    for (CallInst *ci : calls)
+    auto calls = callsWhere(m, [](CallInst *ci, Function *callee) {
+        return !callee->isDeclaration() && ci->getFunctionType() != callee->getFunctionType();
+    });
+    for (auto [ci, callee] : calls)
     {
-        auto *callee = cast<Function>(ci->getCalledOperand()->stripPointerCasts());
         FunctionType *ft = callee->getFunctionType();
         if (ft->getNumParams() != ci->arg_size())
             continue;
@@ -4293,14 +4301,10 @@ static void fastFPHelpers(Module &m)
     // calls, approximated below like the others
     if (Function *one = m.getFunction("__zluda_ptx_impl_fsincos_f32"))
     {
-        std::vector<CallInst *> pairs;
-        for (Function &f : m)
-            for (Instruction &i : instructions(f))
-                if (auto *ci = dyn_cast<CallInst>(&i))
-                    if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()))
-                        if (callee->getName() == "__zluda_ptx_impl_fsincos2_f32" && ci->arg_size() == 2)
-                            pairs.push_back(ci);
-        for (CallInst *ci : pairs)
+        auto pairs = callsWhere(m, [](CallInst *ci, Function *callee) {
+            return callee->getName() == "__zluda_ptx_impl_fsincos2_f32" && ci->arg_size() == 2;
+        });
+        for (auto [ci, _] : pairs)
         {
             IRBuilder<> b(ci);
             Value *a = ci->getArgOperand(0), *k = ci->getArgOperand(1);
@@ -4312,16 +4316,11 @@ static void fastFPHelpers(Module &m)
             ci->eraseFromParent();
         }
     }
-    std::vector<CallInst *> calls;
-    for (Function &f : m)
-        for (Instruction &i : instructions(f))
-            if (auto *ci = dyn_cast<CallInst>(&i))
-                if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()))
-                    if (callee->getName().starts_with("__zluda_ptx_impl_"))
-                        calls.push_back(ci);
-    for (CallInst *ci : calls)
+    auto calls = callsWhere(m, [](CallInst *, Function *callee) { return callee->getName().starts_with("__zluda_ptx_impl_"); });
+    for (auto &call : calls)
     {
-        StringRef n = cast<Function>(ci->getCalledOperand()->stripPointerCasts())->getName().drop_front(strlen("__zluda_ptx_impl_"));
+        CallInst *ci = call.first;
+        StringRef n = call.second->getName().drop_front(strlen("__zluda_ptx_impl_"));
         auto ctrlAt = [&](unsigned k) -> int64_t {
             auto *k_ = k < ci->arg_size() ? dyn_cast<ConstantInt>(ci->getArgOperand(k)) : nullptr;
             return k_ ? (int64_t)k_->getZExtValue() : -1;
@@ -5150,17 +5149,8 @@ static void eliminateRecursion(Module &m)
 // then returns (agx-codegen-prepare: an unreachable after llvm.trap returns), as on the formal model's fault.
 static void faultReporting(Module &m)
 {
-    std::vector<CallInst *> traps, asserts;
-    for (Function &f : m)
-        for (Instruction &i : instructions(f))
-            if (auto *ci = dyn_cast<CallInst>(&i))
-                if (auto *callee = dyn_cast<Function>(ci->getCalledOperand()->stripPointerCasts()))
-                {
-                    if (callee->getIntrinsicID() == Intrinsic::trap)
-                        traps.push_back(ci);
-                    else if (callee->getName() == "__zluda_ptx_impl___assertfail")
-                        asserts.push_back(ci);
-                }
+    auto traps = callsWhere(m, [](CallInst *, Function *callee) { return callee->getIntrinsicID() == Intrinsic::trap; });
+    auto asserts = callsWhere(m, [](CallInst *, Function *callee) { return callee->getName() == "__zluda_ptx_impl___assertfail"; });
     if (traps.empty() && asserts.empty())
         return;
     LLVMContext &c = m.getContext();
@@ -5177,12 +5167,12 @@ static void faultReporting(Module &m)
             return b.CreatePtrToInt(v, i64);
         return b.CreateZExtOrTrunc(v, i64);
     };
-    for (CallInst *ci : traps)
+    for (auto [ci, _] : traps)
     {
         IRBuilder<> b(ci);
         flag(b, 1);
     }
-    for (CallInst *ci : asserts)
+    for (auto [ci, _] : asserts)
     {
         IRBuilder<> b(ci);
         // the first assert's arguments: the flag word's previous value tells whether another was first

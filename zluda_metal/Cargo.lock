@@ -1634,6 +1634,7 @@ dependencies = [
  "cuda_macros",
  "cuda_types",
  "llvm_zluda",
+ "object",
  "ptx",
  "ptx_parser",
  "serde_json",

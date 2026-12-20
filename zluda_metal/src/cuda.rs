@@ -917,18 +917,12 @@ pub(crate) unsafe fn run_kernel(l: &KernelLaunch) -> CUresult {
     } else {
         0
     };
-    // a kernel with .reqnctapercluster runs a cluster of C CTAs as one threadgroup: the grid divided by the cluster
-    // dims, the threadgroup's z (and its dynamic shared memory) multiplied by C (the AGX backend does it itself)
-    let (grid, block, dynamic_shared) = match f.info.cluster {
-        cd if cd.iter().product::<u32>() > 1 && f.kernel.agx().is_none() => {
-            if (0..3).any(|d| l.grid[d] % cd[d] != 0) {
-                return Err(report(format!("grid {:?} is not a multiple of the cluster dims {:?}", l.grid, cd),
-                              CUerror::INVALID_VALUE));
-            }
-            let n: u32 = cd.iter().product();
-            ([0, 1, 2].map(|d| l.grid[d] / cd[d]), [l.block[0], l.block[1], l.block[2] * n], dynamic_shared * n)
-        }
-        _ => (l.grid, l.block, dynamic_shared),
+    // a cluster of a .reqnctapercluster kernel is one threadgroup (the AGX backend folds the launch itself)
+    let (grid, block, dynamic_shared) = if f.kernel.agx().is_none() {
+        crate::compile::fold_cluster(l.grid, l.block, dynamic_shared, f.info.cluster)
+            .map_err(|e| report(e, CUerror::INVALID_VALUE))?
+    } else {
+        (l.grid, l.block, dynamic_shared)
     };
     let token = match crate::device_rt::before_launch(&f.devrt) {
         Ok(t) => t,

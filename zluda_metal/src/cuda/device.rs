@@ -163,7 +163,7 @@ pub(crate) unsafe fn get_attribute(value: &mut c_int, attrib: CUdevice_attribute
         7 => MAX_GRID[2] as c_int,                        // MAX_GRID_DIM_Z
         8 => SHARED_PER_BLOCK as c_int,                   // MAX_SHARED_MEMORY_PER_BLOCK
         9 => 65536,                                       // TOTAL_CONSTANT_MEMORY
-        10 => g.device.simd_width as c_int,               // WARP_SIZE
+        10 => 32,                                         // WARP_SIZE
         11 => i32::MAX,                                   // MAX_PITCH
         12 => REGISTERS_PER_SM as c_int,                  // MAX_REGISTERS_PER_BLOCK
         13 => CLOCK_KHZ,                                  // CLOCK_RATE (kHz)

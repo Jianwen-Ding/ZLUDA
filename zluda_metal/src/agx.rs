@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use agx_sim::func::{self, Dispatch, Memory};
+use object::read::elf::ElfFile64;
+use object::{LittleEndian, Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget};
 
 /// First device address handed out: below 4 GiB, so that the 32-bit pointers of
 /// `.address_size 32` modules (zero-extended) reach the buffers too.
@@ -67,25 +69,30 @@ fn heap() -> &'static Mutex<Heap> {
 impl Heap {
     /// the first block overlapping [base, base + len)
     fn overlap(&self, base: u64, len: u64) -> Option<(u64, u64)> {
-        if let Some((b, v)) = self.allocs.range(..=base).next_back() {
-            if base < b + v.len() as u64 {
-                return Some((*b, v.len() as u64));
-            }
-        }
-        self.allocs.range(base..base.saturating_add(len)).next().map(|(b, v)| (*b, v.len() as u64))
+        self.containing(base)
+            .or_else(|| self.allocs.range(base..base.saturating_add(len)).next().map(|(b, v)| (*b, v.len() as u64)))
+    }
+    fn containing(&self, addr: u64) -> Option<(u64, u64)> {
+        crate::backend::containing(&self.allocs, addr, |v| v.len() as u64)
     }
 }
 
 pub fn alloc(size: u64) -> Result<u64, String> {
+    alloc_bytes(vec![0u8; size.max(1) as usize])
+}
+
+/// A device allocation holding `bytes` (not empty)
+fn alloc_bytes(bytes: Vec<u8>) -> Result<u64, String> {
+    let size = bytes.len() as u64;
     let mut h = heap().lock().unwrap();
     let mut base = h.next;
     // skip host memory registered in the heap's range
-    while let Some((b, n)) = h.overlap(base, size.max(1) + ALIGN) {
+    while let Some((b, n)) = h.overlap(base, size + ALIGN) {
         base = (b + n + ALIGN + 0xFFF) & !0xFFF;
     }
     // keep a gap between allocations so overruns fault instead of corrupting a neighbour
-    h.next = (base + size.max(1) + ALIGN + 0xFFF) & !0xFFF;
-    h.allocs.insert(base, Block::Owned(vec![0u8; size.max(1) as usize]));
+    h.next = (base + size + ALIGN + 0xFFF) & !0xFFF;
+    h.allocs.insert(base, Block::Owned(bytes));
     Ok(base)
 }
 
@@ -120,22 +127,16 @@ pub fn unregister_host(addr: u64) -> bool {
 }
 
 pub fn range(addr: u64) -> Option<(u64, u64)> {
-    let h = heap().lock().unwrap();
-    let (b, v) = h.allocs.range(..=addr).next_back()?;
-    (addr < b + v.len() as u64).then_some((*b, v.len() as u64))
+    heap().lock().unwrap().containing(addr)
 }
 
 /// Host view of device memory. The vectors are never reallocated while they
 /// live, so the pointer stays valid until `free`.
 pub fn host_pointer(addr: u64) -> Option<(*mut u8, u64)> {
     let mut h = heap().lock().unwrap();
-    let (b, v) = h.allocs.range_mut(..=addr).next_back()?;
-    let off = addr - *b;
-    if off >= v.len() as u64 {
-        return None;
-    }
-    let n = v.len() as u64;
-    Some((unsafe { v.bytes_mut().as_mut_ptr().add(off as usize) }, n - off))
+    let (b, n) = h.containing(addr)?;
+    let p = h.allocs.get_mut(&b)?.bytes_mut().as_mut_ptr();
+    Some((unsafe { p.add((addr - b) as usize) }, b + n - addr))
 }
 
 /// The simulated GPU's clock: the predicted time of every kernel timed so far (ns). Kernels are timed when
@@ -149,8 +150,13 @@ pub fn sim_clock_ns() -> f64 {
 pub fn want_timing() {
     TIMING_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+/// ZLUDA_AGX_STATS: the file that gets one JSON line per launch
+fn stats_path() -> Option<&'static std::ffi::OsStr> {
+    static P: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+    P.get_or_init(|| std::env::var_os("ZLUDA_AGX_STATS")).as_deref()
+}
 fn timing_enabled() -> bool {
-    std::env::var_os("ZLUDA_AGX_STATS").is_some() || TIMING_WANTED.load(std::sync::atomic::Ordering::Relaxed)
+    stats_path().is_some() || TIMING_WANTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Occupancy of a launch of `k` (the simulator's dispatch model, M2 Max): (resident workgroups per core, workgroups
@@ -174,91 +180,6 @@ pub fn device_lock() -> std::sync::MutexGuard<'static, ()> {
 pub const CORES: u32 = 38;
 
 // ---------------------------------------------------------------------------
-// ELF reading (64-bit little-endian, what llvm-air2agx writes)
-// ---------------------------------------------------------------------------
-struct Elf<'a> {
-    d: &'a [u8],
-    sections: Vec<(String, u32, u64, u64, u32, u64)>, // name, type, offset, size, link, entsize
-}
-
-fn rd<const N: usize>(d: &[u8], at: usize) -> Result<[u8; N], String> {
-    d.get(at..at + N)
-        .map(|s| s.try_into().unwrap())
-        .ok_or_else(|| "truncated AGX object".to_string())
-}
-fn u16le(d: &[u8], at: usize) -> Result<u16, String> {
-    Ok(u16::from_le_bytes(rd(d, at)?))
-}
-fn u32le(d: &[u8], at: usize) -> Result<u32, String> {
-    Ok(u32::from_le_bytes(rd(d, at)?))
-}
-fn u64le(d: &[u8], at: usize) -> Result<u64, String> {
-    Ok(u64::from_le_bytes(rd(d, at)?))
-}
-
-impl<'a> Elf<'a> {
-    fn parse(d: &'a [u8]) -> Result<Self, String> {
-        if d.len() < 64 || &d[0..4] != b"\x7fELF" || d[4] != 2 || d[5] != 1 {
-            return Err("llvm-air2agx did not write a 64-bit little-endian ELF object".into());
-        }
-        let shoff = u64le(d, 0x28)? as usize;
-        let shentsize = u16le(d, 0x3A)? as usize;
-        let shnum = u16le(d, 0x3C)? as usize;
-        let shstrndx = u16le(d, 0x3E)? as usize;
-        let mut raw = vec![];
-        for i in 0..shnum {
-            let s = shoff + i * shentsize;
-            raw.push((
-                u32le(d, s)?,
-                u32le(d, s + 4)?,
-                u64le(d, s + 0x18)?,
-                u64le(d, s + 0x20)?,
-                u32le(d, s + 0x28)?,
-                u64le(d, s + 0x38)?,
-            ));
-        }
-        let stro = raw.get(shstrndx).ok_or("bad ELF string table")?.2 as usize;
-        let mut sections = vec![];
-        for (name, ty, off, size, link, ent) in raw {
-            sections.push((cstr(d, stro + name as usize), ty, off, size, link, ent));
-        }
-        Ok(Elf { d, sections })
-    }
-    fn section(&self, name: &str) -> Option<&'a [u8]> {
-        self.sections
-            .iter()
-            .find(|s| s.0 == name)
-            .and_then(|s| self.d.get(s.2 as usize..(s.2 + s.3) as usize))
-    }
-    fn index(&self, name: &str) -> Option<usize> {
-        self.sections.iter().position(|s| s.0 == name)
-    }
-    /// (name, value, size, section index)
-    fn symbols(&self) -> Result<Vec<(String, u64, u64, u16)>, String> {
-        let Some(st) = self.sections.iter().find(|s| s.1 == 2) else {
-            return Ok(vec![]);
-        };
-        let stro = self.sections[st.4 as usize].2 as usize;
-        let mut out = vec![];
-        for i in 0..(st.3 / 24) as usize {
-            let e = st.2 as usize + i * 24;
-            out.push((
-                cstr(self.d, stro + u32le(self.d, e)? as usize),
-                u64le(self.d, e + 8)?,
-                u64le(self.d, e + 16)?,
-                u16le(self.d, e + 6)?,
-            ));
-        }
-        Ok(out)
-    }
-}
-
-fn cstr(d: &[u8], at: usize) -> String {
-    let end = d[at.min(d.len())..].iter().position(|&b| b == 0).unwrap_or(0);
-    String::from_utf8_lossy(&d[at.min(d.len())..at.min(d.len()) + end]).into_owned()
-}
-
-// ---------------------------------------------------------------------------
 // .agx.kernels
 // ---------------------------------------------------------------------------
 #[derive(Clone, Debug, Default)]
@@ -279,6 +200,12 @@ pub struct Record {
     pub launch_values: Vec<(u32, u32, u32)>,
     pub percta: Option<(u32, u32)>,
     pub address32_half: Option<u32>,
+}
+
+fn u32le(d: &[u8], at: usize) -> Result<u32, String> {
+    d.get(at..at + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| "truncated AGX object".to_string())
 }
 
 fn parse_records(d: &[u8]) -> Result<Vec<Record>, String> {
@@ -458,15 +385,14 @@ fn cache_key() -> Option<String> {
     ))
 }
 
-/// The cache entry directory for a metallib and key (ZLUDA_AGX_CACHE, off when unset). An entry holds the
-/// metallib and the key themselves, compared in full on a hit, so a hash collision cannot give wrong objects.
-fn cache_entry(metallib: &[u8], key: &str) -> Option<std::path::PathBuf> {
+/// The cache entry directory for a metallib and key under `root`. An entry holds the metallib and the key
+/// themselves, compared in full on a hit, so a hash collision cannot give wrong objects.
+fn cache_entry(root: &std::path::Path, metallib: &[u8], key: &str) -> std::path::PathBuf {
     use std::hash::{Hash, Hasher};
-    let root = std::env::var_os("ZLUDA_AGX_CACHE")?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     metallib.hash(&mut h);
     key.hash(&mut h);
-    Some(std::path::PathBuf::from(root).join(format!("{:016x}-{}", h.finish(), metallib.len())))
+    root.join(format!("{:016x}-{}", h.finish(), metallib.len()))
 }
 
 fn cache_load(entry: &std::path::Path, metallib: &[u8], key: &str) -> Option<Vec<Vec<u8>>> {
@@ -500,9 +426,10 @@ fn cache_store(entry: &std::path::Path, metallib: &[u8], key: &str, objs: &[Vec<
 /// Compiles a metallib with llvm-air2agx; returns one ELF object per AIR module. With ZLUDA_AGX_CACHE set to a
 /// directory, the objects of a metallib compiled before with the same CPU, flags and compiler binary are reused.
 pub fn compile_metallib(metallib: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    let cached = std::env::var_os("ZLUDA_AGX_CACHE")
-        .and_then(|_| cache_key())
-        .and_then(|k| cache_entry(metallib, &k).map(|e| (e, k)));
+    let cached = std::env::var_os("ZLUDA_AGX_CACHE").and_then(|root| {
+        let k = cache_key()?;
+        Some((cache_entry(root.as_ref(), metallib, &k), k))
+    });
     if let Some((e, k)) = &cached {
         if let Some(objs) = cache_load(e, metallib, k) {
             return Ok(objs);
@@ -578,33 +505,34 @@ impl Library {
 
     /// One AGX object: its kernels see its own global data buffer.
     pub fn from_object(obj: &[u8]) -> Result<Self, String> {
-        let elf = Elf::parse(obj)?;
-        let text = elf.section(".text").unwrap_or(&[]);
-        let text_idx = elf.index(".text").unwrap_or(usize::MAX) as u16;
-        let recs = parse_records(elf.section(".agx.kernels").ok_or("no .agx.kernels section")?)?;
-        let syms = elf.symbols()?;
+        let elf = ElfFile64::<LittleEndian>::parse(obj)
+            .map_err(|e| format!("llvm-air2agx did not write a 64-bit little-endian ELF object: {e}"))?;
+        fn bytes<'a>(s: &object::read::elf::ElfSection64<'a, '_, LittleEndian>) -> Result<&'a [u8], String> {
+            s.data().map_err(|e| e.to_string())
+        }
+        let text_sec = elf.section_by_name(".text");
+        let text = text_sec.as_ref().map(bytes).transpose()?.unwrap_or(&[]);
+        let text_idx = text_sec.map(|s| s.index());
+        let recs = parse_records(bytes(&elf.section_by_name(".agx.kernels").ok_or("no .agx.kernels section")?)?)?;
         // global data buffer, relocated in place
         let mut globals = None;
-        if let Some(g) = elf.section(".agx.globals") {
-            let mut data = g.to_vec();
+        if let Some(g) = elf.section_by_name(".agx.globals") {
+            let mut data = bytes(&g)?.to_vec();
             let va = alloc(data.len().max(16) as u64)?;
-            let gidx = elf.index(".agx.globals").unwrap();
-            for s in elf.sections.iter().filter(|s| s.1 == 4 && s.0 == ".rela.agx.globals") {
-                for r in 0..(s.3 / 24) as usize {
-                    let e = s.2 as usize + r * 24;
-                    let off = u64le(obj, e)? as usize;
-                    let info = u64le(obj, e + 8)?;
-                    let addend = u64le(obj, e + 16)? as i64;
-                    let sym = &syms[(info >> 32) as usize];
-                    if sym.3 as usize != gidx {
-                        return Err(format!("relocation against {} outside .agx.globals", sym.0));
-                    }
-                    let v = (va + sym.1).wrapping_add(addend as u64);
-                    match info & 0xFFFF_FFFF {
-                        1 => data[off..off + 8].copy_from_slice(&v.to_le_bytes()),
-                        2 => data[off..off + 4].copy_from_slice(&(v as u32).to_le_bytes()),
-                        t => return Err(format!("unknown AGX relocation type {t}")),
-                    }
+            for (off, r) in g.relocations() {
+                let RelocationTarget::Symbol(si) = r.target() else {
+                    return Err("AGX relocation without a symbol".into());
+                };
+                let sym = elf.symbol_by_index(si).map_err(|e| e.to_string())?;
+                if sym.section_index() != Some(g.index()) {
+                    return Err(format!("relocation against {} outside .agx.globals", sym.name().unwrap_or("?")));
+                }
+                let v = (va + sym.address()).wrapping_add(r.addend() as u64);
+                let off = off as usize;
+                match r.flags() {
+                    RelocationFlags::Elf { r_type: 1 } => data[off..off + 8].copy_from_slice(&v.to_le_bytes()),
+                    RelocationFlags::Elf { r_type: 2 } => data[off..off + 4].copy_from_slice(&(v as u32).to_le_bytes()),
+                    t => return Err(format!("unknown AGX relocation {t:?}")),
                 }
             }
             let (p, _) = host_pointer(va).unwrap();
@@ -614,14 +542,15 @@ impl Library {
         let mut records = HashMap::new();
         let text = Arc::new(text.to_vec());
         for r in recs {
-            let start = syms
-                .iter()
-                .find(|s| s.0 == r.name && s.3 == text_idx)
-                .ok_or_else(|| format!("kernel {} has no symbol", r.name))?;
-            if start.1 as usize > text.len() {
+            let start = elf
+                .symbols()
+                .find(|s| s.name() == Ok(r.name.as_str()) && s.section_index() == text_idx && text_idx.is_some())
+                .ok_or_else(|| format!("kernel {} has no symbol", r.name))?
+                .address() as usize;
+            if start > text.len() {
                 return Err("kernel outside .text".into());
             }
-            records.insert(r.name.clone(), (r, text.clone(), start.1 as usize, globals.map(|g: (u64, usize)| g.0)));
+            records.insert(r.name.clone(), (r, text.clone(), start, globals.map(|g: (u64, usize)| g.0)));
         }
         Ok(Library { records, globals: globals.map(|g| vec![g.0]).unwrap_or_default() })
     }
@@ -670,19 +599,10 @@ impl Uniforms {
     }
 }
 
-pub struct Stats {
-    pub instructions: u64,
-}
-
-pub fn last_stats() -> &'static Mutex<Vec<(String, u64)>> {
-    static S: OnceLock<Mutex<Vec<(String, u64)>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(vec![]))
-}
+/// The instructions the functional model has run, over every launch (the device runtime's clocks follow it)
+pub static INSTRUCTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Kernel {
-    pub fn max_threads(&self) -> u64 {
-        1024
-    }
     pub fn static_shared(&self) -> u64 {
         self.record.tg_bytes as u64
     }
@@ -720,22 +640,16 @@ impl Kernel {
         // thread-block clusters (extension 1, agx-cluster-dims): a cluster of C CTAs is one threadgroup, the grid
         // divided by the cluster dims and the threadgroup's z multiplied by C
         let (grid, block, dynamic_shared) = match r.cluster {
-            Some(cd) if cd.iter().product::<u32>() > 1 => {
-                if (0..3).any(|d| cd[d] == 0 || grid[d] % cd[d] != 0) {
-                    return Err(format!("grid {:?} is not a multiple of the cluster dims {:?}", grid, cd));
-                }
-                let n: u32 = cd.iter().product();
-                ([0, 1, 2].map(|d| grid[d] / cd[d]), [block[0], block[1], block[2] * n], dynamic_shared * n)
-            }
-            _ => (grid, block, dynamic_shared),
+            Some(cd) => crate::compile::fold_cluster(grid, block, dynamic_shared, cd)?,
+            None => (grid, block, dynamic_shared),
         };
         let mut u = Uniforms(BTreeMap::new());
         let mut temps = vec![];
         // a device copy of `bytes`, freed after the launch
         let mut device_copy = |bytes: &[u8]| -> Result<u64, String> {
-            let va = alloc(bytes.len().max(16) as u64)?;
-            let (p, _) = host_pointer(va).unwrap();
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+            let mut v = bytes.to_vec();
+            v.resize(v.len().max(16), 0);
+            let va = alloc_bytes(v)?;
             temps.push(va);
             Ok(va)
         };
@@ -855,13 +769,13 @@ impl Kernel {
         }
         // an error of the functional model is the kernel's own fault (src/cuda.rs: a sticky context error)
         let st = res.map_err(|e| format!("{DEVICE_FAULT}{e}"))?;
-        last_stats().lock().unwrap().push((r.name.clone(), st.instructions));
+        INSTRUCTIONS.fetch_add(st.instructions, std::sync::atomic::Ordering::Relaxed);
         if let Some(Ok((us, _, _))) = &timing {
             if us.is_finite() {
                 *SIM_CLOCK_NS.lock().unwrap() += us * 1000.0;
             }
         }
-        if let Some(path) = std::env::var_os("ZLUDA_AGX_STATS") {
+        if let Some(path) = stats_path() {
             use std::io::Write;
             let (time_us, cycles, lines, err) = match timing {
                 Some(Ok(t)) => (t.0, t.1, t.2, String::new()),

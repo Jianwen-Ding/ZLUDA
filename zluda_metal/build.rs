@@ -15,26 +15,33 @@ fn main() {
     println!("cargo:rerun-if-changed={impl_src}");
     println!("cargo:rerun-if-changed=../ptx/lib/metal_impl");
     let impl_bc = out.join("zluda_ptx_metal_impl.bc");
-    let status = Command::new(&clang)
-        .args([
-            "-std=c++17",
-            "--target=amdgcn-amd-amdhsa",
-            "-nogpulib",
-            "-O2",
-            "-ffreestanding",
-            "-fno-exceptions",
-            "-fno-rtti",
-            // PTX memory is untyped: no type-based alias metadata from the helpers' C++ types
-            "-fno-strict-aliasing",
-            "-emit-llvm",
-            "-c",
-            impl_src,
-            "-o",
-        ])
-        .arg(&impl_bc)
-        .status()
-        .expect("failed to run clang to build zluda_ptx_metal_impl.bc");
-    assert!(status.success(), "clang failed on {impl_src}");
+    let impl_args = [
+        "-std=c++17",
+        "--target=amdgcn-amd-amdhsa",
+        "-nogpulib",
+        "-O2",
+        "-ffreestanding",
+        "-fno-exceptions",
+        "-fno-rtti",
+        // PTX memory is untyped: no type-based alias metadata from the helpers' C++ types
+        "-fno-strict-aliasing",
+        "-emit-llvm",
+        "-c",
+        impl_src,
+        "-o",
+    ];
+    // (it takes minutes: the build script also reruns for the other C++ sources, so an unchanged library is reused)
+    let stamp = out.join("zluda_ptx_metal_impl.stamp");
+    let key = sources_key(&[impl_src, "../ptx/lib/metal_impl"], &[&clang, &impl_args.join(" ")]);
+    if !impl_bc.exists() || std::fs::read_to_string(&stamp).ok().as_deref() != Some(key.as_str()) {
+        let status = Command::new(&clang)
+            .args(impl_args)
+            .arg(&impl_bc)
+            .status()
+            .expect("failed to run clang to build zluda_ptx_metal_impl.bc");
+        assert!(status.success(), "clang failed on {impl_src}");
+        std::fs::write(&stamp, &key).unwrap();
+    }
 
     // 2. AIR lowering + metallib container (C++, LLVM)
     let cxxflags = Command::new(&llvm_config)
@@ -96,6 +103,25 @@ fn main() {
     for lib in ["blas", "fft", "sparse", "rand", "solver", "dnn"] {
         build_mlir_kernels(&out, lib);
     }
+}
+
+/// A key for the contents of these files (directories: their files, in name order) and settings
+fn sources_key(paths: &[&str], settings: &[&str]) -> String {
+    use std::hash::{Hash, Hasher};
+    fn add(p: &std::path::Path, h: &mut impl Hasher) {
+        if p.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(p).unwrap().map(|e| e.unwrap().path()).collect();
+            entries.sort();
+            entries.iter().for_each(|e| add(e, h));
+        } else {
+            p.hash(h);
+            std::fs::read(p).unwrap().hash(h);
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    paths.iter().for_each(|p| add(std::path::Path::new(p), &mut h));
+    settings.hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 /// a C++ build with LLVM's flags (our own -std, and exceptions)

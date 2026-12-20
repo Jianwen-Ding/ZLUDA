@@ -29,7 +29,7 @@ const HEAP_ARENA: u64 = 1280;
 /// devrt.inc: the FIFO's header
 const FIFO_HEADER: u64 = 16;
 /// the clock rate the device reports (cuDeviceGetAttribute CLOCK_RATE, kHz)
-const CLOCK_KHZ: u64 = 1_398_000;
+const CLOCK_KHZ: u64 = crate::cuda::CLOCK_KHZ as u64;
 /// the multiprocessors the device reports: a launch's instructions are spread over them for %clock64
 const SMS: u64 = crate::agx::CORES as u64;
 
@@ -105,9 +105,9 @@ fn now_ns() -> u64 {
 
 /// Before a launch: the previous launches' printf output, then the FIFO, heap and clock of the kernel's module.
 /// Returns the token [`after_launch`] takes; Err: the FIFO or heap could not be allocated.
-pub fn before_launch(b: &Bindings) -> Result<usize, String> {
+pub fn before_launch(b: &Bindings) -> Result<u64, String> {
     flush();
-    let token = crate::agx::last_stats().lock().unwrap().len();
+    let token = crate::agx::INSTRUCTIONS.load(std::sync::atomic::Ordering::Relaxed);
     with_state(|s| unsafe {
         s.grids += 1;
         if let Some(v) = b.printf {
@@ -142,8 +142,8 @@ pub fn before_launch(b: &Bindings) -> Result<usize, String> {
 
 /// After a launch: the clocks move on by the launch's instructions (the functional model's count, none on the Metal
 /// backend)
-pub fn after_launch(b: &Bindings, token: usize) {
-    let instructions: u64 = crate::agx::last_stats().lock().unwrap().get(token..).map_or(0, |v| v.iter().map(|x| x.1).sum());
+pub fn after_launch(b: &Bindings, token: u64) {
+    let instructions = crate::agx::INSTRUCTIONS.load(std::sync::atomic::Ordering::Relaxed) - token;
     with_state(|s| unsafe {
         if let Some(c) = b.clock {
             let end = read_u64(c);
@@ -327,23 +327,23 @@ fn format_record(fmt: &[u8], slot: &dyn Fn(usize) -> u64, string: &dyn Fn(usize,
             let n = buf.len();
             let bp = buf.as_mut_ptr() as *mut c_char;
             let f = cspec.as_ptr();
+            // the '*' widths and precisions, then the value
+            macro_rules! sprint {
+                ($x:expr) => {
+                    match nstar {
+                        0 => snprintf(bp, n, f, $x),
+                        1 => snprintf(bp, n, f, star[0], $x),
+                        _ => snprintf(bp, n, f, star[0], star[1], $x),
+                    }
+                };
+            }
             let r = unsafe {
-                match (kind, nstar) {
-                    ('s', 0) => snprintf(bp, n, f, if v == u64::MAX { std::ptr::null() } else { str_bytes.as_ptr() as *const c_char }),
-                    ('s', 1) => snprintf(bp, n, f, star[0], if v == u64::MAX { std::ptr::null() } else { str_bytes.as_ptr() as *const c_char }),
-                    ('s', _) => snprintf(bp, n, f, star[0], star[1], if v == u64::MAX { std::ptr::null() } else { str_bytes.as_ptr() as *const c_char }),
-                    ('p', 0) => snprintf(bp, n, f, v as usize as *const c_void),
-                    ('p', 1) => snprintf(bp, n, f, star[0], v as usize as *const c_void),
-                    ('p', _) => snprintf(bp, n, f, star[0], star[1], v as usize as *const c_void),
-                    ('f', 0) => snprintf(bp, n, f, f64::from_bits(v)),
-                    ('f', 1) => snprintf(bp, n, f, star[0], f64::from_bits(v)),
-                    ('f', _) => snprintf(bp, n, f, star[0], star[1], f64::from_bits(v)),
-                    ('l', 0) => snprintf(bp, n, f, v as i64),
-                    ('l', 1) => snprintf(bp, n, f, star[0], v as i64),
-                    ('l', _) => snprintf(bp, n, f, star[0], star[1], v as i64),
-                    (_, 0) => snprintf(bp, n, f, v as u32 as c_int),
-                    (_, 1) => snprintf(bp, n, f, star[0], v as u32 as c_int),
-                    (_, _) => snprintf(bp, n, f, star[0], star[1], v as u32 as c_int),
+                match kind {
+                    's' => sprint!(if v == u64::MAX { std::ptr::null() } else { str_bytes.as_ptr() as *const c_char }),
+                    'p' => sprint!(v as usize as *const c_void),
+                    'f' => sprint!(f64::from_bits(v)),
+                    'l' => sprint!(v as i64),
+                    _ => sprint!(v as u32 as c_int),
                 }
             };
             if r < 0 {

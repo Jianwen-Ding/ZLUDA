@@ -87,11 +87,11 @@ unsafe fn release(base: u64, a: &Alloc) {
             backend::free(base);
         }
         Kind::Registered => {
-            backend::unregister_host(base, a.dev);
+            backend::unregister_host(a.dev);
         }
         Kind::Pinned | Kind::Managed => {
             if a.dev != 0 {
-                backend::unregister_host(base, a.dev);
+                backend::unregister_host(a.dev);
             }
             std::alloc::dealloc(base as *mut u8, std::alloc::Layout::from_size_align(a.host_layout, 4096).unwrap());
         }
@@ -111,7 +111,7 @@ pub(crate) unsafe fn free_context(ctx: usize) {
             Kind::Device | Kind::Managed => release(b, &a),
             Kind::Pinned | Kind::Registered => {
                 if a.dev != 0 {
-                    backend::unregister_host(b, a.dev);
+                    backend::unregister_host(a.dev);
                 }
                 // the host memory stays valid; the driver forgets it
                 if a.kind == Kind::Pinned {

@@ -197,7 +197,7 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     let module = ptx::to_llvm_module(
         ast,
         ptx::Attributes {
-            clock_rate: 1_398_000,
+            clock_rate: crate::cuda::CLOCK_KHZ as u32,
         },
         |_| {},
     )
@@ -208,7 +208,7 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     let main_bc = module.llvm_ir.write_bitcode_to_memory();
     let attributes_bc = module.attributes_ir.write_bitcode_to_memory();
     lap("translate");
-    let writer = if opts.portable_air { None } else { air_writer()? };
+    let writer = if opts.portable_air { None } else { air_writer() };
     // the writer emulates doubles and directed roundings; the Linux test shim runs both natively (directed roundings
     // between switches of the host's rounding mode)
     let keep_f64 = !opts.emulate_f64
@@ -263,6 +263,13 @@ unsafe fn owned(p: *const std::os::raw::c_char) -> String {
     CStr::from_ptr(p).to_string_lossy().into_owned()
 }
 
+/// An error message of cpp/air_lower.cpp or cpp/metallib.cpp, freed
+unsafe fn take_error(p: *mut std::os::raw::c_char) -> String {
+    let msg = owned(p);
+    ffi::zluda_air_free_string(p);
+    msg
+}
+
 fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], opts: &Options, keep_f64: i32) -> Result<Lowered, String> {
     let impl_bc = impl_library();
     let input = ffi::ZludaAirInput {
@@ -279,17 +286,8 @@ fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], opts: &Options, keep_f64: 
         keep_f64,
         spill_shared: opts.spill_shared.map_or(u64::MAX, |n| n as u64),
     };
-    let mut output = ffi::ZludaAirOutput {
-        kernels: ptr::null_mut(),
-        kernel_count: 0,
-        globals: ptr::null_mut(),
-        global_count: 0,
-        globals_init: ptr::null_mut(),
-        globals_size: 0,
-        module_text: ptr::null_mut(),
-        relocs: ptr::null_mut(),
-        reloc_count: 0,
-    };
+    // (pointers and counts: all zero is empty)
+    let mut output: ffi::ZludaAirOutput = unsafe { std::mem::zeroed() };
     let mut error = ptr::null_mut();
     // one lowering at a time: cpp/air_lower.cpp keeps its options (keep_f64, fp modes, spilled shared memory, ...) in
     // file-level globals, which two modules compiled at once with different options would share
@@ -299,9 +297,7 @@ fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], opts: &Options, keep_f64: 
         unsafe { ffi::zluda_air_lower(&input, &mut output, &mut error) }
     };
     if result != 0 {
-        let msg = unsafe { owned(error) };
-        unsafe { ffi::zluda_air_free_string(error) };
-        return Err(msg);
+        return Err(unsafe { take_error(error) });
     }
     let mut kernels = Vec::new();
     for i in 0..output.kernel_count {
@@ -360,12 +356,12 @@ fn lower_to_air(main_bc: &[u8], attributes_bc: &[u8], opts: &Options, keep_f64: 
 /// ("0" or "" disables the step); on macOS it is needed (Metal rejects the bitcode otherwise) and defaults to
 /// `llc-air` on the PATH (as for the AIR service backend); elsewhere (the Linux shim reads our bitcode as is) it
 /// runs only when set.
-fn air_writer() -> Result<Option<std::path::PathBuf>, String> {
+fn air_writer() -> Option<std::path::PathBuf> {
     match std::env::var_os("ZLUDA_METAL_AIR_WRITER") {
-        Some(v) if v.is_empty() || v == "0" => Ok(None),
-        Some(v) => Ok(Some(v.into())),
-        None if cfg!(target_os = "macos") || crate::backend::use_remote() => Ok(Some("llc-air".into())),
-        None => Ok(None),
+        Some(v) if v.is_empty() || v == "0" => None,
+        Some(v) => Some(v.into()),
+        None if cfg!(target_os = "macos") || crate::backend::use_remote() => Some("llc-air".into()),
+        None => None,
     }
 }
 
@@ -374,7 +370,7 @@ fn air_writer() -> Result<Option<std::path::PathBuf>, String> {
 /// functions, which Metal's compiler does not finish compiling, and doubles, emulated in software) before
 /// serializing
 fn rewrite_for_metal(writer: &std::path::Path, kernels: &mut [Kernel]) -> Result<(), String> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::process::{Command, Stdio};
     let run = |air: &[u8]| -> Result<Vec<u8>, String> {
         let mut child = Command::new(writer)
@@ -385,26 +381,15 @@ fn rewrite_for_metal(writer: &std::path::Path, kernels: &mut [Kernel]) -> Result
             .spawn()
             .map_err(|e| format!("AIR writer {}: {e} (set ZLUDA_METAL_AIR_WRITER to the LLVM fork's llc)", writer.display()))?;
         let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let (out, err) = std::thread::scope(|sc| {
-            sc.spawn(move || {
-                let _ = stdin.write_all(air);
-            });
-            let e = sc.spawn(move || {
-                let mut e = String::new();
-                let _ = stderr.read_to_string(&mut e);
-                e
-            });
-            let mut o = Vec::new();
-            let _ = stdout.read_to_end(&mut o);
-            (o, e.join().unwrap_or_default())
-        });
-        let status = child.wait().map_err(|e| e.to_string())?;
-        if !status.success() || out.is_empty() {
-            return Err(format!("AIR writer failed: {}", err.trim()));
+        let output = std::thread::scope(|sc| {
+            sc.spawn(move || stdin.write_all(air));
+            child.wait_with_output()
+        })
+        .map_err(|e| e.to_string())?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err(format!("AIR writer failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
         }
-        Ok(out)
+        Ok(output.stdout)
     };
     let results: Vec<Result<Vec<u8>, String>> = std::thread::scope(|sc| {
         let hs: Vec<_> = kernels.iter().map(|k| sc.spawn(|| run(&k.air))).collect();
@@ -467,9 +452,7 @@ pub fn read_metallib(data: &[u8]) -> Result<Vec<MetallibFunction>, String> {
         )
     } != 0
     {
-        let msg = unsafe { owned(error) };
-        unsafe { ffi::zluda_air_free_string(error) };
-        return Err(msg);
+        return Err(unsafe { take_error(error) });
     }
     let result = (0..count)
         .map(|i| unsafe {
@@ -483,4 +466,19 @@ pub fn read_metallib(data: &[u8]) -> Result<Vec<MetallibFunction>, String> {
         .collect();
     unsafe { ffi::zluda_metallib_free_entries(entries, count) };
     Ok(result)
+}
+
+/// A launch of a kernel with clusters of `cd` CTAs (.reqnctapercluster) runs each cluster as one threadgroup: the
+/// grid divided by the cluster dims, the threadgroup's z (and its dynamic shared memory) multiplied by the cluster's
+/// size. Clusters of one CTA change nothing.
+pub fn fold_cluster(grid: [u32; 3], block: [u32; 3], dynamic_shared: u32, cd: [u32; 3]) -> Result<([u32; 3], [u32; 3], u32), String> {
+    let n: u32 = cd.iter().product();
+    if n <= 1 {
+        return Ok((grid, block, dynamic_shared));
+    }
+    // (n > 1: no dimension is 0)
+    if (0..3).any(|d| grid[d] % cd[d] != 0) {
+        return Err(format!("grid {grid:?} is not a multiple of the cluster dims {cd:?}"));
+    }
+    Ok(([0, 1, 2].map(|d| grid[d] / cd[d]), [block[0], block[1], block[2] * n], dynamic_shared * n))
 }

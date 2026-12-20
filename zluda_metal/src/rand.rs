@@ -100,10 +100,8 @@ fn launch(name: &str, threads: u64, args: &[Arg]) -> R {
         return Err(CURAND_STATUS_LAUNCH_FAILURE);
     }
     let grid = threads.div_ceil(BLOCK as u64).clamp(1, 1 << 16) as u32;
-    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [BLOCK, 1, 1], args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CURAND_STATUS_LAUNCH_FAILURE)),
-    }
+    crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [BLOCK, 1, 1], args, 0))
+        .map_err(|crate::cuda::CUerror(e)| fail(format!("{name}: launch failed ({e})"), CURAND_STATUS_LAUNCH_FAILURE))
 }
 
 fn u32v(v: u32) -> Arg<'static> {

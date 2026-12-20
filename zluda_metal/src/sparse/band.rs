@@ -130,10 +130,8 @@ unsafe fn solve<T: Band>(kl: i64, m: i64, cnt: i64, cs: i64, ce: i64, xs: i64, x
         let block = (m as u32).div_ceil(WARP) * WARP;
         let grid = cnt.clamp(1, 1 << 16) as u32;
         let name = format!("{p}pcr1");
-        return match crate::cuda::launch_result(kernel(&name)?.launch_args([grid, 1, 1], [block, 1, 1], &args, 0)) {
-            0 => Ok(()),
-            e => Err(fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED)),
-        };
+        return crate::cuda::launch_result(kernel(&name)?.launch_args([grid, 1, 1], [block, 1, 1], &args, 0))
+            .map_err(|crate::cuda::CUerror(e)| fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED));
     }
     let mut args = vec![i32v(m), i32v(cnt), i32v(cs), i32v(ce), i32v(xs), i32v(xe), i32v(pivot as i64)];
     args.extend(bands.iter().map(|&b| Arg::Addr(b)));
@@ -145,10 +143,8 @@ unsafe fn solve<T: Band>(kl: i64, m: i64, cnt: i64, cs: i64, ce: i64, xs: i64, x
 /// launches `name` with a thread per item (small workgroups: many systems spread over the cores)
 fn run(name: &str, args: &[Arg], threads: i64) -> R {
     let grid = (threads as u64).div_ceil(WARP as u64).clamp(1, 1 << 20) as u32;
-    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [WARP, 1, 1], args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED)),
-    }
+    crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [WARP, 1, 1], args, 0))
+        .map_err(|crate::cuda::CUerror(e)| fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED))
 }
 
 /// gtsv2's partitioned solve of one system of m rows and n right-hand sides: (rows per partition L, partitions P),

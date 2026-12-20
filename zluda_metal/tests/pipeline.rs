@@ -144,29 +144,29 @@ fn cuda_api_vadd() {
     let mut ptx = clang_ptx().into_bytes();
     ptx.push(0);
     unsafe {
-        assert_eq!(cuInit(0), CUDA_SUCCESS);
+        assert_eq!(cuInit(0), Ok(()));
         let mut ctx = std::ptr::null_mut();
-        assert_eq!(cuDevicePrimaryCtxRetain(&mut ctx, 0), CUDA_SUCCESS);
-        assert_eq!(cuCtxSetCurrent(ctx), CUDA_SUCCESS);
+        assert_eq!(cuDevicePrimaryCtxRetain(&mut ctx, 0), Ok(()));
+        assert_eq!(cuCtxSetCurrent(ctx), Ok(()));
         let mut module = std::ptr::null_mut();
         assert_eq!(
             cuModuleLoadData(&mut module, ptx.as_ptr().cast()),
-            CUDA_SUCCESS
+            Ok(())
         );
         let mut f = std::ptr::null_mut();
         assert_eq!(
             cuModuleGetFunction(&mut f, module, c"vadd".as_ptr()),
-            CUDA_SUCCESS
+            Ok(())
         );
         let n = 777usize;
         let a: Vec<f32> = (0..n).map(|i| i as f32).collect();
         let b: Vec<f32> = (0..n).map(|i| (i * i) as f32).collect();
         let (mut da, mut db, mut dc) = (0u64, 0u64, 0u64);
         for p in [&mut da, &mut db, &mut dc] {
-            assert_eq!(cuMemAlloc_v2(p, n * 4), CUDA_SUCCESS);
+            assert_eq!(cuMemAlloc_v2(p, n * 4), Ok(()));
         }
-        assert_eq!(cuMemcpyHtoD_v2(da, a.as_ptr().cast(), n * 4), CUDA_SUCCESS);
-        assert_eq!(cuMemcpyHtoD_v2(db, b.as_ptr().cast(), n * 4), CUDA_SUCCESS);
+        assert_eq!(cuMemcpyHtoD_v2(da, a.as_ptr().cast(), n * 4), Ok(()));
+        assert_eq!(cuMemcpyHtoD_v2(db, b.as_ptr().cast(), n * 4), Ok(()));
         let mut nn = n as i32;
         let mut args = [
             (&mut da as *mut u64).cast(),
@@ -189,20 +189,20 @@ fn cuda_api_vadd() {
                 args.as_mut_ptr(),
                 std::ptr::null_mut()
             ),
-            CUDA_SUCCESS
+            Ok(())
         );
         let mut c = vec![0f32; n];
         assert_eq!(
             cuMemcpyDtoH_v2(c.as_mut_ptr().cast(), dc, n * 4),
-            CUDA_SUCCESS
+            Ok(())
         );
         for i in 0..n {
             assert_eq!(c[i], a[i] + b[i], "element {i}");
         }
         for p in [da, db, dc] {
-            assert_eq!(cuMemFree_v2(p), CUDA_SUCCESS);
+            assert_eq!(cuMemFree_v2(p), Ok(()));
         }
-        assert_eq!(cuModuleUnload(module), CUDA_SUCCESS);
-        assert_eq!(cuDevicePrimaryCtxRelease_v2(0), CUDA_SUCCESS);
+        assert_eq!(cuModuleUnload(module), Ok(()));
+        assert_eq!(cuDevicePrimaryCtxRelease_v2(0), Ok(()));
     }
 }

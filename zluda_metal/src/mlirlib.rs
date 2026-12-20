@@ -62,10 +62,8 @@ impl DevLib {
             return Err(Fault::Launch(format!("{}: {name}: {threads} threads exceed the kernel's limit {}", self.name,
                                              max_block(&k))));
         }
-        match crate::cuda::launch_result(k.launch_args(grid, block, args, 0)) {
-            0 => Ok(()),
-            e => Err(Fault::Launch(format!("{}: {name}: launch failed ({e})", self.name))),
-        }
+        crate::cuda::launch_result(k.launch_args(grid, block, args, 0))
+            .map_err(|crate::cuda::CUerror(e)| Fault::Launch(format!("{}: {name}: launch failed ({e})", self.name)))
     }
 }
 

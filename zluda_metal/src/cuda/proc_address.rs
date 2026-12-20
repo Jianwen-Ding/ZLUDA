@@ -151,7 +151,7 @@ pub unsafe extern "system" fn cuGetProcAddress_v2(
     status: *mut c_int,
 ) -> CUresult {
     if symbol.is_null() || pfn.is_null() || flags > 2 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let name = CStr::from_ptr(symbol).to_string_lossy().into_owned();
     // per-thread default stream variants (_ptsz / _ptds): the per-thread stream behaves as the legacy one here
@@ -161,9 +161,9 @@ pub unsafe extern "system" fn cuGetProcAddress_v2(
         *status = st;
     }
     if p.is_null() {
-        CUDA_ERROR_NOT_FOUND
+        Err(CUerror::NOT_FOUND)
     } else {
-        CUDA_SUCCESS
+        Ok(())
     }
 }
 

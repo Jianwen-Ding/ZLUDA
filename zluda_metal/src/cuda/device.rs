@@ -29,67 +29,67 @@ pub(crate) fn multiprocessors() -> u32 {
 
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceGetCount(count: *mut c_int) -> CUresult {
-    tri!(global());
+    global()?;
     if count.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *count = 1;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceGet(device: *mut CUdevice, ordinal: c_int) -> CUresult {
-    tri!(global());
+    global()?;
     if device.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     if ordinal != 0 {
-        return CUDA_ERROR_INVALID_DEVICE;
+        return Err(CUerror::INVALID_DEVICE);
     }
     *device = 0;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceGetName(name: *mut c_char, len: c_int, dev: CUdevice) -> CUresult {
-    let g = tri!(check_device(dev));
+    let g = check_device(dev)?;
     if name.is_null() || len <= 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let bytes = g.device.name.as_bytes();
     let n = bytes.len().min(len as usize - 1);
     ptr::copy_nonoverlapping(bytes.as_ptr(), name as *mut u8, n);
     *name.add(n) = 0;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceTotalMem_v2(bytes: *mut usize, dev: CUdevice) -> CUresult {
-    let g = tri!(check_device(dev));
+    let g = check_device(dev)?;
     if bytes.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *bytes = g.device.total_memory as usize;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceComputeCapability(major: *mut c_int, minor: *mut c_int, dev: CUdevice) -> CUresult {
-    tri!(check_device(dev));
+    check_device(dev)?;
     if major.is_null() || minor.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *major = CC_MAJOR;
     *minor = CC_MINOR;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuDeviceGetAttribute: every CUdevice_attribute; CUDA_ERROR_INVALID_VALUE for values outside the enumeration
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceGetAttribute(value: *mut c_int, attrib: c_int, dev: CUdevice) -> CUresult {
-    let g = tri!(check_device(dev));
+    let g = check_device(dev)?;
     if value.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let agx = backend::use_agx() as c_int;
     let max_threads = g.device.max_threads_per_threadgroup.min(1024) as c_int;
@@ -173,20 +173,20 @@ pub unsafe extern "system" fn cuDeviceGetAttribute(value: *mut c_int, attrib: c_
         132 | 133 => 0,                                   // MULTICAST_SUPPORTED, MPS_ENABLED
         134 => -1,                                        // HOST_NUMA_ID
         135..=149 => 0,
-        _ => return CUDA_ERROR_INVALID_VALUE,
+        _ => return Err(CUerror::INVALID_VALUE),
     };
     debug_assert!(attrib < ATTRIBUTE_MAX);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceGetUuid(uuid: *mut [u8; 16], dev: CUdevice) -> CUresult {
-    tri!(check_device(dev));
+    check_device(dev)?;
     if uuid.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *uuid = UUID;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -197,29 +197,29 @@ pub unsafe extern "system" fn cuDeviceGetUuid_v2(uuid: *mut [u8; 16], dev: CUdev
 /// cuDeviceGetPCIBusId: "[domain]:[bus]:[device].[function]", at most len - 1 characters
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceGetPCIBusId(bus_id: *mut c_char, len: c_int, dev: CUdevice) -> CUresult {
-    tri!(check_device(dev));
+    check_device(dev)?;
     if bus_id.is_null() || len <= 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let s = b"0000:00:00.0";
     let n = s.len().min(len as usize - 1);
     ptr::copy_nonoverlapping(s.as_ptr(), bus_id as *mut u8, n);
     *bus_id.add(n) = 0;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceGetByPCIBusId(dev: *mut CUdevice, bus_id: *const c_char) -> CUresult {
-    tri!(global());
+    global()?;
     if dev.is_null() || bus_id.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let s = CStr::from_ptr(bus_id).to_string_lossy().to_ascii_lowercase();
     if s == "0000:00:00.0" || s == "00:00.0" || s == "0000:00:00" {
         *dev = 0;
-        CUDA_SUCCESS
+        Ok(())
     } else {
-        CUDA_ERROR_INVALID_DEVICE
+        Err(CUerror::INVALID_DEVICE)
     }
 }
 
@@ -240,13 +240,13 @@ pub struct CUdevprop {
 
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceGetProperties(prop: *mut CUdevprop, dev: CUdevice) -> CUresult {
-    tri!(check_device(dev));
+    check_device(dev)?;
     if prop.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let a = |i| {
         let mut v = 0;
-        cuDeviceGetAttribute(&mut v, i, dev);
+        let _ = cuDeviceGetAttribute(&mut v, i, dev);
         v
     };
     *prop = CUdevprop {
@@ -261,19 +261,19 @@ pub unsafe extern "system" fn cuDeviceGetProperties(prop: *mut CUdevprop, dev: C
         clock_rate: a(13),
         texture_align: a(14),
     };
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuDeviceCanAccessPeer: 0, there is no other device
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceCanAccessPeer(can: *mut c_int, dev: CUdevice, peer: CUdevice) -> CUresult {
-    tri!(check_device(dev));
-    tri!(check_device(peer));
+    check_device(dev)?;
+    check_device(peer)?;
     if can.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *can = 0;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuDeviceGetP2PAttribute: the source and destination must be different devices (CUDA_ERROR_INVALID_DEVICE)
@@ -284,27 +284,27 @@ pub unsafe extern "system" fn cuDeviceGetP2PAttribute(
     src: CUdevice,
     dst: CUdevice,
 ) -> CUresult {
-    tri!(check_device(src));
-    tri!(check_device(dst));
+    check_device(src)?;
+    check_device(dst)?;
     if value.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    CUDA_ERROR_INVALID_DEVICE
+    Err(CUerror::INVALID_DEVICE)
 }
 
 /// cuDeviceGetExecAffinitySupport: no execution affinity types
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceGetExecAffinitySupport(pi: *mut c_int, ty: c_int, dev: CUdevice) -> CUresult {
-    tri!(check_device(dev));
+    check_device(dev)?;
     if pi.is_null() || ty != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *pi = 0;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuFlushGPUDirectRDMAWrites(_target: c_int, _scope: c_int) -> CUresult {
-    tri!(context::current());
-    CUDA_SUCCESS
+    context::current()?;
+    Ok(())
 }

@@ -177,10 +177,8 @@ fn launch_g(name: &str, grid: u32, block: u32, args: &[Arg]) -> R {
     if crate::cuda::current_sticky() != 0 {
         return Err(CUSPARSE_STATUS_EXECUTION_FAILED);
     }
-    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [block, 1, 1], args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED)),
-    }
+    crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [block, 1, 1], args, 0))
+        .map_err(|crate::cuda::CUerror(e)| fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED))
 }
 
 /// The values in slot order: the strict triangles', the diagonals (1 with unit, 0 for a missing diagonal) and each

@@ -23,7 +23,7 @@ pub(crate) fn blocks_per_sm(f: &Function, threads: u32, dynamic: u32) -> u32 {
 }
 
 /// A cooperative launch's grid must be resident at once (blocks guaranteed to run concurrently on every core)
-pub(crate) unsafe fn check_cooperative(l: &KernelLaunch) -> Result<(), CUresult> {
+pub(crate) unsafe fn check_cooperative(l: &KernelLaunch) -> Result<(), CUerror> {
     let f = &*(l.f as *const Function);
     let threads = l.block.iter().product::<u32>();
     let per_sm = match f.kernel.agx() {
@@ -35,7 +35,7 @@ pub(crate) unsafe fn check_cooperative(l: &KernelLaunch) -> Result<(), CUresult>
     // only a one-block grid can synchronize (src/device_rt.rs MAX_COOPERATIVE_BLOCKS)
     let limit = (per_sm as u64 * device::multiprocessors() as u64).min(crate::device_rt::MAX_COOPERATIVE_BLOCKS);
     if blocks > limit {
-        return Err(CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE);
+        return Err(CUerror::COOPERATIVE_LAUNCH_TOO_LARGE);
     }
     Ok(())
 }
@@ -50,17 +50,17 @@ pub unsafe extern "system" fn cuOccupancyMaxActiveBlocksPerMultiprocessorWithFla
     dynamic: usize,
     flags: c_uint,
 ) -> CUresult {
-    tri!(global());
+    global()?;
     if blocks.is_null() || block_size <= 0 || flags & !1 != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let f = tri!(function(func));
+    let f = function(func)?;
     *blocks = if dynamic > f.attrs.lock().unwrap().max_dynamic_shared as usize {
         0
     } else {
         blocks_per_sm(f, block_size as u32, dynamic as u32) as c_int
     };
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -90,11 +90,11 @@ pub unsafe extern "system" fn cuOccupancyMaxPotentialBlockSizeWithFlags(
     limit: c_int,
     flags: c_uint,
 ) -> CUresult {
-    tri!(global());
+    global()?;
     if min_grid.is_null() || block_size.is_null() || limit < 0 || flags & !1 != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let f = tri!(function(func));
+    let f = function(func)?;
     let max_dyn = f.attrs.lock().unwrap().max_dynamic_shared as usize;
     let mut top = f.max_threads() as c_int;
     if limit > 0 {
@@ -112,7 +112,7 @@ pub unsafe extern "system" fn cuOccupancyMaxPotentialBlockSizeWithFlags(
     }
     *block_size = best;
     *min_grid = (best_blocks * device::multiprocessors()) as c_int;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -136,16 +136,16 @@ pub unsafe extern "system" fn cuOccupancyAvailableDynamicSMemPerBlock(
     num_blocks: c_int,
     block_size: c_int,
 ) -> CUresult {
-    tri!(global());
+    global()?;
     if dynamic.is_null() || num_blocks <= 0 || block_size <= 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let f = tri!(function(func));
+    let f = function(func)?;
     if blocks_per_sm(f, block_size as u32, 0) < num_blocks as u32 {
         *dynamic = 0;
-        return CUDA_SUCCESS;
+        return Ok(());
     }
     let per_block = (device::SHARED_PER_SM / num_blocks as u32).saturating_sub(f.static_shared());
     *dynamic = per_block.min(f.attrs.lock().unwrap().max_dynamic_shared) as usize;
-    CUDA_SUCCESS
+    Ok(())
 }

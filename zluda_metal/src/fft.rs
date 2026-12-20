@@ -102,10 +102,8 @@ fn launch(name: &str, total: u64, args: &[Arg]) -> R {
         return Err(CUFFT_EXEC_FAILED);
     }
     let grid = total.div_ceil(BLOCK as u64).clamp(1, 1 << 16) as u32;
-    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [BLOCK, 1, 1], args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CUFFT_EXEC_FAILED)),
-    }
+    crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [BLOCK, 1, 1], args, 0))
+        .map_err(|crate::cuda::CUerror(e)| fail(format!("{name}: launch failed ({e})"), CUFFT_EXEC_FAILED))
 }
 
 fn env_i64(name: &str, d: i64) -> i64 {
@@ -138,10 +136,8 @@ fn launch_block(name: &str, grid: u32, block: u32, args: &[Arg]) -> R {
     if crate::cuda::current_sticky() != 0 {
         return Err(CUFFT_EXEC_FAILED);
     }
-    match crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [block, 1, 1], args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CUFFT_EXEC_FAILED)),
-    }
+    crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [block, 1, 1], args, 0))
+        .map_err(|crate::cuda::CUerror(e)| fail(format!("{name}: launch failed ({e})"), CUFFT_EXEC_FAILED))
 }
 
 fn i32v(v: i64) -> Arg<'static> {

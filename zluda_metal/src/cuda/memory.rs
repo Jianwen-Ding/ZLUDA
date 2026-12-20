@@ -132,28 +132,28 @@ pub(crate) fn device_used() -> u64 {
 // Device memory
 // ---------------------------------------------------------------------------
 unsafe fn alloc_device(dptr: *mut CUdeviceptr, size: usize, pooled: bool) -> CUresult {
-    let c = tri!(context::current());
+    let c = context::current()?;
     if dptr.is_null() || size == 0 {
         // "If bytesize is 0, cuMemAlloc() returns CUDA_ERROR_INVALID_VALUE"
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let total = global().map(|g| g.device.total_memory).unwrap_or(0);
     if device_used() + size as u64 > total {
-        return CUDA_ERROR_OUT_OF_MEMORY;
+        return Err(CUerror::OUT_OF_MEMORY);
     }
     match backend::alloc(size as u64) {
         Ok(a) => {
             insert(a, size as u64, Kind::Device, 0, c.key(), 0, pooled);
             *dptr = a;
-            CUDA_SUCCESS
+            Ok(())
         }
-        Err(e) => report(e, CUDA_ERROR_OUT_OF_MEMORY),
+        Err(e) => Err(report(e, CUerror::OUT_OF_MEMORY)),
     }
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, size: usize) -> CUresult {
-    tri!(graph::unsafe_during_capture());
+    graph::unsafe_during_capture()?;
     alloc_device(dptr, size, false)
 }
 
@@ -163,24 +163,24 @@ pub(crate) unsafe fn free_now(dptr: CUdeviceptr) -> CUresult {
         let mut m = allocs();
         match m.get(&dptr) {
             Some(a) if matches!(a.kind, Kind::Device | Kind::Managed) => m.remove(&dptr).unwrap(),
-            _ => return CUDA_ERROR_INVALID_VALUE,
+            _ => return Err(CUerror::INVALID_VALUE),
         }
     };
     release(dptr, &a);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuMemFree: the base of a device (or managed) allocation; any other pointer: CUDA_ERROR_INVALID_VALUE. Freeing
 /// waits for the device to finish its work.
 #[no_mangle]
 pub unsafe extern "system" fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult {
-    tri!(context::current());
-    tri!(graph::unsafe_during_capture());
+    context::current()?;
+    graph::unsafe_during_capture()?;
     if dptr == 0 {
-        return CUDA_SUCCESS;
+        return Ok(());
     }
     if !matches!(lookup(dptr), Some((b, a)) if b == dptr && matches!(a.kind, Kind::Device | Kind::Managed)) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     stream::wait_all_idle();
     free_now(dptr)
@@ -189,14 +189,14 @@ pub unsafe extern "system" fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult {
 /// cuMemGetInfo: free and total device memory (free decreases with the allocations made)
 #[no_mangle]
 pub unsafe extern "system" fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult {
-    let g = tri!(ensure_current());
+    let g = ensure_current()?;
     if free.is_null() || total.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let t = g.device.total_memory;
     *free = t.saturating_sub(device_used()) as usize;
     *total = t as usize;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuMemGetAddressRange: base and size of the allocation containing dptr (either output may be NULL);
@@ -207,7 +207,7 @@ pub unsafe extern "system" fn cuMemGetAddressRange_v2(
     size: *mut usize,
     dptr: CUdeviceptr,
 ) -> CUresult {
-    tri!(ensure_current());
+    ensure_current()?;
     let r = lookup(dptr).map(|(b, a)| (b, a.size)).or_else(|| backend::range(dptr));
     match r {
         Some((b, len)) => {
@@ -217,9 +217,9 @@ pub unsafe extern "system" fn cuMemGetAddressRange_v2(
             if !size.is_null() {
                 *size = len as usize;
             }
-            CUDA_SUCCESS
+            Ok(())
         }
-        None => CUDA_ERROR_NOT_FOUND,
+        None => Err(CUerror::NOT_FOUND),
     }
 }
 
@@ -236,14 +236,14 @@ pub unsafe extern "system" fn cuMemAllocPitch_v2(
     height: usize,
     element_size: c_uint,
 ) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if dptr.is_null() || pitch.is_null() || width == 0 || height == 0 || ![4, 8, 16].contains(&element_size) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let p = width.div_ceil(PITCH_ALIGN) * PITCH_ALIGN;
-    let Some(total) = p.checked_mul(height) else { return CUDA_ERROR_OUT_OF_MEMORY };
+    let Some(total) = p.checked_mul(height) else { return Err(CUerror::OUT_OF_MEMORY) };
     let r = alloc_device(dptr, total, false);
-    if r == CUDA_SUCCESS {
+    if r.is_ok() {
         *pitch = p;
     }
     r
@@ -258,11 +258,11 @@ const HOSTALLOC_FLAGS: c_uint = 7;
 const HOSTREGISTER_FLAGS: c_uint = 15;
 
 unsafe fn alloc_pinned(pp: *mut *mut c_void, size: usize, flags: c_uint) -> CUresult {
-    let c = tri!(context::current());
+    let c = context::current()?;
     if pp.is_null() || flags & !HOSTALLOC_FLAGS != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let Some((p, layout)) = host_alloc(size) else { return CUDA_ERROR_OUT_OF_MEMORY };
+    let Some((p, layout)) = host_alloc(size) else { return Err(CUerror::OUT_OF_MEMORY) };
     // visible to the device (UVA on AGX; on Metal at its no-copy buffer's address)
     let dev = if backend::use_remote() {
         p as u64
@@ -273,14 +273,14 @@ unsafe fn alloc_pinned(pp: *mut *mut c_void, size: usize, flags: c_uint) -> CUre
             Err(_) if !backend::use_agx() => 0,
             Err(e) => {
                 std::alloc::dealloc(p, std::alloc::Layout::from_size_align(layout, 4096).unwrap());
-                return report(e, CUDA_ERROR_OUT_OF_MEMORY);
+                return Err(report(e, CUerror::OUT_OF_MEMORY));
             }
         }
     };
     insert(p as u64, size.max(1) as u64, Kind::Pinned, flags, c.key(), layout, false);
     set_dev(p as u64, dev);
     *pp = p as *mut c_void;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -297,7 +297,7 @@ pub unsafe extern "system" fn cuMemHostAlloc(pp: *mut *mut c_void, size: usize, 
 /// cuMemFreeHost: memory from cuMemAllocHost / cuMemHostAlloc only (CUDA_ERROR_INVALID_VALUE otherwise)
 #[no_mangle]
 pub unsafe extern "system" fn cuMemFreeHost(p: *mut c_void) -> CUresult {
-    tri!(global());
+    global()?;
     let b = p as u64;
     let a = {
         let mut m = allocs();
@@ -310,16 +310,16 @@ pub unsafe extern "system" fn cuMemFreeHost(p: *mut c_void) -> CUresult {
                 return match l.iter().position(|&x| x == b) {
                     Some(i) => {
                         l.remove(i);
-                        CUDA_SUCCESS
+                        Ok(())
                     }
-                    None => CUDA_ERROR_INVALID_VALUE,
+                    None => Err(CUerror::INVALID_VALUE),
                 };
             }
         }
     };
     stream::wait_all_idle();
     release(b, &a);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuMemHostGetDevicePointer: the device address of pinned / registered / managed memory (the same address, UVA;
@@ -330,35 +330,35 @@ pub unsafe extern "system" fn cuMemHostGetDevicePointer_v2(
     p: *mut c_void,
     flags: c_uint,
 ) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if dptr.is_null() || flags != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     match lookup(p as u64) {
         Some((_, a)) if a.kind != Kind::Device && a.dev == 0 => {
-            report("this pinned memory could not be mapped for the device".into(), CUDA_ERROR_NOT_SUPPORTED)
+            Err(report("this pinned memory could not be mapped for the device".into(), CUerror::NOT_SUPPORTED))
         }
         Some((b, a)) if a.kind != Kind::Device => {
             *dptr = a.dev + (p as u64 - b);
-            CUDA_SUCCESS
+            Ok(())
         }
-        _ => CUDA_ERROR_INVALID_VALUE,
+        _ => Err(CUerror::INVALID_VALUE),
     }
 }
 
 /// cuMemHostGetFlags: the flags pinned memory was allocated with
 #[no_mangle]
 pub unsafe extern "system" fn cuMemHostGetFlags(flags: *mut c_uint, p: *mut c_void) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if flags.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     match lookup(p as u64) {
         Some((_, a)) if matches!(a.kind, Kind::Pinned | Kind::Registered) => {
             *flags = a.flags;
-            CUDA_SUCCESS
+            Ok(())
         }
-        _ => CUDA_ERROR_INVALID_VALUE,
+        _ => Err(CUerror::INVALID_VALUE),
     }
 }
 
@@ -367,28 +367,28 @@ pub unsafe extern "system" fn cuMemHostGetFlags(flags: *mut c_uint, p: *mut c_vo
 /// part of the range already is, CUDA_ERROR_NOT_SUPPORTED where the device cannot map host memory (Metal backend).
 #[no_mangle]
 pub unsafe extern "system" fn cuMemHostRegister_v2(p: *mut c_void, size: usize, flags: c_uint) -> CUresult {
-    let c = tri!(context::current());
+    let c = context::current()?;
     if p.is_null() || size == 0 || flags & !HOSTREGISTER_FLAGS != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let b = p as u64;
     {
         let m = allocs();
         let before = m.range(..=b).next_back().is_some_and(|(k, a)| b < k + a.size);
         if before || m.range(b..b + size as u64).next().is_some() {
-            return CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED;
+            return Err(CUerror::HOST_MEMORY_ALREADY_REGISTERED);
         }
     }
     let dev = match backend::register_host(p as *mut u8, size as u64) {
         Ok(d) => d,
         Err(e) => {
-            let code = if backend::use_agx() { CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED } else { CUDA_ERROR_NOT_SUPPORTED };
-            return report(e, code);
+            let code = if backend::use_agx() { CUerror::HOST_MEMORY_ALREADY_REGISTERED } else { CUerror::NOT_SUPPORTED };
+            return Err(report(e, code));
         }
     };
     insert(b, size as u64, Kind::Registered, flags, c.key(), 0, false);
     set_dev(b, dev);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -399,21 +399,21 @@ pub unsafe extern "system" fn cuMemHostRegister(p: *mut c_void, size: usize, fla
 /// cuMemHostUnregister: the base address of a registered range; otherwise CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED
 #[no_mangle]
 pub unsafe extern "system" fn cuMemHostUnregister(p: *mut c_void) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if p.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let b = p as u64;
     let a = {
         let mut m = allocs();
         match m.get(&b) {
             Some(a) if a.kind == Kind::Registered => m.remove(&b).unwrap(),
-            _ => return CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED,
+            _ => return Err(CUerror::HOST_MEMORY_NOT_REGISTERED),
         }
     };
     stream::wait_all_idle();
     release(b, &a);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -424,25 +424,25 @@ pub unsafe extern "system" fn cuMemHostUnregister(p: *mut c_void) -> CUresult {
 /// CUDA_ERROR_NOT_SUPPORTED on the Metal backend (CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY 0).
 #[no_mangle]
 pub unsafe extern "system" fn cuMemAllocManaged(dptr: *mut CUdeviceptr, size: usize, flags: c_uint) -> CUresult {
-    let c = tri!(context::current());
+    let c = context::current()?;
     if dptr.is_null() || size == 0 || (flags != 1 && flags != 2) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     if !backend::use_agx() {
-        return report("managed memory needs ZLUDA_METAL_BACKEND=agx".into(), CUDA_ERROR_NOT_SUPPORTED);
+        return Err(report("managed memory needs ZLUDA_METAL_BACKEND=agx".into(), CUerror::NOT_SUPPORTED));
     }
     let total = global().map(|g| g.device.total_memory).unwrap_or(0);
     if device_used() + size as u64 > total {
-        return CUDA_ERROR_OUT_OF_MEMORY;
+        return Err(CUerror::OUT_OF_MEMORY);
     }
-    let Some((p, layout)) = host_alloc(size) else { return CUDA_ERROR_OUT_OF_MEMORY };
+    let Some((p, layout)) = host_alloc(size) else { return Err(CUerror::OUT_OF_MEMORY) };
     if let Err(e) = backend::register_host(p, size as u64) {
         std::alloc::dealloc(p, std::alloc::Layout::from_size_align(layout, 4096).unwrap());
-        return report(e, CUDA_ERROR_OUT_OF_MEMORY);
+        return Err(report(e, CUerror::OUT_OF_MEMORY));
     }
     insert(p as u64, size as u64, Kind::Managed, flags, c.key(), layout, false);
     *dptr = p as u64;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 fn managed_range(p: u64, n: usize) -> bool {
@@ -453,12 +453,12 @@ fn managed_range(p: u64, n: usize) -> bool {
 /// (CU_DEVICE_CPU = -1); the memory is already where both see it
 #[no_mangle]
 pub unsafe extern "system" fn cuMemPrefetchAsync(p: CUdeviceptr, n: usize, dst: CUdevice, s: *mut Stream) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if dst != 0 && dst != -1 {
-        return CUDA_ERROR_INVALID_DEVICE;
+        return Err(CUerror::INVALID_DEVICE);
     }
     if !managed_range(p, n) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     stream::submit_to(s, Op::Empty)
 }
@@ -479,15 +479,15 @@ pub unsafe extern "system" fn cuMemPrefetchAsync_v2(
     flags: c_uint,
     s: *mut Stream,
 ) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if flags != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     // CU_MEM_LOCATION_TYPE_DEVICE 1, HOST 2, HOST_NUMA 3, HOST_NUMA_CURRENT 4
     match loc.ty {
         1 => cuMemPrefetchAsync(p, n, loc.id, s),
         2..=4 => cuMemPrefetchAsync(p, n, -1, s),
-        _ => CUDA_ERROR_INVALID_VALUE,
+        _ => Err(CUerror::INVALID_VALUE),
     }
 }
 
@@ -495,14 +495,14 @@ pub unsafe extern "system" fn cuMemPrefetchAsync_v2(
 /// hints
 #[no_mangle]
 pub unsafe extern "system" fn cuMemAdvise(p: CUdeviceptr, n: usize, advice: c_int, dev: CUdevice) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if !(1..=6).contains(&advice) || !managed_range(p, n) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     if dev != 0 && dev != -1 && advice != 1 && advice != 2 {
-        return CUDA_ERROR_INVALID_DEVICE;
+        return Err(CUerror::INVALID_DEVICE);
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -531,12 +531,12 @@ fn pool_used() -> u64 {
 
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceGetDefaultMemPool(pool: *mut *mut MemPool, dev: CUdevice) -> CUresult {
-    tri!(check_device(dev));
+    check_device(dev)?;
     if pool.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *pool = default_pool() as *const MemPool as *mut MemPool;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -547,28 +547,28 @@ pub unsafe extern "system" fn cuDeviceGetMemPool(pool: *mut *mut MemPool, dev: C
 /// cuDeviceSetMemPool: only the default pool exists
 #[no_mangle]
 pub unsafe extern "system" fn cuDeviceSetMemPool(dev: CUdevice, pool: *mut MemPool) -> CUresult {
-    tri!(check_device(dev));
+    check_device(dev)?;
     if pool as *const MemPool != default_pool() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
-fn check_pool(pool: *mut MemPool) -> Result<&'static MemPool, CUresult> {
+fn check_pool(pool: *mut MemPool) -> Result<&'static MemPool, CUerror> {
     if pool as *const MemPool == default_pool() {
         Ok(default_pool())
     } else {
-        Err(CUDA_ERROR_INVALID_VALUE)
+        Err(CUerror::INVALID_VALUE)
     }
 }
 
 /// cuMemPoolGetAttribute: the reuse flags (int), the release threshold and the memory counters (cuuint64_t)
 #[no_mangle]
 pub unsafe extern "system" fn cuMemPoolGetAttribute(pool: *mut MemPool, attr: c_int, value: *mut c_void) -> CUresult {
-    tri!(global());
-    let p = tri!(check_pool(pool));
+    global()?;
+    let p = check_pool(pool)?;
     if value.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let mut a = p.attrs.lock().unwrap();
     let used = pool_used();
@@ -579,18 +579,18 @@ pub unsafe extern "system" fn cuMemPoolGetAttribute(pool: *mut MemPool, attr: c_
     match attr {
         1..=3 => *(value as *mut c_int) = a[attr as usize] as c_int,
         4..=8 => *(value as *mut u64) = a[attr as usize],
-        _ => return CUDA_ERROR_INVALID_VALUE,
+        _ => return Err(CUerror::INVALID_VALUE),
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuMemPoolSetAttribute: the reuse flags and the release threshold; the high watermarks only reset to 0
 #[no_mangle]
 pub unsafe extern "system" fn cuMemPoolSetAttribute(pool: *mut MemPool, attr: c_int, value: *mut c_void) -> CUresult {
-    tri!(global());
-    let p = tri!(check_pool(pool));
+    global()?;
+    let p = check_pool(pool)?;
     if value.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let mut a = p.attrs.lock().unwrap();
     match attr {
@@ -598,27 +598,27 @@ pub unsafe extern "system" fn cuMemPoolSetAttribute(pool: *mut MemPool, attr: c_
         4 => a[4] = *(value as *const u64),
         6 | 8 => {
             if *(value as *const u64) != 0 {
-                return CUDA_ERROR_INVALID_VALUE;
+                return Err(CUerror::INVALID_VALUE);
             }
             a[attr as usize] = 0;
         }
-        _ => return CUDA_ERROR_INVALID_VALUE,
+        _ => return Err(CUerror::INVALID_VALUE),
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuMemPoolTrimTo(pool: *mut MemPool, _keep: usize) -> CUresult {
-    tri!(global());
-    tri!(check_pool(pool));
-    CUDA_SUCCESS
+    global()?;
+    check_pool(pool)?;
+    Ok(())
 }
 
 /// cuMemAllocAsync: allocated at once (in stream order trivially), usable by the stream's later work
 #[no_mangle]
 pub unsafe extern "system" fn cuMemAllocAsync(dptr: *mut CUdeviceptr, size: usize, s: *mut Stream) -> CUresult {
-    tri!(context::current());
-    tri!(stream::resolve(s));
+    context::current()?;
+    stream::resolve(s)?;
     alloc_device(dptr, size, true)
 }
 
@@ -629,17 +629,17 @@ pub unsafe extern "system" fn cuMemAllocFromPoolAsync(
     pool: *mut MemPool,
     s: *mut Stream,
 ) -> CUresult {
-    tri!(global());
-    tri!(check_pool(pool));
+    global()?;
+    check_pool(pool)?;
     cuMemAllocAsync(dptr, size, s)
 }
 
 /// cuMemFreeAsync: freed when the stream's earlier work is done
 #[no_mangle]
 pub unsafe extern "system" fn cuMemFreeAsync(dptr: CUdeviceptr, s: *mut Stream) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if !matches!(lookup(dptr), Some((b, a)) if b == dptr && a.kind == Kind::Device) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     stream::submit_to(s, Op::Free(dptr))
 }
@@ -691,7 +691,7 @@ unsafe fn write_attribute(data: *mut c_void, attr: c_int, p: u64, info: Option<(
         4 => {
             // HOST_POINTER: CUDA_ERROR_INVALID_VALUE for memory the host cannot access
             if info.is_some() && !host {
-                return CUDA_ERROR_INVALID_VALUE;
+                return Err(CUerror::INVALID_VALUE);
             }
             *(data as *mut usize) = if host { p as usize } else { 0 };
         }
@@ -720,9 +720,9 @@ unsafe fn write_attribute(data: *mut c_void, attr: c_int, p: u64, info: Option<(
         19 => u64_(info.map_or(0, |(b, _)| b)),                                  // MAPPING_BASE_ADDR
         20 => u64_(info.map_or(0, |(_, a)| a.id)),                               // MEMORY_BLOCK_ID
         21 => u32_(0),                                                            // IS_HW_DECOMPRESS_CAPABLE
-        _ => return CUDA_ERROR_INVALID_VALUE,
+        _ => return Err(CUerror::INVALID_VALUE),
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuPointerGetAttribute: CUDA_ERROR_INVALID_VALUE for a pointer the driver does not know ("if ptr was not
@@ -730,11 +730,11 @@ unsafe fn write_attribute(data: *mut c_void, attr: c_int, p: u64, info: Option<(
 /// attribute, or HOST_POINTER of memory the host cannot access
 #[no_mangle]
 pub unsafe extern "system" fn cuPointerGetAttribute(data: *mut c_void, attr: c_int, p: CUdeviceptr) -> CUresult {
-    tri!(global());
+    global()?;
     if data.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let Some(info) = pointer_info(p) else { return CUDA_ERROR_INVALID_VALUE };
+    let Some(info) = pointer_info(p) else { return Err(CUerror::INVALID_VALUE) };
     write_attribute(data, attr, p, Some(info))
 }
 
@@ -748,37 +748,37 @@ pub unsafe extern "system" fn cuPointerGetAttributes(
     data: *mut *mut c_void,
     p: CUdeviceptr,
 ) -> CUresult {
-    tri!(global());
+    global()?;
     if n > 0 && (attrs.is_null() || data.is_null()) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let info = pointer_info(p);
     for i in 0..n as usize {
         let (a, d) = (*attrs.add(i), *data.add(i));
         if d.is_null() {
-            return CUDA_ERROR_INVALID_VALUE;
+            return Err(CUerror::INVALID_VALUE);
         }
         match write_attribute(d, a, p, info) {
-            CUDA_SUCCESS => {}
-            _ if a == 4 => *(d as *mut usize) = 0,
+            Ok(()) => {}
+            Err(_) if a == 4 => *(d as *mut usize) = 0,
             e => return e,
         }
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuPointerSetAttribute: only CU_POINTER_ATTRIBUTE_SYNC_MEMOPS is settable
 #[no_mangle]
 pub unsafe extern "system" fn cuPointerSetAttribute(value: *const c_void, attr: c_int, p: CUdeviceptr) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if value.is_null() || attr != 6 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let Some((b, _)) = lookup(p) else { return CUDA_ERROR_INVALID_VALUE };
+    let Some((b, _)) = lookup(p) else { return Err(CUerror::INVALID_VALUE) };
     if let Some(a) = allocs().get_mut(&b) {
         a.sync_memops = *(value as *const u32) != 0;
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -829,24 +829,24 @@ pub(crate) fn unified(addr: u64) -> End {
 }
 
 /// Check that `n` bytes at a device address are one allocation
-fn check_device_range(addr: u64, n: usize) -> Result<(), CUresult> {
+fn check_device_range(addr: u64, n: usize) -> Result<(), CUerror> {
     if n == 0 {
         return Ok(());
     }
     match backend::host_pointer(addr) {
         Some((_, left)) if left as usize >= n => Ok(()),
-        _ => Err(report(format!("invalid device range 0x{addr:x} + {n}"), CUDA_ERROR_INVALID_VALUE)),
+        _ => Err(report(format!("invalid device range 0x{addr:x} + {n}"), CUerror::INVALID_VALUE)),
     }
 }
 
-fn check_end(e: End, n: usize) -> Result<(), CUresult> {
+fn check_end(e: End, n: usize) -> Result<(), CUerror> {
     if n == 0 {
         return Ok(());
     }
     if e.device {
         check_device_range(e.addr, n)
     } else if e.addr == 0 {
-        Err(CUDA_ERROR_INVALID_VALUE)
+        Err(CUerror::INVALID_VALUE)
     } else {
         Ok(())
     }
@@ -856,15 +856,15 @@ impl Copy3D {
     pub(crate) fn linear(dst: End, src: End, n: usize) -> Copy3D {
         Copy3D { dst, src, width: n, height: 1, depth: 1, src_pitch: n, src_height: 1, dst_pitch: n, dst_height: 1 }
     }
-    fn validate(&self) -> Result<(), CUresult> {
+    fn validate(&self) -> Result<(), CUerror> {
         if (self.height > 1 || self.depth > 1) && (self.src_pitch < self.width || self.dst_pitch < self.width) {
-            return Err(CUDA_ERROR_INVALID_VALUE);
+            return Err(CUerror::INVALID_VALUE);
         }
         if self.depth > 1 && (self.src_height < self.height || self.dst_height < self.height) {
-            return Err(CUDA_ERROR_INVALID_VALUE);
+            return Err(CUerror::INVALID_VALUE);
         }
         if self.src_pitch > i32::MAX as usize || self.dst_pitch > i32::MAX as usize {
-            return Err(CUDA_ERROR_INVALID_VALUE);
+            return Err(CUerror::INVALID_VALUE);
         }
         check_end(self.src, extent(self.width, self.height, self.depth, self.src_pitch, self.src_height))?;
         check_end(self.dst, extent(self.width, self.height, self.depth, self.dst_pitch, self.dst_height))
@@ -879,10 +879,10 @@ impl Copy3D {
             }
         };
         let (Some(s), Some(d)) = (resolve(self.src), resolve(self.dst)) else {
-            return CUDA_ERROR_INVALID_VALUE;
+            return Err(CUerror::INVALID_VALUE);
         };
         if self.width == 0 {
-            return CUDA_SUCCESS;
+            return Ok(());
         }
         let _device = crate::agx::device_lock();
         for z in 0..self.depth {
@@ -892,23 +892,23 @@ impl Copy3D {
                 ptr::copy(s.add(so), d.add(dof), self.width);
             }
         }
-        CUDA_SUCCESS
+        Ok(())
     }
 }
 
 impl Set2D {
-    fn validate(&self) -> Result<(), CUresult> {
+    fn validate(&self) -> Result<(), CUerror> {
         if self.height > 1 && self.pitch < self.width * self.size {
-            return Err(CUDA_ERROR_INVALID_VALUE);
+            return Err(CUerror::INVALID_VALUE);
         }
         if self.dst % self.size as u64 != 0 {
             // cuMemsetD16 / D32: "dstDevice must be 2 / 4 byte aligned"
-            return Err(CUDA_ERROR_INVALID_VALUE);
+            return Err(CUerror::INVALID_VALUE);
         }
         check_device_range(self.dst, extent(self.width * self.size, self.height, 1, self.pitch, 1))
     }
     pub(crate) unsafe fn run(&self) -> CUresult {
-        let Some((d, _)) = backend::host_pointer(self.dst) else { return CUDA_ERROR_INVALID_VALUE };
+        let Some((d, _)) = backend::host_pointer(self.dst) else { return Err(CUerror::INVALID_VALUE) };
         let bytes = self.value.to_ne_bytes();
         let _device = crate::agx::device_lock();
         for y in 0..self.height {
@@ -922,7 +922,7 @@ impl Set2D {
                 }
             }
         }
-        CUDA_SUCCESS
+        Ok(())
     }
 }
 
@@ -932,8 +932,8 @@ pub(crate) unsafe fn run_copy(c: Copy3D, stream: Option<*mut Stream>) -> CUresul
 }
 
 unsafe fn copy(c: Copy3D, stream: Option<*mut Stream>) -> CUresult {
-    tri!(context::current());
-    tri!(c.validate());
+    context::current()?;
+    c.validate()?;
     match stream {
         Some(s) => stream::submit_to(s, Op::Copy(c)),
         None => stream::submit_sync(Op::Copy(c)),
@@ -941,8 +941,8 @@ unsafe fn copy(c: Copy3D, stream: Option<*mut Stream>) -> CUresult {
 }
 
 unsafe fn set(m: Set2D, stream: Option<*mut Stream>) -> CUresult {
-    tri!(context::current());
-    tri!(m.validate());
+    context::current()?;
+    m.validate()?;
     match stream {
         Some(s) => stream::submit_to(s, Op::Set(m)),
         None => stream::submit_sync(Op::Set(m)),
@@ -1082,20 +1082,20 @@ fn copy_end(
     (x, y, z): (usize, usize, usize),
     pitch: usize,
     height: usize,
-) -> Result<(End, usize, usize), CUresult> {
+) -> Result<(End, usize, usize), CUerror> {
     let offset = (z * height + y) * pitch + x;
     match ty {
         CU_MEMORYTYPE_HOST => Ok((end(host + offset as u64, HOST), pitch, height)),
         CU_MEMORYTYPE_DEVICE => Ok((end(device + offset as u64, DEV), pitch, height)),
         CU_MEMORYTYPE_UNIFIED => Ok((unified(device + offset as u64), pitch, height)),
         CU_MEMORYTYPE_ARRAY => super::texture::array_end(array, x, y, z),
-        _ => Err(CUDA_ERROR_INVALID_VALUE),
+        _ => Err(CUerror::INVALID_VALUE),
     }
 }
 
-pub(crate) unsafe fn copy3d_from(p: &CUDA_MEMCPY3D) -> Result<Copy3D, CUresult> {
+pub(crate) unsafe fn copy3d_from(p: &CUDA_MEMCPY3D) -> Result<Copy3D, CUerror> {
     if p.src_lod != 0 || p.dst_lod != 0 {
-        return Err(CUDA_ERROR_INVALID_VALUE);
+        return Err(CUerror::INVALID_VALUE);
     }
     let multi = p.height > 1 || p.depth > 1;
     let (src, sp, sh) = copy_end(p.src_type, p.src_host as u64, p.src_device, p.src_array,
@@ -1116,7 +1116,7 @@ pub(crate) unsafe fn copy3d_from(p: &CUDA_MEMCPY3D) -> Result<Copy3D, CUresult> 
     })
 }
 
-unsafe fn copy2d_from(p: &CUDA_MEMCPY2D) -> Result<Copy3D, CUresult> {
+unsafe fn copy2d_from(p: &CUDA_MEMCPY2D) -> Result<Copy3D, CUerror> {
     let (src, sp, _) = copy_end(p.src_type, p.src_host as u64, p.src_device, p.src_array, (p.src_x, p.src_y, 0),
                                 p.src_pitch, 0)?;
     let (dst, dp, _) = copy_end(p.dst_type, p.dst_host as u64, p.dst_device, p.dst_array, (p.dst_x, p.dst_y, 0),
@@ -1139,11 +1139,11 @@ unsafe fn copy2d_from(p: &CUDA_MEMCPY2D) -> Result<Copy3D, CUresult> {
 /// the memory
 #[no_mangle]
 pub unsafe extern "system" fn cuMemcpy2D_v2(p: *const CUDA_MEMCPY2D) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if p.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    copy(tri!(copy2d_from(&*p)), None)
+    copy(copy2d_from(&*p)?, None)
 }
 
 #[no_mangle]
@@ -1153,29 +1153,29 @@ pub unsafe extern "system" fn cuMemcpy2DUnaligned_v2(p: *const CUDA_MEMCPY2D) ->
 
 #[no_mangle]
 pub unsafe extern "system" fn cuMemcpy2DAsync_v2(p: *const CUDA_MEMCPY2D, s: *mut Stream) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if p.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    copy(tri!(copy2d_from(&*p)), Some(s))
+    copy(copy2d_from(&*p)?, Some(s))
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuMemcpy3D_v2(p: *const CUDA_MEMCPY3D) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if p.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    copy(tri!(copy3d_from(&*p)), None)
+    copy(copy3d_from(&*p)?, None)
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuMemcpy3DAsync_v2(p: *const CUDA_MEMCPY3D, s: *mut Stream) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if p.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    copy(tri!(copy3d_from(&*p)), Some(s))
+    copy(copy3d_from(&*p)?, Some(s))
 }
 
 fn set1(dst: CUdeviceptr, value: u32, size: usize, n: usize) -> Set2D {
@@ -1245,9 +1245,9 @@ pub struct CUDA_MEMSET_NODE_PARAMS {
     pub height: usize,
 }
 
-pub(crate) fn set_from(p: &CUDA_MEMSET_NODE_PARAMS) -> Result<Set2D, CUresult> {
+pub(crate) fn set_from(p: &CUDA_MEMSET_NODE_PARAMS) -> Result<Set2D, CUerror> {
     if ![1, 2, 4].contains(&p.element_size) {
-        return Err(CUDA_ERROR_INVALID_VALUE);
+        return Err(CUerror::INVALID_VALUE);
     }
     let m = Set2D {
         dst: p.dst,
@@ -1261,6 +1261,6 @@ pub(crate) fn set_from(p: &CUDA_MEMSET_NODE_PARAMS) -> Result<Set2D, CUresult> {
     Ok(m)
 }
 
-pub(crate) fn validate_copy(c: &Copy3D) -> Result<(), CUresult> {
+pub(crate) fn validate_copy(c: &Copy3D) -> Result<(), CUerror> {
     c.validate()
 }

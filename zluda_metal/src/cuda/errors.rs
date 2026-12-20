@@ -1,13 +1,14 @@
-//! CUresult values (the documented ABI), cuGetErrorName / cuGetErrorString
-use super::CUresult;
-use std::ffi::CStr;
-use std::os::raw::c_char;
+//! cuGetErrorName / cuGetErrorString: each CUresult's name and description (the documented ABI values)
+use super::*;
 
 macro_rules! errors {
     ($($name:ident = $v:expr, $desc:literal;)*) => {
-        $(pub const $name: CUresult = $v;)*
         fn error_info(e: CUresult) -> Option<(&'static CStr, &'static CStr)> {
-            match e {
+            let code = match e {
+                Ok(()) => 0,
+                Err(e) => e.0.get(),
+            };
+            match code {
                 $($v => Some((
                     // the enumerator's name, NUL-terminated
                     unsafe { CStr::from_bytes_with_nul_unchecked(concat!(stringify!($name), "\0").as_bytes()) },
@@ -111,39 +112,23 @@ errors! {
     CUDA_ERROR_UNKNOWN = 999, "unknown error";
 }
 
-/// cuGetErrorName: CUDA_ERROR_INVALID_VALUE (and *pStr = NULL) for an unknown code; works before cuInit
+/// cuGetErrorName / cuGetErrorString: CUDA_ERROR_INVALID_VALUE (and *pStr = NULL) for an unknown code; work before
+/// cuInit
+unsafe fn error_text(e: CUresult, out: *mut *const c_char, description: bool) -> CUresult {
+    if out.is_null() {
+        return Err(CUerror::INVALID_VALUE);
+    }
+    let info = error_info(e).map(|(n, d)| if description { d } else { n });
+    *out = info.map_or(std::ptr::null(), CStr::as_ptr);
+    info.map(|_| ()).ok_or(CUerror::INVALID_VALUE)
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn cuGetErrorName(e: CUresult, out: *mut *const c_char) -> CUresult {
-    if out.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    match error_info(e) {
-        Some((n, _)) => {
-            *out = n.as_ptr();
-            CUDA_SUCCESS
-        }
-        None => {
-            *out = std::ptr::null();
-            CUDA_ERROR_INVALID_VALUE
-        }
-    }
+    error_text(e, out, false)
 }
 
-/// cuGetErrorString: a description of the code, as cuGetErrorName for unknown codes
 #[no_mangle]
 pub unsafe extern "system" fn cuGetErrorString(e: CUresult, out: *mut *const c_char) -> CUresult {
-    if out.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    match error_info(e) {
-        Some((_, d)) => {
-            *out = d.as_ptr();
-            CUDA_SUCCESS
-        }
-        None => {
-            *out = std::ptr::null();
-            CUDA_ERROR_INVALID_VALUE
-        }
-    }
+    error_text(e, out, true)
 }
-

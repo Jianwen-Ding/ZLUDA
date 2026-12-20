@@ -83,20 +83,17 @@ pub(crate) fn set_thread_context(c: *const Context) {
 /// The current context, usable: CUDA_ERROR_INVALID_CONTEXT without one, CUDA_ERROR_CONTEXT_IS_DESTROYED for a
 /// destroyed context or a primary context that is not retained ("a primary context which has not yet been
 /// initialized"), the context's sticky error after a kernel fault
-pub(crate) fn current() -> Result<&'static Context, CUresult> {
-    current_unchecked().and_then(|c| match c.sticky.load(Ordering::Acquire) {
-        0 => Ok(c),
-        e => Err(e),
-    })
+pub(crate) fn current() -> Result<&'static Context, CUerror> {
+    current_unchecked().and_then(|c| code_result(c.sticky.load(Ordering::Acquire)).map(|()| c))
 }
 
 /// The current context, without its sticky error
-pub(crate) fn current_unchecked() -> Result<&'static Context, CUresult> {
+pub(crate) fn current_unchecked() -> Result<&'static Context, CUerror> {
     global()?;
-    let c = top().ok_or(CUDA_ERROR_INVALID_CONTEXT)?;
+    let c = top().ok_or(CUerror::INVALID_CONTEXT)?;
     let mut st = c.state.lock().unwrap();
     if st.destroyed || (c.primary && st.refs == 0) {
-        return Err(CUDA_ERROR_CONTEXT_IS_DESTROYED);
+        return Err(CUerror::CONTEXT_IS_DESTROYED);
     }
     // a retained primary context that was reset is initialized again by its next use
     st.active = true;
@@ -127,15 +124,15 @@ unsafe fn teardown(c: &Context) {
 /// cuDevicePrimaryCtxRetain: increments the primary context's reference count (initializing it)
 #[no_mangle]
 pub unsafe extern "system" fn cuDevicePrimaryCtxRetain(ctx: *mut *mut Context, dev: CUdevice) -> CUresult {
-    let g = tri!(check_device(dev));
+    let g = check_device(dev)?;
     if ctx.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let mut st = g.primary.state.lock().unwrap();
     st.refs += 1;
     st.active = true;
     *ctx = &*g.primary as *const Context as *mut Context;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuDevicePrimaryCtxRelease: decrements the count; at zero the primary context is destroyed (its resources
@@ -143,20 +140,20 @@ pub unsafe extern "system" fn cuDevicePrimaryCtxRetain(ctx: *mut *mut Context, d
 /// CUDA_ERROR_INVALID_CONTEXT.
 #[no_mangle]
 pub unsafe extern "system" fn cuDevicePrimaryCtxRelease_v2(dev: CUdevice) -> CUresult {
-    let g = tri!(check_device(dev));
+    let g = check_device(dev)?;
     {
         let mut st = g.primary.state.lock().unwrap();
         if st.refs == 0 {
-            return CUDA_ERROR_INVALID_CONTEXT;
+            return Err(CUerror::INVALID_CONTEXT);
         }
         st.refs -= 1;
         if st.refs > 0 {
-            return CUDA_SUCCESS;
+            return Ok(());
         }
         st.active = false;
     }
     teardown(&g.primary);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -169,13 +166,13 @@ pub unsafe extern "system" fn cuDevicePrimaryCtxRelease(dev: CUdevice) -> CUresu
 /// initializes it again.
 #[no_mangle]
 pub unsafe extern "system" fn cuDevicePrimaryCtxReset_v2(dev: CUdevice) -> CUresult {
-    let g = tri!(check_device(dev));
+    let g = check_device(dev)?;
     teardown(&g.primary);
     let mut st = g.primary.state.lock().unwrap();
     st.active = false;
     st.cache_config = 0;
     st.shmem_config = 0;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -190,26 +187,26 @@ pub unsafe extern "system" fn cuDevicePrimaryCtxGetState(
     flags: *mut c_uint,
     active: *mut c_int,
 ) -> CUresult {
-    let g = tri!(check_device(dev));
+    let g = check_device(dev)?;
     if flags.is_null() || active.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let st = g.primary.state.lock().unwrap();
     *flags = g.primary.flags.load(Ordering::Relaxed);
     *active = (st.refs > 0 && st.active) as c_int;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuDevicePrimaryCtxSetFlags: the flags the primary context uses (since CUDA 11 also while it is active);
 /// invalid flags: CUDA_ERROR_INVALID_VALUE
 #[no_mangle]
 pub unsafe extern "system" fn cuDevicePrimaryCtxSetFlags_v2(dev: CUdevice, flags: c_uint) -> CUresult {
-    let g = tri!(check_device(dev));
+    let g = check_device(dev)?;
     if !valid_flags(flags) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     g.primary.flags.store(flags, Ordering::Relaxed);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -224,15 +221,15 @@ pub unsafe extern "system" fn cuDevicePrimaryCtxSetFlags(dev: CUdevice, flags: c
 /// or invalid flags, CUDA_ERROR_INVALID_DEVICE for an invalid device.
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxCreate_v2(ctx: *mut *mut Context, flags: c_uint, dev: CUdevice) -> CUresult {
-    tri!(check_device(dev));
+    check_device(dev)?;
     if ctx.is_null() || !valid_flags(flags) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let c = Box::into_raw(Box::new(Context::new(false, flags)));
     register(c);
     STACK.with(|s| s.borrow_mut().push(c));
     *ctx = c;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuCtxCreate_v3 (CUDA 11.4): execution affinity (SM count partitions) is not supported:
@@ -245,12 +242,12 @@ pub unsafe extern "system" fn cuCtxCreate_v3(
     flags: c_uint,
     dev: CUdevice,
 ) -> CUresult {
-    tri!(check_device(dev));
+    check_device(dev)?;
     if num_params < 0 || (num_params > 0 && params.is_null()) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     if num_params > 0 {
-        return CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY;
+        return Err(CUerror::UNSUPPORTED_EXEC_AFFINITY);
     }
     cuCtxCreate_v2(ctx, flags, dev)
 }
@@ -270,11 +267,11 @@ pub unsafe extern "system" fn cuCtxCreate_v4(
     flags: c_uint,
     dev: CUdevice,
 ) -> CUresult {
-    tri!(check_device(dev));
+    check_device(dev)?;
     if !params.is_null() {
         let p = &*params;
         if !p.cig.is_null() {
-            return CUDA_ERROR_NOT_SUPPORTED;
+            return Err(CUerror::NOT_SUPPORTED);
         }
         return cuCtxCreate_v3(ctx, p.exec_affinity, p.num_exec_affinity, flags, dev);
     }
@@ -287,10 +284,10 @@ pub unsafe extern "system" fn cuCtxCreate_v4(
 /// primary context is released with cuDevicePrimaryCtxRelease, not destroyed: CUDA_ERROR_INVALID_CONTEXT.
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxDestroy_v2(ctx: *mut Context) -> CUresult {
-    tri!(global());
-    let Some(c) = live(ctx) else { return CUDA_ERROR_INVALID_CONTEXT };
+    global()?;
+    let Some(c) = live(ctx) else { return Err(CUerror::INVALID_CONTEXT) };
     if c.primary {
-        return CUDA_ERROR_INVALID_CONTEXT;
+        return Err(CUerror::INVALID_CONTEXT);
     }
     LIVE.lock().unwrap().as_mut().unwrap().remove(&(ctx as usize));
     STACK.with(|s| {
@@ -301,33 +298,33 @@ pub unsafe extern "system" fn cuCtxDestroy_v2(ctx: *mut Context) -> CUresult {
     });
     teardown(c);
     c.state.lock().unwrap().destroyed = true;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuCtxPushCurrent: pushes a valid context (CUDA_ERROR_INVALID_CONTEXT otherwise)
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxPushCurrent_v2(ctx: *mut Context) -> CUresult {
-    tri!(global());
+    global()?;
     if live(ctx).is_none() {
-        return CUDA_ERROR_INVALID_CONTEXT;
+        return Err(CUerror::INVALID_CONTEXT);
     }
     STACK.with(|s| s.borrow_mut().push(ctx));
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuCtxPopCurrent: pops the current context and returns it (pctx may be NULL); an empty stack:
 /// CUDA_ERROR_INVALID_CONTEXT
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxPopCurrent_v2(pctx: *mut *mut Context) -> CUresult {
-    tri!(global());
+    global()?;
     match STACK.with(|s| s.borrow_mut().pop()) {
         Some(c) => {
             if !pctx.is_null() {
                 *pctx = c;
             }
-            CUDA_SUCCESS
+            Ok(())
         }
-        None => CUDA_ERROR_INVALID_CONTEXT,
+        None => Err(CUerror::INVALID_CONTEXT),
     }
 }
 
@@ -335,100 +332,100 @@ pub unsafe extern "system" fn cuCtxPopCurrent_v2(pctx: *mut *mut Context) -> CUr
 /// the calling CPU thread's CUDA context stack is empty")
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxSetCurrent(ctx: *mut Context) -> CUresult {
-    tri!(global());
+    global()?;
     if ctx.is_null() {
         STACK.with(|s| s.borrow_mut().pop());
-        return CUDA_SUCCESS;
+        return Ok(());
     }
     if live(ctx).is_none() {
-        return CUDA_ERROR_INVALID_CONTEXT;
+        return Err(CUerror::INVALID_CONTEXT);
     }
     STACK.with(|s| {
         let mut s = s.borrow_mut();
         s.pop();
         s.push(ctx);
     });
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuCtxGetCurrent: the top of the stack, NULL when there is none
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxGetCurrent(ctx: *mut *mut Context) -> CUresult {
-    tri!(global());
+    global()?;
     if ctx.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *ctx = STACK.with(|s| s.borrow().last().copied().unwrap_or(ptr::null_mut()));
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxGetDevice(dev: *mut CUdevice) -> CUresult {
-    tri!(current());
+    current()?;
     if dev.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *dev = 0;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// The context `ctx` names, or the current one for NULL
-fn ctx_or_current(ctx: *mut Context) -> Result<&'static Context, CUresult> {
+fn ctx_or_current(ctx: *mut Context) -> Result<&'static Context, CUerror> {
     global()?;
     if ctx.is_null() {
         current_unchecked()
     } else {
-        live(ctx).ok_or(CUDA_ERROR_INVALID_CONTEXT)
+        live(ctx).ok_or(CUerror::INVALID_CONTEXT)
     }
 }
 
 /// cuCtxGetApiVersion: 3020 for every context (NULL: the current one)
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxGetApiVersion(ctx: *mut Context, version: *mut c_uint) -> CUresult {
-    tri!(ctx_or_current(ctx));
+    ctx_or_current(ctx)?;
     if version.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *version = API_VERSION;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuCtxGetId (CUDA 12.0): a unique id of the context (NULL: the current one)
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxGetId(ctx: *mut Context, id: *mut u64) -> CUresult {
-    let c = tri!(ctx_or_current(ctx));
+    let c = ctx_or_current(ctx)?;
     if id.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *id = c.id;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxGetFlags(flags: *mut c_uint) -> CUresult {
-    let c = tri!(current_unchecked());
+    let c = current_unchecked()?;
     if flags.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *flags = c.flags.load(Ordering::Relaxed);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuCtxSetFlags (CUDA 12.1)
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxSetFlags(flags: c_uint) -> CUresult {
-    let c = tri!(current_unchecked());
+    let c = current_unchecked()?;
     if !valid_flags(flags) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     c.flags.store(flags, Ordering::Relaxed);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuCtxSynchronize: waits for all work of the current context; returns its sticky error after a kernel fault
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxSynchronize() -> CUresult {
-    let c = tri!(current());
+    let c = current()?;
     stream::synchronize_context(c)
 }
 
@@ -437,73 +434,73 @@ pub unsafe extern "system" fn cuCtxSynchronize() -> CUresult {
 /// cuCtxGetCacheConfig / cuCtxSetCacheConfig: CU_FUNC_CACHE_PREFER_NONE / SHARED / L1 / EQUAL (a hint)
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxGetCacheConfig(config: *mut c_int) -> CUresult {
-    let c = tri!(current());
+    let c = current()?;
     if config.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *config = c.state.lock().unwrap().cache_config as c_int;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxSetCacheConfig(config: c_int) -> CUresult {
-    let c = tri!(current());
+    let c = current()?;
     if !(0..=3).contains(&config) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     c.state.lock().unwrap().cache_config = config as u32;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuCtxGetSharedMemConfig / cuCtxSetSharedMemConfig (deprecated): bank size DEFAULT / FOUR / EIGHT_BYTE
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxGetSharedMemConfig(config: *mut c_int) -> CUresult {
-    let c = tri!(current());
+    let c = current()?;
     if config.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *config = c.state.lock().unwrap().shmem_config as c_int;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxSetSharedMemConfig(config: c_int) -> CUresult {
-    let c = tri!(current());
+    let c = current()?;
     if !(0..=2).contains(&config) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     c.state.lock().unwrap().shmem_config = config as u32;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuCtxGetStreamPriorityRange: least 0, greatest -5 (lower numbers are higher priorities); either pointer may
 /// be NULL
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int) -> CUresult {
-    tri!(current());
+    current()?;
     if !least.is_null() {
         *least = stream::PRIORITY_LEAST;
     }
     if !greatest.is_null() {
         *greatest = stream::PRIORITY_GREATEST;
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxResetPersistingL2Cache() -> CUresult {
-    tri!(current());
-    CUDA_SUCCESS
+    current()?;
+    Ok(())
 }
 
 /// cuCtxGetExecAffinity: execution affinity is not supported
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxGetExecAffinity(affinity: *mut c_void, _type: c_int) -> CUresult {
-    tri!(current());
+    current()?;
     if affinity.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    CUDA_ERROR_UNSUPPORTED_EXEC_AFFINITY
+    Err(CUerror::UNSUPPORTED_EXEC_AFFINITY)
 }
 
 // ---------------------------------------------------------------------------
@@ -514,22 +511,22 @@ pub unsafe extern "system" fn cuCtxGetExecAffinity(affinity: *mut c_void, _type:
 /// (it is the same device: its memory is already accessible)
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxEnablePeerAccess(peer: *mut Context, flags: c_uint) -> CUresult {
-    tri!(current());
+    current()?;
     if flags != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     if live(peer).is_none() {
-        return CUDA_ERROR_INVALID_CONTEXT;
+        return Err(CUerror::INVALID_CONTEXT);
     }
-    CUDA_ERROR_INVALID_DEVICE
+    Err(CUerror::INVALID_DEVICE)
 }
 
 /// cuCtxDisablePeerAccess: "CUDA_ERROR_PEER_ACCESS_NOT_ENABLED if direct peer access has not yet been enabled"
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxDisablePeerAccess(peer: *mut Context) -> CUresult {
-    tri!(current());
+    current()?;
     if live(peer).is_none() {
-        return CUDA_ERROR_INVALID_CONTEXT;
+        return Err(CUerror::INVALID_CONTEXT);
     }
-    CUDA_ERROR_PEER_ACCESS_NOT_ENABLED
+    Err(CUerror::PEER_ACCESS_NOT_ENABLED)
 }

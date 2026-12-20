@@ -153,12 +153,12 @@ fn context_streams(c: &Context) -> Vec<Arc<Stream>> {
 
 /// A stream handle: NULL / CU_STREAM_LEGACY / CU_STREAM_PER_THREAD name the current context's legacy stream;
 /// others must be live streams (CUDA_ERROR_INVALID_HANDLE)
-pub(crate) fn resolve(h: *mut Stream) -> Result<Arc<Stream>, CUresult> {
+pub(crate) fn resolve(h: *mut Stream) -> Result<Arc<Stream>, CUerror> {
     match h as usize {
         0 | CU_STREAM_LEGACY | CU_STREAM_PER_THREAD => Ok(legacy(context::current_unchecked()?)),
         _ => {
             global()?;
-            STREAMS.get(h).ok_or(CUDA_ERROR_INVALID_HANDLE)
+            STREAMS.get(h).ok_or(CUerror::INVALID_HANDLE)
         }
     }
 }
@@ -188,24 +188,22 @@ fn implicit_deps(s: &Arc<Stream>) -> Vec<(Arc<Stream>, u64)> {
 
 /// Submit work to a stream handle of the current context: (result, sequence number of the work in its stream)
 pub(crate) unsafe fn submit_to(h: *mut Stream, op: Op) -> CUresult {
-    let c = tri!(context::current());
-    let s = tri!(resolve(h));
+    let c = context::current()?;
+    let s = resolve(h)?;
     if s.ctx != c.key() {
-        return CUDA_ERROR_INVALID_HANDLE;
+        return Err(CUerror::INVALID_HANDLE);
     }
     submit(&s, op).0
 }
 
 /// A synchronous operation: on the legacy stream, waited for
 pub(crate) unsafe fn submit_sync(op: Op) -> CUresult {
-    let c = tri!(context::current());
+    let c = context::current()?;
     let s = legacy(c);
     let (r, seq) = submit(&s, op);
-    if r != CUDA_SUCCESS {
-        return r;
-    }
+    r?;
     s.wait(seq);
-    c.sticky.load(Ordering::Acquire)
+    code_result(c.sticky.load(Ordering::Acquire))
 }
 
 pub(crate) unsafe fn submit(s: &Arc<Stream>, op: Op) -> (CUresult, u64) {
@@ -220,7 +218,7 @@ pub(crate) unsafe fn submit(s: &Arc<Stream>, op: Op) -> (CUresult, u64) {
     }
     if s.legacy {
         if let Err(e) = graph::legacy_use(s.ctx) {
-            return (e, 0);
+            return (Err(e), 0);
         }
     }
     let deps = implicit_deps(s);
@@ -243,7 +241,7 @@ pub(crate) unsafe fn submit(s: &Arc<Stream>, op: Op) -> (CUresult, u64) {
             .spawn(move || worker(s2))
             .expect("stream worker thread");
     }
-    (CUDA_SUCCESS, seq)
+    (Ok(()), seq)
 }
 
 fn worker(s: Arc<Stream>) {
@@ -265,8 +263,8 @@ fn worker(s: Arc<Stream>) {
             d.wait(*n);
         }
         let r = unsafe { exec(&s, &job.op) };
-        if r != CUDA_SUCCESS && std::env::var_os("ZLUDA_METAL_LOG").is_some() {
-            eprintln!("[zluda metal] asynchronous stream work failed: {r}");
+        if let (Err(e), Some(_)) = (r, std::env::var_os("ZLUDA_METAL_LOG")) {
+            eprintln!("[zluda metal] asynchronous stream work failed: {}", e.0);
         }
         s.complete(job.seq);
     }
@@ -277,67 +275,59 @@ unsafe fn exec(s: &Arc<Stream>, op: &Op) -> CUresult {
     let sticky = s.context().sticky.load(Ordering::Acquire);
     match op {
         Op::Callback(f, h, data) => {
-            f(*h as *mut Stream, sticky, *data as *mut c_void);
-            return CUDA_SUCCESS;
+            f(*h as *mut Stream, code_result(sticky), *data as *mut c_void);
+            return Ok(());
         }
         Op::Host(f, data) => {
             if sticky == 0 {
                 f(*data as *mut c_void);
             }
-            return CUDA_SUCCESS;
+            return Ok(());
         }
         Op::Record(e, gen) => {
             e.stamp(*gen);
-            return CUDA_SUCCESS;
+            return Ok(());
         }
         Op::Wait(o, seq) => {
             o.wait(*seq);
-            return CUDA_SUCCESS;
+            return Ok(());
         }
         _ => {}
     }
-    if sticky != 0 {
-        return sticky;
-    }
+    code_result(sticky)?;
     match op {
         Op::Kernel(l) => run_kernel(l),
-        Op::Copy(c) => match host_access() {
-            Ok(()) => {
-                crate::device_rt::flush();
-                c.run()
-            }
-            Err(e) => e,
-        },
-        Op::Set(m) => match host_access() {
-            Ok(()) => m.run(),
-            Err(e) => e,
-        },
+        Op::Copy(c) => {
+            host_access()?;
+            crate::device_rt::flush();
+            c.run()
+        }
+        Op::Set(m) => {
+            host_access()?;
+            m.run()
+        }
         Op::Free(p) => memory::free_now(*p),
-        _ => CUDA_SUCCESS,
+        _ => Ok(()),
     }
 }
 
 /// The Metal backend runs kernels asynchronously: host access to device memory waits for them
-fn host_access() -> Result<(), CUresult> {
+fn host_access() -> Result<(), CUerror> {
     backend::synchronize().map_err(|e| {
-        device_fault(e, CUDA_ERROR_LAUNCH_FAILED);
-        CUDA_ERROR_LAUNCH_FAILED
+        device_fault(e, CUerror::LAUNCH_FAILED);
+        CUerror::LAUNCH_FAILED
     })
 }
 
 /// Wait for every stream of a context; its sticky error afterwards
 pub(crate) fn synchronize_context(c: &Context) -> CUresult {
-    if let Err(e) = graph::sync_during_capture(c.key(), None) {
-        return e;
-    }
+    graph::sync_during_capture(c.key(), None)?;
     for s in context_streams(c) {
         s.wait(s.submitted());
     }
     crate::device_rt::flush();
-    if let Err(e) = host_access() {
-        return e;
-    }
-    c.sticky.load(Ordering::Acquire)
+    host_access()?;
+    code_result(c.sticky.load(Ordering::Acquire))
 }
 
 /// At the start of a library call (cuBLAS, cuFFT, cuRAND, cuSPARSE, cuSOLVER: they run on the calling thread,
@@ -424,79 +414,79 @@ pub unsafe extern "system" fn cuStreamCreate(stream: *mut *mut Stream, flags: c_
 /// cuStreamCreateWithPriority: "priorities outside the range [greatest, least] are clamped"
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamCreateWithPriority(stream: *mut *mut Stream, flags: c_uint, priority: c_int) -> CUresult {
-    let c = tri!(context::current());
+    let c = context::current()?;
     if stream.is_null() || flags & !CU_STREAM_NON_BLOCKING != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let p = priority.clamp(PRIORITY_GREATEST, PRIORITY_LEAST);
     *stream = STREAMS.insert(Arc::new(Stream::new(c.key(), flags, p, false)));
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuStreamDestroy: returns at once; work still queued completes first. The legacy stream cannot be destroyed
 /// (CUDA_ERROR_INVALID_HANDLE).
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamDestroy_v2(stream: *mut Stream) -> CUresult {
-    tri!(global());
+    global()?;
     match STREAMS.remove(stream) {
         Some(s) => {
             *s.capture.lock().unwrap() = None;
-            CUDA_SUCCESS
+            Ok(())
         }
-        None => CUDA_ERROR_INVALID_HANDLE,
+        None => Err(CUerror::INVALID_HANDLE),
     }
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamGetFlags(stream: *mut Stream, flags: *mut c_uint) -> CUresult {
-    let s = tri!(resolve(stream));
+    let s = resolve(stream)?;
     if flags.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *flags = s.flags;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamGetPriority(stream: *mut Stream, priority: *mut c_int) -> CUresult {
-    let s = tri!(resolve(stream));
+    let s = resolve(stream)?;
     if priority.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *priority = s.priority;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuStreamGetCtx: the stream's context (the current one for the legacy stream)
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamGetCtx(stream: *mut Stream, ctx: *mut *mut Context) -> CUresult {
-    let s = tri!(resolve(stream));
+    let s = resolve(stream)?;
     if ctx.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *ctx = s.ctx as *mut Context;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuStreamGetId (CUDA 12.0): a unique id per stream
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamGetId(stream: *mut Stream, id: *mut u64) -> CUresult {
-    let s = tri!(resolve(stream));
+    let s = resolve(stream)?;
     if id.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *id = s.id;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamGetDevice(stream: *mut Stream, dev: *mut CUdevice) -> CUresult {
-    tri!(resolve(stream));
+    resolve(stream)?;
     if dev.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *dev = 0;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuStreamSynchronize: waits for the stream's work (the legacy stream: also every blocking stream's); the
@@ -504,9 +494,9 @@ pub unsafe extern "system" fn cuStreamGetDevice(stream: *mut Stream, dev: *mut C
 /// (CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, which invalidates the capture).
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamSynchronize(stream: *mut Stream) -> CUresult {
-    tri!(context::current_unchecked());
-    let s = tri!(resolve(stream));
-    tri!(graph::sync_during_capture(s.ctx, Some(&s)));
+    context::current_unchecked()?;
+    let s = resolve(stream)?;
+    graph::sync_during_capture(s.ctx, Some(&s))?;
     s.wait(s.submitted());
     if s.legacy {
         for o in STREAMS.all() {
@@ -516,37 +506,35 @@ pub unsafe extern "system" fn cuStreamSynchronize(stream: *mut Stream) -> CUresu
         }
     }
     crate::device_rt::flush();
-    if let Err(e) = host_access() {
-        return e;
-    }
-    s.context().sticky.load(Ordering::Acquire)
+    host_access()?;
+    code_result(s.context().sticky.load(Ordering::Acquire))
 }
 
 /// cuStreamQuery: CUDA_SUCCESS when all the stream's work is complete, CUDA_ERROR_NOT_READY otherwise
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamQuery(stream: *mut Stream) -> CUresult {
-    tri!(context::current_unchecked());
-    let s = tri!(resolve(stream));
-    tri!(graph::sync_during_capture(s.ctx, Some(&s)));
+    context::current_unchecked()?;
+    let s = resolve(stream)?;
+    graph::sync_during_capture(s.ctx, Some(&s))?;
     let mut ready = s.idle();
     if s.legacy {
         ready &= STREAMS.all().iter().all(|o| o.ctx != s.ctx || !o.blocking() || o.idle());
     }
     if !ready {
-        return CUDA_ERROR_NOT_READY;
+        return Err(CUerror::NOT_READY);
     }
-    s.context().sticky.load(Ordering::Acquire)
+    code_result(s.context().sticky.load(Ordering::Acquire))
 }
 
 /// cuStreamWaitEvent: the stream's later work waits for the event's last record (a no-op for an event that was
 /// never recorded). Flags 0 or CU_EVENT_WAIT_EXTERNAL (1).
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamWaitEvent(stream: *mut Stream, event: *mut Event, flags: c_uint) -> CUresult {
-    tri!(context::current());
-    let s = tri!(resolve(stream));
-    let Some(e) = EVENTS.get(event) else { return CUDA_ERROR_INVALID_HANDLE };
+    context::current()?;
+    let s = resolve(stream)?;
+    let Some(e) = EVENTS.get(event) else { return Err(CUerror::INVALID_HANDLE) };
     if flags & !1 != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     wait_event(&s, &e)
 }
@@ -558,7 +546,7 @@ pub(crate) unsafe fn wait_event(s: &Arc<Stream>, e: &Arc<Event>) -> CUresult {
     let rec = e.st.lock().unwrap().rec.clone();
     match rec {
         Some((o, seq)) if !Arc::ptr_eq(&o, s) && o.done() < seq => submit(s, Op::Wait(o, seq)).0,
-        _ => CUDA_SUCCESS,
+        _ => Ok(()),
     }
 }
 
@@ -570,12 +558,12 @@ pub unsafe extern "system" fn cuStreamAddCallback(
     data: *mut c_void,
     flags: c_uint,
 ) -> CUresult {
-    tri!(context::current());
-    let Some(cb) = cb else { return CUDA_ERROR_INVALID_VALUE };
+    context::current()?;
+    let Some(cb) = cb else { return Err(CUerror::INVALID_VALUE) };
     if flags != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let s = tri!(resolve(stream));
+    let s = resolve(stream)?;
     let h = s.handle();
     submit(&s, Op::Callback(cb, h as usize, data as usize)).0
 }
@@ -584,8 +572,8 @@ pub unsafe extern "system" fn cuStreamAddCallback(
 /// stream waits for it
 #[no_mangle]
 pub unsafe extern "system" fn cuLaunchHostFunc(stream: *mut Stream, f: Option<HostFn>, data: *mut c_void) -> CUresult {
-    tri!(context::current());
-    let Some(f) = f else { return CUDA_ERROR_INVALID_VALUE };
+    context::current()?;
+    let Some(f) = f else { return Err(CUerror::INVALID_VALUE) };
     submit_to(stream, Op::Host(f, data as usize))
 }
 
@@ -657,15 +645,15 @@ unsafe extern "system" fn run_mem_op(data: *mut c_void) {
 }
 
 unsafe fn submit_mem_op(stream: *mut Stream, addr: CUdeviceptr, value: u64, wide: bool, write: bool, flags: c_uint) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     let cond = flags & 0xF;
     if (!write && cond > 3) || addr % if wide { 8 } else { 4 } != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let Some(p) = mem_op_pointer(addr, wide) else { return CUDA_ERROR_INVALID_VALUE };
+    let Some(p) = mem_op_pointer(addr, wide) else { return Err(CUerror::INVALID_VALUE) };
     let op = Box::into_raw(Box::new(MemOp { p, value, wide, write, cond }));
     let r = submit_to(stream, Op::Host(run_mem_op, op as usize));
-    if r != CUDA_SUCCESS {
+    if r.is_err() {
         drop(Box::from_raw(op));
     }
     r
@@ -709,9 +697,9 @@ pub unsafe extern "system" fn cuStreamWriteValue64(stream: *mut Stream, addr: CU
 /// 24; the operations run in order
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamBatchMemOp_v2(stream: *mut Stream, count: c_uint, params: *const u8, _flags: c_uint) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if count > 0 && params.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     for i in 0..count as usize {
         let q = params.add(48 * i);
@@ -724,14 +712,12 @@ pub unsafe extern "system" fn cuStreamBatchMemOp_v2(stream: *mut Stream, count: 
             2 => submit_mem_op(stream, addr, value & 0xFFFF_FFFF, false, true, flags),
             4 => submit_mem_op(stream, addr, value, true, false, flags),
             5 => submit_mem_op(stream, addr, value, true, true, flags),
-            3 | 6 => CUDA_SUCCESS,
-            _ => CUDA_ERROR_INVALID_VALUE,
+            3 | 6 => Ok(()),
+            _ => Err(CUerror::INVALID_VALUE),
         };
-        if r != CUDA_SUCCESS {
-            return r;
-        }
+        r?;
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamBatchMemOp(stream: *mut Stream, count: c_uint, params: *const u8, flags: c_uint) -> CUresult {
@@ -741,11 +727,11 @@ pub unsafe extern "system" fn cuStreamBatchMemOp(stream: *mut Stream, count: c_u
 /// cuStreamAttachMemAsync: managed memory is visible to every stream already
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamAttachMemAsync(stream: *mut Stream, p: CUdeviceptr, _len: usize, flags: c_uint) -> CUresult {
-    tri!(context::current());
-    tri!(resolve(stream));
+    context::current()?;
+    resolve(stream)?;
     // CU_MEM_ATTACH_GLOBAL 1, HOST 2, SINGLE 4
     if ![1, 2, 4].contains(&flags) || !matches!(memory::lookup(p), Some((_, a)) if a.kind == memory::Kind::Managed) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     submit_to(stream, Op::Empty)
 }
@@ -803,9 +789,9 @@ impl Event {
 /// CU_EVENT_DISABLE_TIMING
 #[no_mangle]
 pub unsafe extern "system" fn cuEventCreate(event: *mut *mut Event, flags: c_uint) -> CUresult {
-    let c = tri!(context::current());
+    let c = context::current()?;
     if event.is_null() || flags & !7 != 0 || (flags & CU_EVENT_INTERPROCESS != 0 && flags & CU_EVENT_DISABLE_TIMING == 0) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     if flags & CU_EVENT_DISABLE_TIMING == 0 && sim_timing() {
         crate::agx::want_timing();
@@ -815,15 +801,15 @@ pub unsafe extern "system" fn cuEventCreate(event: *mut *mut Event, flags: c_uin
         flags,
         st: Mutex::new(EventState { gen: 0, rec: None, time: None, captured: None }),
     }));
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuEventDestroy_v2(event: *mut Event) -> CUresult {
-    tri!(global());
+    global()?;
     match EVENTS.remove(event) {
-        Some(_) => CUDA_SUCCESS,
-        None => CUDA_ERROR_INVALID_HANDLE,
+        Some(_) => Ok(()),
+        None => Err(CUerror::INVALID_HANDLE),
     }
 }
 
@@ -840,7 +826,7 @@ pub(crate) unsafe fn record(e: &Arc<Event>, s: &Arc<Stream>) -> CUresult {
     // the record is its stream's next piece of work
     let (r, seq) = submit(s, Op::Record(e.clone(), gen));
     let mut st = e.st.lock().unwrap();
-    if st.gen == gen && r == CUDA_SUCCESS {
+    if st.gen == gen && r.is_ok() {
         st.rec = Some((s.clone(), seq));
     }
     r
@@ -849,11 +835,11 @@ pub(crate) unsafe fn record(e: &Arc<Event>, s: &Arc<Stream>) -> CUresult {
 /// cuEventRecord: the event completes when the stream's work before it has completed
 #[no_mangle]
 pub unsafe extern "system" fn cuEventRecord(event: *mut Event, stream: *mut Stream) -> CUresult {
-    tri!(context::current());
-    let Some(e) = EVENTS.get(event) else { return CUDA_ERROR_INVALID_HANDLE };
-    let s = tri!(resolve(stream));
+    context::current()?;
+    let Some(e) = EVENTS.get(event) else { return Err(CUerror::INVALID_HANDLE) };
+    let s = resolve(stream)?;
     if s.ctx != e.ctx {
-        return CUDA_ERROR_INVALID_HANDLE;
+        return Err(CUerror::INVALID_HANDLE);
     }
     record(&e, &s)
 }
@@ -862,8 +848,8 @@ pub unsafe extern "system" fn cuEventRecord(event: *mut Event, stream: *mut Stre
 #[no_mangle]
 pub unsafe extern "system" fn cuEventRecordWithFlags(event: *mut Event, stream: *mut Stream, flags: c_uint) -> CUresult {
     if flags & !1 != 0 {
-        tri!(global());
-        return CUDA_ERROR_INVALID_VALUE;
+        global()?;
+        return Err(CUerror::INVALID_VALUE);
     }
     cuEventRecord(event, stream)
 }
@@ -872,37 +858,37 @@ pub unsafe extern "system" fn cuEventRecordWithFlags(event: *mut Event, stream: 
 /// recorded), CUDA_ERROR_NOT_READY otherwise; CUDA_ERROR_CAPTURED_EVENT for an event recorded in a capture
 #[no_mangle]
 pub unsafe extern "system" fn cuEventQuery(event: *mut Event) -> CUresult {
-    tri!(global());
-    let Some(e) = EVENTS.get(event) else { return CUDA_ERROR_INVALID_HANDLE };
+    global()?;
+    let Some(e) = EVENTS.get(event) else { return Err(CUerror::INVALID_HANDLE) };
     if e.st.lock().unwrap().captured.is_some() {
-        return CUDA_ERROR_CAPTURED_EVENT;
+        return Err(CUerror::CAPTURED_EVENT);
     }
     if e.complete() {
-        CUDA_SUCCESS
+        Ok(())
     } else {
-        CUDA_ERROR_NOT_READY
+        Err(CUerror::NOT_READY)
     }
 }
 
 /// cuEventSynchronize: waits for the event's last record (returns at once for a never recorded event)
 #[no_mangle]
 pub unsafe extern "system" fn cuEventSynchronize(event: *mut Event) -> CUresult {
-    tri!(global());
-    let Some(e) = EVENTS.get(event) else { return CUDA_ERROR_INVALID_HANDLE };
+    global()?;
+    let Some(e) = EVENTS.get(event) else { return Err(CUerror::INVALID_HANDLE) };
     let rec = {
         let st = e.st.lock().unwrap();
         if st.captured.is_some() {
-            return CUDA_ERROR_CAPTURED_EVENT;
+            return Err(CUerror::CAPTURED_EVENT);
         }
         st.rec.clone()
     };
     if let Some((s, seq)) = rec {
         s.wait(seq);
         crate::device_rt::flush();
-        return s.context().sticky.load(Ordering::Acquire);
+        return code_result(s.context().sticky.load(Ordering::Acquire));
     }
     crate::device_rt::flush();
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuEventElapsedTime: milliseconds between two completed records. CUDA_ERROR_INVALID_HANDLE if either event
@@ -910,25 +896,25 @@ pub unsafe extern "system" fn cuEventSynchronize(event: *mut Event) -> CUresult 
 /// completed.
 #[no_mangle]
 pub unsafe extern "system" fn cuEventElapsedTime(ms: *mut f32, start: *mut Event, end: *mut Event) -> CUresult {
-    tri!(global());
+    global()?;
     if ms.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let (Some(s), Some(e)) = (EVENTS.get(start), EVENTS.get(end)) else { return CUDA_ERROR_INVALID_HANDLE };
+    let (Some(s), Some(e)) = (EVENTS.get(start), EVENTS.get(end)) else { return Err(CUerror::INVALID_HANDLE) };
     if (s.flags | e.flags) & CU_EVENT_DISABLE_TIMING != 0 {
-        return CUDA_ERROR_INVALID_HANDLE;
+        return Err(CUerror::INVALID_HANDLE);
     }
     for x in [&s, &e] {
         let st = x.st.lock().unwrap();
         if st.rec.is_none() && st.captured.is_none() {
-            return CUDA_ERROR_INVALID_HANDLE;
+            return Err(CUerror::INVALID_HANDLE);
         }
     }
     if !s.complete() || !e.complete() {
-        return CUDA_ERROR_NOT_READY;
+        return Err(CUerror::NOT_READY);
     }
     let (Some(t0), Some(t1)) = (s.st.lock().unwrap().time, e.st.lock().unwrap().time) else {
-        return CUDA_ERROR_NOT_READY;
+        return Err(CUerror::NOT_READY);
     };
     *ms = if sim_timing() {
         ((t1.1 - t0.1) / 1e6) as f32
@@ -937,7 +923,7 @@ pub unsafe extern "system" fn cuEventElapsedTime(ms: *mut f32, start: *mut Event
     } else {
         -(t0.0.duration_since(t1.0).as_secs_f32() * 1000.0)
     };
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuEventElapsedTime_v2 (CUDA 12.8): the same

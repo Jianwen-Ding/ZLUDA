@@ -145,25 +145,22 @@ fn layers_of(d: &CUDA_ARRAY3D_DESCRIPTOR) -> usize {
     }
 }
 
-fn validate_desc(d: &CUDA_ARRAY3D_DESCRIPTOR) -> Result<(), CUresult> {
+fn validate_desc(d: &CUDA_ARRAY3D_DESCRIPTOR) -> Result<(), CUerror> {
     if d.width == 0 || format_bytes(d.format).is_none() || !matches!(d.num_channels, 1 | 2 | 4) {
-        return Err(CUDA_ERROR_INVALID_VALUE);
+        return Err(CUerror::INVALID_VALUE);
     }
     if d.height == 0 && d.depth != 0 && d.flags & ARRAY3D_LAYERED == 0 {
-        return Err(CUDA_ERROR_INVALID_VALUE);
+        return Err(CUerror::INVALID_VALUE);
     }
     if d.flags & ARRAY3D_CUBEMAP != 0 && (d.width != d.height || (d.flags & ARRAY3D_LAYERED == 0 && d.depth != 6)) {
-        return Err(CUDA_ERROR_INVALID_VALUE);
+        return Err(CUerror::INVALID_VALUE);
     }
     Ok(())
 }
 
-unsafe fn alloc_zeroed(n: usize) -> Result<u64, CUresult> {
+unsafe fn alloc_zeroed(n: usize) -> Result<u64, CUerror> {
     let mut p: CUdeviceptr = 0;
-    let r = memory::cuMemAlloc_v2(&mut p, n.max(1));
-    if r != CUDA_SUCCESS {
-        return Err(r);
-    }
+    memory::cuMemAlloc_v2(&mut p, n.max(1))?;
     if let Some((h, _)) = backend::host_pointer(p) {
         ptr::write_bytes(h, 0, n.max(1));
     }
@@ -171,23 +168,23 @@ unsafe fn alloc_zeroed(n: usize) -> Result<u64, CUresult> {
 }
 
 unsafe fn create_array(out: *mut *mut Array, d: CUDA_ARRAY3D_DESCRIPTOR) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if out.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    tri!(validate_desc(&d));
+    validate_desc(&d)?;
     let mut a = Array { base: 0, owner: None, desc: d, layers: layers_of(&d) };
-    let base = tri!(alloc_zeroed(a.bytes_level(0)));
+    let base = alloc_zeroed(a.bytes_level(0))?;
     a.base = base;
     a.owner = Some(base);
     *out = ARRAYS.insert(Arc::new(a));
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuArrayCreate_v2(out: *mut *mut Array, p: *const CUDA_ARRAY_DESCRIPTOR) -> CUresult {
     if p.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let p = &*p;
     create_array(out, CUDA_ARRAY3D_DESCRIPTOR {
@@ -203,21 +200,21 @@ pub unsafe extern "system" fn cuArrayCreate_v2(out: *mut *mut Array, p: *const C
 #[no_mangle]
 pub unsafe extern "system" fn cuArray3DCreate_v2(out: *mut *mut Array, p: *const CUDA_ARRAY3D_DESCRIPTOR) -> CUresult {
     if p.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     create_array(out, *p)
 }
 
-pub(crate) fn array(a: *const Array) -> Result<Arc<Array>, CUresult> {
-    ARRAYS.get(a).ok_or(CUDA_ERROR_INVALID_HANDLE)
+pub(crate) fn array(a: *const Array) -> Result<Arc<Array>, CUerror> {
+    ARRAYS.get(a).ok_or(CUerror::INVALID_HANDLE)
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuArrayDestroy(a: *mut Array) -> CUresult {
-    let arr = tri!(array(a));
+    let arr = array(a)?;
     let Some(owner) = arr.owner else {
         // a level of a mipmapped array goes with it
-        return CUDA_ERROR_INVALID_HANDLE;
+        return Err(CUerror::INVALID_HANDLE);
     };
     ARRAYS.remove(a);
     memory::cuMemFree_v2(owner)
@@ -225,9 +222,9 @@ pub unsafe extern "system" fn cuArrayDestroy(a: *mut Array) -> CUresult {
 
 #[no_mangle]
 pub unsafe extern "system" fn cuArrayGetDescriptor_v2(out: *mut CUDA_ARRAY_DESCRIPTOR, a: *mut Array) -> CUresult {
-    let arr = tri!(array(a));
+    let arr = array(a)?;
     if out.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *out = CUDA_ARRAY_DESCRIPTOR {
         width: arr.desc.width,
@@ -235,17 +232,17 @@ pub unsafe extern "system" fn cuArrayGetDescriptor_v2(out: *mut CUDA_ARRAY_DESCR
         format: arr.desc.format,
         num_channels: arr.desc.num_channels,
     };
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuArray3DGetDescriptor_v2(out: *mut CUDA_ARRAY3D_DESCRIPTOR, a: *mut Array) -> CUresult {
-    let arr = tri!(array(a));
+    let arr = array(a)?;
     if out.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *out = arr.desc;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -254,18 +251,18 @@ pub unsafe extern "system" fn cuMipmappedArrayCreate(
     p: *const CUDA_ARRAY3D_DESCRIPTOR,
     levels: c_uint,
 ) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if out.is_null() || p.is_null() || levels == 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let d = *p;
-    tri!(validate_desc(&d));
+    validate_desc(&d)?;
     let layers = layers_of(&d);
     let proto = Array { base: 0, owner: None, desc: d, layers };
     let max_levels = (usize::BITS - proto.w().max(proto.h()).max(proto.d()).leading_zeros()) as usize;
     let levels = (levels as usize).min(max_levels).min(16);
     let total: usize = (0..levels).map(|l| proto.bytes_level(l)).sum();
-    let base = tri!(alloc_zeroed(total));
+    let base = alloc_zeroed(total)?;
     let mut level_arrays = Vec::new();
     let mut off = 0;
     for l in 0..levels {
@@ -281,7 +278,7 @@ pub unsafe extern "system" fn cuMipmappedArrayCreate(
         off += proto.bytes_level(l);
     }
     *out = MIPMAPS.insert(Arc::new(MipmappedArray { base, desc: d, layers, levels, level_arrays }));
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -290,17 +287,17 @@ pub unsafe extern "system" fn cuMipmappedArrayGetLevel(
     m: *mut MipmappedArray,
     level: c_uint,
 ) -> CUresult {
-    let Some(mm) = MIPMAPS.get(m) else { return CUDA_ERROR_INVALID_HANDLE };
+    let Some(mm) = MIPMAPS.get(m) else { return Err(CUerror::INVALID_HANDLE) };
     if out.is_null() || level as usize >= mm.levels {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *out = mm.level_arrays[level as usize];
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuMipmappedArrayDestroy(m: *mut MipmappedArray) -> CUresult {
-    let Some(mm) = MIPMAPS.remove(m) else { return CUDA_ERROR_INVALID_HANDLE };
+    let Some(mm) = MIPMAPS.remove(m) else { return Err(CUerror::INVALID_HANDLE) };
     for a in &mm.level_arrays {
         ARRAYS.remove(*a);
     }
@@ -309,12 +306,12 @@ pub unsafe extern "system" fn cuMipmappedArrayDestroy(m: *mut MipmappedArray) ->
 
 /// One side of a 2D / 3D copy that is an array: the device address of texel byte (x, y, z), the row pitch and
 /// slice height
-pub(crate) fn array_end(a: *mut c_void, x: usize, y: usize, z: usize) -> Result<(End, usize, usize), CUresult> {
+pub(crate) fn array_end(a: *mut c_void, x: usize, y: usize, z: usize) -> Result<(End, usize, usize), CUerror> {
     let arr = array(a as *const Array)?;
     let (pitch, h) = (arr.pitch(), arr.h());
     let off = (z * h + y) * pitch + x;
     if off > arr.bytes_level(0) {
-        return Err(CUDA_ERROR_INVALID_VALUE);
+        return Err(CUerror::INVALID_VALUE);
     }
     Ok((End { addr: arr.base + off as u64, device: true }, pitch, h))
 }
@@ -330,7 +327,7 @@ unsafe fn copy_array_linear(
     to_array: bool,
     stream: Option<*mut Stream>,
 ) -> CUresult {
-    let (ae, _, _) = tri!(array_end(a as *mut c_void, a_off, 0, 0));
+    let (ae, _, _) = array_end(a as *mut c_void, a_off, 0, 0)?;
     let c = if to_array { memory::Copy3D::linear(ae, other, n) } else { memory::Copy3D::linear(other, ae, n) };
     memory::run_copy(c, stream)
 }
@@ -379,7 +376,7 @@ pub unsafe extern "system" fn cuMemcpyAtoA_v2(
     soff: usize,
     n: usize,
 ) -> CUresult {
-    let (se, _, _) = tri!(array_end(src as *mut c_void, soff, 0, 0));
+    let (se, _, _) = array_end(src as *mut c_void, soff, 0, 0)?;
     copy_array_linear(dst, doff, se, n, true, None)
 }
 
@@ -467,7 +464,7 @@ struct Texels {
     cubemap: bool,
 }
 
-unsafe fn texels(r: &CUDA_RESOURCE_DESC) -> Result<Texels, CUresult> {
+unsafe fn texels(r: &CUDA_RESOURCE_DESC) -> Result<Texels, CUerror> {
     let from = |a: &Array, levels: usize| Texels {
         base: a.base,
         format: a.desc.format,
@@ -481,7 +478,7 @@ unsafe fn texels(r: &CUDA_RESOURCE_DESC) -> Result<Texels, CUresult> {
     match r.res_type {
         RES_ARRAY => Ok(from(&*array(r.res[0] as *const Array)?, 1)),
         RES_MIPMAPPED_ARRAY => {
-            let mm = MIPMAPS.get(r.res[0] as *const MipmappedArray).ok_or(CUDA_ERROR_INVALID_HANDLE)?;
+            let mm = MIPMAPS.get(r.res[0] as *const MipmappedArray).ok_or(CUerror::INVALID_HANDLE)?;
             let a = Array { base: mm.base, owner: None, desc: mm.desc, layers: mm.layers };
             Ok(from(&a, mm.levels))
         }
@@ -489,29 +486,29 @@ unsafe fn texels(r: &CUDA_RESOURCE_DESC) -> Result<Texels, CUresult> {
             let dev = r.res[0];
             let fc = r.res[1] as u32 as c_uint;
             let ch = (r.res[1] >> 32) as c_uint;
-            let tb = format_bytes(fc).ok_or(CUDA_ERROR_INVALID_VALUE)? as u64 * ch as u64;
+            let tb = format_bytes(fc).ok_or(CUerror::INVALID_VALUE)? as u64 * ch as u64;
             if dev == 0 || !matches!(ch, 1 | 2 | 4) {
-                return Err(CUDA_ERROR_INVALID_VALUE);
+                return Err(CUerror::INVALID_VALUE);
             }
             let (dims, pitch) = if r.res_type == RES_LINEAR {
                 ([r.res[2] / tb, 0, 0], 0)
             } else {
                 let (w, h, pitch) = (r.res[2], r.res[3], r.res[4]);
                 if pitch < w * tb || w == 0 || h == 0 {
-                    return Err(CUDA_ERROR_INVALID_VALUE);
+                    return Err(CUerror::INVALID_VALUE);
                 }
                 ([w, h, 0], if pitch == w * tb { 0 } else { pitch })
             };
             Ok(Texels { base: dev, format: fc, channels: ch as u64, dims, layers: 0, levels: 1, pitch, cubemap: false })
         }
-        _ => Err(CUDA_ERROR_INVALID_VALUE),
+        _ => Err(CUerror::INVALID_VALUE),
     }
 }
 
 /// Write a descriptor to new device memory; its address is the handle
-unsafe fn publish(words: [u64; 16], o: Object) -> Result<u64, CUresult> {
+unsafe fn publish(words: [u64; 16], o: Object) -> Result<u64, CUerror> {
     let p = alloc_zeroed(128)?;
-    let Some((h, _)) = backend::host_pointer(p) else { return Err(CUDA_ERROR_OUT_OF_MEMORY) };
+    let Some((h, _)) = backend::host_pointer(p) else { return Err(CUerror::OUT_OF_MEMORY) };
     ptr::copy_nonoverlapping(words.as_ptr() as *const u8, h, 128);
     objects().get_or_insert_with(HashMap::new).insert(p, o);
     Ok(p)
@@ -524,17 +521,17 @@ pub unsafe extern "system" fn cuTexObjectCreate(
     tex: *const CUDA_TEXTURE_DESC,
     view: *const CUDA_RESOURCE_VIEW_DESC,
 ) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if out.is_null() || res.is_null() || tex.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let (r, t) = (*res, *tex);
-    let x = tri!(texels(&r));
+    let x = texels(&r)?;
     let int_format = !matches!(x.format, FMT_HALF | FMT_FLOAT);
     let read_norm = int_format && t.flags & TRSF_READ_AS_INTEGER == 0;
     if t.filter_mode == 1 && int_format && !read_norm {
         // linear filtering needs a float result
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let flags = (if x.cubemap { 2 } else { 0 }) | (x.pitch << 32);
     let words = [
@@ -556,21 +553,21 @@ pub unsafe extern "system" fn cuTexObjectCreate(
         (t.mipmap_filter_mode == 1) as u64,
     ];
     let o = Object { res: r, tex: Some(t), view: (!view.is_null()).then(|| *view) };
-    *out = tri!(publish(words, o));
-    CUDA_SUCCESS
+    *out = publish(words, o)?;
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuSurfObjectCreate(out: *mut u64, res: *const CUDA_RESOURCE_DESC) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if out.is_null() || res.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let r = *res;
     if r.res_type != RES_ARRAY {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let a = tri!(array(r.res[0] as *const Array));
+    let a = array(r.res[0] as *const Array)?;
     let layered = a.desc.flags & (ARRAY3D_LAYERED | ARRAY3D_CUBEMAP) != 0;
     let words = [
         SF_MAGIC,
@@ -590,8 +587,8 @@ pub unsafe extern "system" fn cuSurfObjectCreate(out: *mut u64, res: *const CUDA
         0,
         0,
     ];
-    *out = tri!(publish(words, Object { res: r, tex: None, view: None }));
-    CUDA_SUCCESS
+    *out = publish(words, Object { res: r, tex: None, view: None })?;
+    Ok(())
 }
 
 unsafe fn destroy(h: u64, texture: bool) -> CUresult {
@@ -604,7 +601,7 @@ unsafe fn destroy(h: u64, texture: bool) -> CUresult {
     };
     match gone {
         Some(_) => memory::cuMemFree_v2(h),
-        None => CUDA_ERROR_INVALID_VALUE,
+        None => Err(CUerror::INVALID_VALUE),
     }
 }
 
@@ -619,14 +616,14 @@ pub unsafe extern "system" fn cuSurfObjectDestroy(h: u64) -> CUresult {
 
 unsafe fn with_object<T>(h: u64, out: *mut T, f: impl FnOnce(&Object) -> Option<T>) -> CUresult {
     if out.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     match objects().as_ref().and_then(|m| m.get(&h)).and_then(f) {
         Some(v) => {
             *out = v;
-            CUDA_SUCCESS
+            Ok(())
         }
-        None => CUDA_ERROR_INVALID_VALUE,
+        None => Err(CUerror::INVALID_VALUE),
     }
 }
 

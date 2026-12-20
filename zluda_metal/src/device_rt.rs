@@ -12,7 +12,7 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use crate::backend;
-use crate::cuda::{CUresult, CUDA_ERROR_INVALID_VALUE, CUDA_SUCCESS};
+use crate::cuda::{CUerror, CUresult};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
@@ -28,7 +28,6 @@ const LIMITS: usize = 7;
 /// CUDA's defaults (documented): 1 KiB of stack per thread, a 1 MiB printf FIFO, an 8 MiB heap, sync depth 2,
 /// 2048 pending launches, 64-byte L2 fetches, no persisting L2
 const DEFAULT_LIMITS: [u64; LIMITS] = [1024, 1 << 20, 8 << 20, 2, 2048, 64, 0];
-pub const CUDA_ERROR_UNSUPPORTED_LIMIT: CUresult = 215;
 
 /// devrt.inc: the heap's header (bump offset, size, the free lists) before the arena
 const HEAP_ARENA: u64 = 1280;
@@ -418,7 +417,7 @@ unsafe fn print_fifo(fifo: u64) {
 /// a kernel that needs more faults with CUDA_ERROR_HARDWARE_STACK_ERROR).
 pub fn set_limit(limit: c_int, value: u64) -> CUresult {
     if !(0..LIMITS as c_int).contains(&limit) {
-        return CUDA_ERROR_UNSUPPORTED_LIMIT;
+        return Err(CUerror::UNSUPPORTED_LIMIT);
     }
     if limit == CU_LIMIT_PRINTF_FIFO_SIZE {
         flush();
@@ -432,46 +431,37 @@ pub fn set_limit(limit: c_int, value: u64) -> CUresult {
                 }
             }
             CU_LIMIT_MALLOC_HEAP_SIZE if s.heap != 0 && value != s.limits[limit as usize] => {
-                return CUDA_ERROR_INVALID_VALUE;
+                return Err(CUerror::INVALID_VALUE);
             }
-            CU_LIMIT_MAX_L2_FETCH_GRANULARITY if value > 128 => return CUDA_ERROR_INVALID_VALUE,
+            CU_LIMIT_MAX_L2_FETCH_GRANULARITY if value > 128 => return Err(CUerror::INVALID_VALUE),
             _ => {}
         }
         s.limits[limit as usize] = value;
-        CUDA_SUCCESS
+        Ok(())
     })
 }
 
-pub fn get_limit(limit: c_int) -> Result<u64, CUresult> {
+pub fn get_limit(limit: c_int) -> Result<u64, CUerror> {
     if !(0..LIMITS as c_int).contains(&limit) {
-        return Err(CUDA_ERROR_UNSUPPORTED_LIMIT);
+        return Err(CUerror::UNSUPPORTED_LIMIT);
     }
     Ok(with_state(|s| s.limits[limit as usize]))
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxSetLimit(limit: c_int, value: usize) -> CUresult {
-    if let Err(e) = crate::cuda::check_current() {
-        return e;
-    }
+    crate::cuda::check_current()?;
     set_limit(limit, value as u64)
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuCtxGetLimit(value: *mut usize, limit: c_int) -> CUresult {
-    if let Err(e) = crate::cuda::check_current() {
-        return e;
-    }
+    crate::cuda::check_current()?;
     if value.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    match get_limit(limit) {
-        Ok(v) => {
-            *value = v as usize;
-            CUDA_SUCCESS
-        }
-        Err(e) => e,
-    }
+    *value = get_limit(limit)? as usize;
+    Ok(())
 }
 
 /// The blocks a cooperative launch may have: a grid-wide barrier needs every block resident at once, and the AGX

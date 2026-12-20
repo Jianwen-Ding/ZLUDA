@@ -156,11 +156,11 @@ pub(crate) fn capture_op(s: &Arc<Stream>, op: &Op) -> Option<CUresult> {
     let mut c = s.capture.lock().unwrap();
     let c = c.as_mut()?;
     if c.session.invalid.load(Ordering::Acquire) {
-        return Some(CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+        return Some(Err(CUerror::STREAM_CAPTURE_INVALIDATED));
     }
     let h = c.session.graph.add(op.clone(), kind_of(op), std::mem::take(&mut c.frontier));
     c.frontier = vec![unsafe { (*h).idx }];
-    Some(CUDA_SUCCESS)
+    Some(Ok(()))
 }
 
 /// cuEventRecord on a capturing stream: the event marks the stream's current nodes (for cuStreamWaitEvent forks
@@ -172,7 +172,7 @@ pub(crate) fn capture_record(s: &Arc<Stream>, e: &Arc<Event>) -> Option<CUresult
     st.gen += 1;
     st.rec = None;
     st.captured = Some((c.session.clone(), c.frontier.clone()));
-    Some(CUDA_SUCCESS)
+    Some(Ok(()))
 }
 
 /// cuStreamWaitEvent with a captured event joins the stream into that capture (a fork) or merges the event's
@@ -185,31 +185,31 @@ pub(crate) fn capture_wait_event(s: &Arc<Stream>, e: &Arc<Event>) -> Option<CUre
         (None, None) => None,
         (None, Some(cs)) => {
             if e.st.lock().unwrap().rec.is_none() {
-                return Some(CUDA_SUCCESS);
+                return Some(Ok(()));
             }
             invalidate(&cs.session);
-            Some(CUDA_ERROR_STREAM_CAPTURE_ISOLATION)
+            Some(Err(CUerror::STREAM_CAPTURE_ISOLATION))
         }
         (Some((sess, nodes)), Some(cs)) => {
             if !Arc::ptr_eq(&sess, &cs.session) {
                 invalidate(&cs.session);
-                return Some(CUDA_ERROR_STREAM_CAPTURE_ISOLATION);
+                return Some(Err(CUerror::STREAM_CAPTURE_ISOLATION));
             }
             for n in nodes {
                 if !cs.frontier.contains(&n) {
                     cs.frontier.push(n);
                 }
             }
-            Some(CUDA_SUCCESS)
+            Some(Ok(()))
         }
         (Some((sess, nodes)), None) => {
             if s.legacy || sess.invalid.load(Ordering::Acquire) {
                 invalidate(&sess);
-                return Some(CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+                return Some(Err(CUerror::STREAM_CAPTURE_INVALIDATED));
             }
             sess.streams.lock().unwrap().push(s.clone());
             *c = Some(StreamCapture { session: sess, frontier: nodes, deps_out: vec![] });
-            Some(CUDA_SUCCESS)
+            Some(Ok(()))
         }
     }
 }
@@ -221,14 +221,14 @@ fn active_sessions() -> Vec<Arc<Session>> {
 /// Work on the legacy stream while a blocking stream of its context captures (in a mode other than relaxed):
 /// that would make the legacy stream depend on captured work (CUDA_ERROR_STREAM_CAPTURE_IMPLICIT, the capture is
 /// invalidated)
-pub(crate) fn legacy_use(ctx: usize) -> Result<(), CUresult> {
+pub(crate) fn legacy_use(ctx: usize) -> Result<(), CUerror> {
     let mut r = Ok(());
     for sess in active_sessions() {
         if sess.ctx == ctx && sess.mode != MODE_RELAXED {
             let blocking = sess.streams.lock().unwrap().iter().any(|s| s.blocking());
             if blocking {
                 invalidate(&sess);
-                r = Err(CUDA_ERROR_STREAM_CAPTURE_IMPLICIT);
+                r = Err(CUerror::STREAM_CAPTURE_IMPLICIT);
             }
         }
     }
@@ -237,11 +237,11 @@ pub(crate) fn legacy_use(ctx: usize) -> Result<(), CUresult> {
 
 /// Synchronizing or querying a capturing stream (or the context, while any of its streams captures) is not
 /// permitted: CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, and the capture is invalidated
-pub(crate) fn sync_during_capture(ctx: usize, s: Option<&Arc<Stream>>) -> Result<(), CUresult> {
+pub(crate) fn sync_during_capture(ctx: usize, s: Option<&Arc<Stream>>) -> Result<(), CUerror> {
     if let Some(s) = s {
         if let Some(c) = s.capture.lock().unwrap().as_ref() {
             invalidate(&c.session);
-            return Err(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            return Err(CUerror::STREAM_CAPTURE_UNSUPPORTED);
         }
         if !s.legacy {
             return Ok(());
@@ -251,7 +251,7 @@ pub(crate) fn sync_during_capture(ctx: usize, s: Option<&Arc<Stream>>) -> Result
     for sess in active_sessions() {
         if sess.ctx == ctx && (s.is_none() || sess.mode != MODE_RELAXED) {
             invalidate(&sess);
-            r = Err(if s.is_none() { CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED } else { CUDA_ERROR_STREAM_CAPTURE_IMPLICIT });
+            r = Err(if s.is_none() { CUerror::STREAM_CAPTURE_UNSUPPORTED } else { CUerror::STREAM_CAPTURE_IMPLICIT });
         }
     }
     r
@@ -260,7 +260,7 @@ pub(crate) fn sync_during_capture(ctx: usize, s: Option<&Arc<Stream>>) -> Result
 /// A "potentially unsafe" call (cuMemAlloc, cuMemFree) during a global capture, or a thread-local capture of
 /// this thread, unless this thread's mode is relaxed (cuThreadExchangeStreamCaptureMode):
 /// CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, and the capture is invalidated
-pub(crate) fn unsafe_during_capture() -> Result<(), CUresult> {
+pub(crate) fn unsafe_during_capture() -> Result<(), CUerror> {
     if THREAD_MODE.with(|m| m.get()) == MODE_RELAXED {
         return Ok(());
     }
@@ -269,7 +269,7 @@ pub(crate) fn unsafe_during_capture() -> Result<(), CUresult> {
     for sess in active_sessions() {
         if sess.mode == MODE_GLOBAL || (sess.mode == MODE_THREAD_LOCAL && sess.thread == me) {
             invalidate(&sess);
-            r = Err(CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+            r = Err(CUerror::STREAM_CAPTURE_UNSUPPORTED);
         }
     }
     r
@@ -293,18 +293,18 @@ pub(crate) fn library_during_capture(ctx: usize) -> bool {
 }
 
 unsafe fn begin_capture(stream: *mut Stream, mode: c_int) -> CUresult {
-    let c = tri!(context::current());
+    let c = context::current()?;
     if !(MODE_GLOBAL..=MODE_RELAXED).contains(&mode) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let s = tri!(stream::resolve(stream));
+    let s = stream::resolve(stream)?;
     // "capture may not be initiated in the legacy stream"
     if s.legacy {
-        return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+        return Err(CUerror::STREAM_CAPTURE_UNSUPPORTED);
     }
     let mut cap = s.capture.lock().unwrap();
     if cap.is_some() {
-        return CUDA_ERROR_ILLEGAL_STATE;
+        return Err(CUerror::ILLEGAL_STATE);
     }
     static IDS: AtomicU64 = AtomicU64::new(1);
     let sess = Arc::new(Session {
@@ -319,7 +319,7 @@ unsafe fn begin_capture(stream: *mut Stream, mode: c_int) -> CUresult {
     });
     SESSIONS.lock().unwrap().push(sess.clone());
     *cap = Some(StreamCapture { session: sess, frontier: vec![], deps_out: vec![] });
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuStreamBeginCapture_v2: begins capturing a (non-legacy) stream in a CUstreamCaptureMode; a stream already
@@ -342,21 +342,21 @@ pub unsafe extern "system" fn cuStreamBeginCapture(stream: *mut Stream) -> CUres
 /// (and a NULL graph) if the capture was invalidated.
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamEndCapture(stream: *mut Stream, graph: *mut *mut Graph) -> CUresult {
-    tri!(context::current_unchecked());
+    context::current_unchecked()?;
     if graph.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let s = tri!(stream::resolve(stream));
+    let s = stream::resolve(stream)?;
     let (sess, frontier) = match s.capture.lock().unwrap().as_ref() {
-        None => return CUDA_ERROR_ILLEGAL_STATE,
+        None => return Err(CUerror::ILLEGAL_STATE),
         Some(c) => (c.session.clone(), c.frontier.clone()),
     };
     if sess.origin != Arc::as_ptr(&s) as usize {
         invalidate(&sess);
-        return CUDA_ERROR_STREAM_CAPTURE_UNMATCHED;
+        return Err(CUerror::STREAM_CAPTURE_UNMATCHED);
     }
     if sess.mode != MODE_RELAXED && sess.thread != std::thread::current().id() {
-        return CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD;
+        return Err(CUerror::STREAM_CAPTURE_WRONG_THREAD);
     }
     // every other stream's last nodes must be ancestors of the origin's
     let mut ancestors: HashSet<usize> = HashSet::new();
@@ -380,17 +380,17 @@ pub unsafe extern "system" fn cuStreamEndCapture(stream: *mut Stream, graph: *mu
     SESSIONS.lock().unwrap().retain(|x| !Arc::ptr_eq(x, &sess));
     *graph = ptr::null_mut();
     if unjoined {
-        return CUDA_ERROR_STREAM_CAPTURE_UNJOINED;
+        return Err(CUerror::STREAM_CAPTURE_UNJOINED);
     }
     if sess.invalid.load(Ordering::Acquire) {
-        return CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
+        return Err(CUerror::STREAM_CAPTURE_INVALIDATED);
     }
     *graph = GRAPHS.insert(sess.graph.clone());
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// CUstreamCaptureStatus: NONE 0, ACTIVE 1, INVALIDATED 2
-fn capture_status(s: &Arc<Stream>) -> Result<(c_int, Option<Arc<Session>>), CUresult> {
+fn capture_status(s: &Arc<Stream>) -> Result<(c_int, Option<Arc<Session>>), CUerror> {
     if s.legacy {
         legacy_use_query(s.ctx)?;
         return Ok((0, None));
@@ -403,10 +403,10 @@ fn capture_status(s: &Arc<Stream>) -> Result<(c_int, Option<Arc<Session>>), CUre
 }
 
 /// Querying the legacy stream while a blocking stream captures: CUDA_ERROR_STREAM_CAPTURE_IMPLICIT
-fn legacy_use_query(ctx: usize) -> Result<(), CUresult> {
+fn legacy_use_query(ctx: usize) -> Result<(), CUerror> {
     for sess in active_sessions() {
         if sess.ctx == ctx && sess.mode != MODE_RELAXED && sess.streams.lock().unwrap().iter().any(|s| s.blocking()) {
-            return Err(CUDA_ERROR_STREAM_CAPTURE_IMPLICIT);
+            return Err(CUerror::STREAM_CAPTURE_IMPLICIT);
         }
     }
     Ok(())
@@ -414,13 +414,13 @@ fn legacy_use_query(ctx: usize) -> Result<(), CUresult> {
 
 #[no_mangle]
 pub unsafe extern "system" fn cuStreamIsCapturing(stream: *mut Stream, status: *mut c_int) -> CUresult {
-    tri!(context::current_unchecked());
+    context::current_unchecked()?;
     if status.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let s = tri!(stream::resolve(stream));
-    *status = tri!(capture_status(&s)).0;
-    CUDA_SUCCESS
+    let s = stream::resolve(stream)?;
+    *status = capture_status(&s)?.0;
+    Ok(())
 }
 
 unsafe fn capture_info(
@@ -432,12 +432,12 @@ unsafe fn capture_info(
     edges: *mut *const c_void,
     ndeps: *mut usize,
 ) -> CUresult {
-    tri!(context::current_unchecked());
+    context::current_unchecked()?;
     if status.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let s = tri!(stream::resolve(stream));
-    let (st, sess) = tri!(capture_status(&s));
+    let s = stream::resolve(stream)?;
+    let (st, sess) = capture_status(&s)?;
     *status = st;
     if let Some(sess) = sess.filter(|_| st == 1) {
         if !id.is_null() {
@@ -461,7 +461,7 @@ unsafe fn capture_info(
     if !edges.is_null() {
         *edges = ptr::null();
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// cuStreamGetCaptureInfo (CUDA 10.1): status and id
@@ -500,51 +500,51 @@ pub unsafe extern "system" fn cuStreamGetCaptureInfo_v3(
 /// cuThreadExchangeStreamCaptureMode: swaps this thread's capture interaction mode
 #[no_mangle]
 pub unsafe extern "system" fn cuThreadExchangeStreamCaptureMode(mode: *mut c_int) -> CUresult {
-    tri!(global());
+    global()?;
     if mode.is_null() || !(MODE_GLOBAL..=MODE_RELAXED).contains(&*mode) {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *mode = THREAD_MODE.with(|m| m.replace(*mode));
-    CUDA_SUCCESS
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Graph construction
 // ---------------------------------------------------------------------------
-fn graph(g: *mut Graph) -> Result<Arc<Graph>, CUresult> {
-    GRAPHS.get(g).ok_or(CUDA_ERROR_INVALID_VALUE)
+fn graph(g: *mut Graph) -> Result<Arc<Graph>, CUerror> {
+    GRAPHS.get(g).ok_or(CUerror::INVALID_VALUE)
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphCreate(g: *mut *mut Graph, flags: c_uint) -> CUresult {
-    tri!(global());
+    global()?;
     if g.is_null() || flags != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *g = GRAPHS.insert(Graph::new());
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphDestroy(g: *mut Graph) -> CUresult {
-    tri!(global());
+    global()?;
     match GRAPHS.remove(g) {
-        Some(_) => CUDA_SUCCESS,
-        None => CUDA_ERROR_INVALID_VALUE,
+        Some(_) => Ok(()),
+        None => Err(CUerror::INVALID_VALUE),
     }
 }
 
 /// The dependency array of a node to add: nodes of the same graph (CUDA_ERROR_INVALID_VALUE otherwise)
-unsafe fn deps_of(g: &Arc<Graph>, deps: *const *mut GraphNode, n: usize) -> Result<Vec<usize>, CUresult> {
+unsafe fn deps_of(g: &Arc<Graph>, deps: *const *mut GraphNode, n: usize) -> Result<Vec<usize>, CUerror> {
     if n > 0 && deps.is_null() {
-        return Err(CUDA_ERROR_INVALID_VALUE);
+        return Err(CUerror::INVALID_VALUE);
     }
     let count = g.nodes.lock().unwrap().len();
     let mut v = vec![];
     for i in 0..n {
         let d = *deps.add(i);
         if !node_valid(d) || (*d).graph != Arc::as_ptr(g) || (*d).idx >= count || v.contains(&(*d).idx) {
-            return Err(CUDA_ERROR_INVALID_VALUE);
+            return Err(CUerror::INVALID_VALUE);
         }
         v.push((*d).idx);
     }
@@ -556,17 +556,17 @@ unsafe fn add_node(
     g: *mut Graph,
     deps: *const *mut GraphNode,
     n: usize,
-    op: Result<Op, CUresult>,
+    op: Result<Op, CUerror>,
 ) -> CUresult {
-    tri!(global());
+    global()?;
     if node.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let g = tri!(graph(g));
-    let d = tri!(deps_of(&g, deps, n));
-    let op = tri!(op);
+    let g = graph(g)?;
+    let d = deps_of(&g, deps, n)?;
+    let op = op?;
     *node = g.add(op.clone(), kind_of(&op), d);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// CUDA_KERNEL_NODE_PARAMS (v1) / CUDA_KERNEL_NODE_PARAMS_v2 (adds kern, ctx)
@@ -582,9 +582,9 @@ pub struct CUDA_KERNEL_NODE_PARAMS {
     ctx: *mut Context,
 }
 
-unsafe fn kernel_op(p: *const CUDA_KERNEL_NODE_PARAMS, v2: bool) -> Result<Op, CUresult> {
+unsafe fn kernel_op(p: *const CUDA_KERNEL_NODE_PARAMS, v2: bool) -> Result<Op, CUerror> {
     if p.is_null() {
-        return Err(CUDA_ERROR_INVALID_VALUE);
+        return Err(CUerror::INVALID_VALUE);
     }
     let p = &*p;
     let f = if p.func.is_null() && v2 { p.kern } else { p.func };
@@ -624,7 +624,7 @@ pub unsafe extern "system" fn cuGraphAddMemcpyNode(
     _ctx: *mut Context,
 ) -> CUresult {
     let op = if params.is_null() {
-        Err(CUDA_ERROR_INVALID_VALUE)
+        Err(CUerror::INVALID_VALUE)
     } else {
         memory::copy3d_from(&*params).and_then(|c| memory::validate_copy(&c).map(|_| Op::Copy(c)))
     };
@@ -640,7 +640,7 @@ pub unsafe extern "system" fn cuGraphAddMemsetNode(
     params: *const CUDA_MEMSET_NODE_PARAMS,
     _ctx: *mut Context,
 ) -> CUresult {
-    let op = if params.is_null() { Err(CUDA_ERROR_INVALID_VALUE) } else { memory::set_from(&*params).map(Op::Set) };
+    let op = if params.is_null() { Err(CUerror::INVALID_VALUE) } else { memory::set_from(&*params).map(Op::Set) };
     add_node(node, g, deps, n, op)
 }
 
@@ -661,7 +661,7 @@ pub unsafe extern "system" fn cuGraphAddHostNode(
 ) -> CUresult {
     let op = match params.as_ref() {
         Some(CUDA_HOST_NODE_PARAMS { f: Some(f), data }) => Ok(Op::Host(*f, *data as usize)),
-        _ => Err(CUDA_ERROR_INVALID_VALUE),
+        _ => Err(CUerror::INVALID_VALUE),
     };
     add_node(node, g, deps, n, op)
 }
@@ -684,7 +684,7 @@ pub unsafe extern "system" fn cuGraphAddEventRecordNode(
     n: usize,
     event: *mut Event,
 ) -> CUresult {
-    let op = stream::event(event).map(Op::RecordNode).ok_or(CUDA_ERROR_INVALID_HANDLE);
+    let op = stream::event(event).map(Op::RecordNode).ok_or(CUerror::INVALID_HANDLE);
     add_node(node, g, deps, n, op)
 }
 
@@ -696,7 +696,7 @@ pub unsafe extern "system" fn cuGraphAddEventWaitNode(
     n: usize,
     event: *mut Event,
 ) -> CUresult {
-    let op = stream::event(event).map(Op::WaitNode).ok_or(CUDA_ERROR_INVALID_HANDLE);
+    let op = stream::event(event).map(Op::WaitNode).ok_or(CUerror::INVALID_HANDLE);
     add_node(node, g, deps, n, op)
 }
 
@@ -708,20 +708,20 @@ pub unsafe extern "system" fn cuGraphAddDependencies(
     to: *const *mut GraphNode,
     n: usize,
 ) -> CUresult {
-    tri!(global());
-    let g = tri!(graph(g));
-    let a = tri!(deps_of(&g, from, n));
-    let b = tri!(deps_of(&g, to, n));
+    global()?;
+    let g = graph(g)?;
+    let a = deps_of(&g, from, n)?;
+    let b = deps_of(&g, to, n)?;
     let mut nodes = g.nodes.lock().unwrap();
     for (x, y) in a.into_iter().zip(b) {
         if x == y {
-            return CUDA_ERROR_INVALID_VALUE;
+            return Err(CUerror::INVALID_VALUE);
         }
         if !nodes[y].deps.contains(&x) {
             nodes[y].deps.push(x);
         }
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
 /// Return a node list: "nodes may be NULL, in which case this function will return the number of nodes in
@@ -730,31 +730,31 @@ pub unsafe extern "system" fn cuGraphAddDependencies(
 /// in numNodes."
 unsafe fn node_list(list: Vec<*mut GraphNode>, out: *mut *mut GraphNode, n: *mut usize) -> CUresult {
     if n.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     if out.is_null() {
         *n = list.len();
-        return CUDA_SUCCESS;
+        return Ok(());
     }
     for i in 0..*n {
         *out.add(i) = list.get(i).copied().unwrap_or(ptr::null_mut());
     }
     *n = list.len().min(*n);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphGetNodes(g: *mut Graph, nodes: *mut *mut GraphNode, n: *mut usize) -> CUresult {
-    tri!(global());
-    let g = tri!(graph(g));
+    global()?;
+    let g = graph(g)?;
     let count = g.nodes.lock().unwrap().len();
     node_list((0..count).map(|i| g.node_handle(i)).collect(), nodes, n)
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphGetRootNodes(g: *mut Graph, nodes: *mut *mut GraphNode, n: *mut usize) -> CUresult {
-    tri!(global());
-    let g = tri!(graph(g));
+    global()?;
+    let g = graph(g)?;
     let roots: Vec<usize> = g.nodes.lock().unwrap().iter().enumerate().filter(|(_, d)| d.deps.is_empty()).map(|(i, _)| i).collect();
     node_list(roots.into_iter().map(|i| g.node_handle(i)).collect(), nodes, n)
 }
@@ -767,16 +767,16 @@ pub unsafe extern "system" fn cuGraphGetEdges(
     to: *mut *mut GraphNode,
     n: *mut usize,
 ) -> CUresult {
-    tri!(global());
-    let g = tri!(graph(g));
+    global()?;
+    let g = graph(g)?;
     if n.is_null() || from.is_null() != to.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     let edges: Vec<(usize, usize)> = g.nodes.lock().unwrap().iter().enumerate()
         .flat_map(|(j, d)| d.deps.iter().map(move |&i| (i, j))).collect();
     if from.is_null() {
         *n = edges.len();
-        return CUDA_SUCCESS;
+        return Ok(());
     }
     for k in 0..*n {
         let (a, b) = edges.get(k).map_or((ptr::null_mut(), ptr::null_mut()), |&(i, j)| (g.node_handle(i), g.node_handle(j)));
@@ -784,40 +784,40 @@ pub unsafe extern "system" fn cuGraphGetEdges(
         *to.add(k) = b;
     }
     *n = edges.len().min(*n);
-    CUDA_SUCCESS
+    Ok(())
 }
 
-unsafe fn node(n: *mut GraphNode) -> Result<(Arc<Graph>, usize), CUresult> {
+unsafe fn node(n: *mut GraphNode) -> Result<(Arc<Graph>, usize), CUerror> {
     if !node_valid(n) {
-        return Err(CUDA_ERROR_INVALID_VALUE);
+        return Err(CUerror::INVALID_VALUE);
     }
-    let g = GRAPHS.get((*n).graph).ok_or(CUDA_ERROR_INVALID_VALUE)?;
+    let g = GRAPHS.get((*n).graph).ok_or(CUerror::INVALID_VALUE)?;
     Ok((g, (*n).idx))
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphNodeGetType(n: *mut GraphNode, ty: *mut c_int) -> CUresult {
-    tri!(global());
-    let (g, i) = tri!(node(n));
+    global()?;
+    let (g, i) = node(n)?;
     if ty.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
     *ty = g.nodes.lock().unwrap()[i].kind;
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphNodeGetDependencies(n: *mut GraphNode, deps: *mut *mut GraphNode, count: *mut usize) -> CUresult {
-    tri!(global());
-    let (g, i) = tri!(node(n));
+    global()?;
+    let (g, i) = node(n)?;
     let d = g.nodes.lock().unwrap()[i].deps.clone();
     node_list(d.into_iter().map(|x| g.node_handle(x)).collect(), deps, count)
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphNodeGetDependentNodes(n: *mut GraphNode, deps: *mut *mut GraphNode, count: *mut usize) -> CUresult {
-    tri!(global());
-    let (g, i) = tri!(node(n));
+    global()?;
+    let (g, i) = node(n)?;
     let d: Vec<usize> = g.nodes.lock().unwrap().iter().enumerate().filter(|(_, x)| x.deps.contains(&i)).map(|(j, _)| j).collect();
     node_list(d.into_iter().map(|x| g.node_handle(x)).collect(), deps, count)
 }
@@ -825,17 +825,17 @@ pub unsafe extern "system" fn cuGraphNodeGetDependentNodes(n: *mut GraphNode, de
 /// cuGraphClone: a copy of the graph (its nodes' parameters copied)
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphClone(out: *mut *mut Graph, g: *mut Graph) -> CUresult {
-    tri!(global());
+    global()?;
     if out.is_null() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let g = tri!(graph(g));
+    let g = graph(g)?;
     let c = Graph::new();
     for d in g.nodes.lock().unwrap().iter() {
         c.add(d.op.clone(), d.kind, d.deps.clone());
     }
     *out = GRAPHS.insert(c);
-    CUDA_SUCCESS
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -843,16 +843,16 @@ pub unsafe extern "system" fn cuGraphClone(out: *mut *mut Graph, g: *mut Graph) 
 // ---------------------------------------------------------------------------
 /// CUgraphInstantiate_flags: AUTO_FREE_ON_LAUNCH 1, UPLOAD 2, DEVICE_LAUNCH 4, USE_NODE_PRIORITY 8
 unsafe fn instantiate(exec: *mut *mut GraphExec, g: *mut Graph, flags: u64) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if exec.is_null() || flags & !0xF != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    let g = tri!(graph(g));
+    let g = graph(g)?;
     let order = g.order();
     let nodes = g.nodes.lock().unwrap();
     let ops = order.into_iter().map(|i| nodes[i].op.clone()).collect();
     *exec = EXECS.insert(Arc::new(GraphExec { ops }));
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
@@ -905,50 +905,48 @@ pub unsafe extern "system" fn cuGraphInstantiateWithParams(
     params: *mut CUDA_GRAPH_INSTANTIATE_PARAMS,
 ) -> CUresult {
     if params.is_null() {
-        tri!(global());
-        return CUDA_ERROR_INVALID_VALUE;
+        global()?;
+        return Err(CUerror::INVALID_VALUE);
     }
     let p = &mut *params;
     let r = instantiate(exec, g, p.flags);
     p.err_node = ptr::null_mut();
     // CUgraphInstantiateResult: SUCCESS 0, ERROR 1
-    p.result = (r != CUDA_SUCCESS) as c_int;
+    p.result = (r.is_err()) as c_int;
     r
 }
 
 /// cuGraphLaunch: the graph's nodes, in a topological order, as the stream's next work
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphLaunch(exec: *mut GraphExec, s: *mut Stream) -> CUresult {
-    let c = tri!(context::current());
-    let Some(e) = EXECS.get(exec) else { return CUDA_ERROR_INVALID_VALUE };
-    let st = tri!(stream::resolve(s));
+    let c = context::current()?;
+    let Some(e) = EXECS.get(exec) else { return Err(CUerror::INVALID_VALUE) };
+    let st = stream::resolve(s)?;
     if st.ctx != c.key() {
-        return CUDA_ERROR_INVALID_HANDLE;
+        return Err(CUerror::INVALID_HANDLE);
     }
     for op in &e.ops {
         let (r, _) = stream::submit(&st, op.clone());
-        if r != CUDA_SUCCESS {
-            return r;
-        }
+        r?;
     }
-    CUDA_SUCCESS
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphUpload(exec: *mut GraphExec, s: *mut Stream) -> CUresult {
-    tri!(context::current());
+    context::current()?;
     if EXECS.get(exec).is_none() {
-        return CUDA_ERROR_INVALID_VALUE;
+        return Err(CUerror::INVALID_VALUE);
     }
-    tri!(stream::resolve(s));
-    CUDA_SUCCESS
+    stream::resolve(s)?;
+    Ok(())
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphExecDestroy(exec: *mut GraphExec) -> CUresult {
-    tri!(global());
+    global()?;
     match EXECS.remove(exec) {
-        Some(_) => CUDA_SUCCESS,
-        None => CUDA_ERROR_INVALID_VALUE,
+        Some(_) => Ok(()),
+        None => Err(CUerror::INVALID_VALUE),
     }
 }

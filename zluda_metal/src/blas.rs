@@ -111,10 +111,8 @@ pub(crate) fn launch(name: &str, grid: [u32; 3], block: [u32; 3], args: &[Arg]) 
     }
     // a fault of the kernel is the context's sticky error, reported by the next CUDA call (as an asynchronous
     // cuBLAS launch); an error of the launch itself fails this call
-    match crate::cuda::launch_result(kernel(name)?.launch_args(grid, block, args, 0)) {
-        0 => Ok(()),
-        e => Err(fail(format!("{name}: launch failed ({e})"), CUBLAS_STATUS_EXECUTION_FAILED)),
-    }
+    crate::cuda::launch_result(kernel(name)?.launch_args(grid, block, args, 0))
+        .map_err(|crate::cuda::CUerror(e)| fail(format!("{name}: launch failed ({e})"), CUBLAS_STATUS_EXECUTION_FAILED))
 }
 
 pub(crate) fn i32v(v: i32) -> Arg<'static> {

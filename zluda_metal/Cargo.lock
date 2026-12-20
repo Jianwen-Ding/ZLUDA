@@ -1633,6 +1633,7 @@ dependencies = [
  "cc",
  "cuda_macros",
  "cuda_types",
+ "kernel_metadata",
  "llvm_zluda",
  "object",
  "ptx",

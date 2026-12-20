@@ -446,7 +446,7 @@ pub(crate) unsafe fn load_module(ptx: &str, ctx: usize) -> Result<*mut Module, C
     }
     let mut globals32 = vec![];
     if let Some(m32) = &compiled.module32 {
-        for (name, init, _align) in &m32.globals {
+        for kernel_metadata::Global32Bit { name, initializer: init, .. } in &m32.globals {
             let a = match backend::alloc(init.len().max(1) as u64) {
                 Ok(a) => a,
                 Err(e) => return Err(report(e, CUerror::OUT_OF_MEMORY)),
@@ -545,7 +545,7 @@ pub(crate) unsafe fn module_function(m: *mut Module, name: &str) -> Result<*mut 
         .compiled
         .module32
         .as_ref()
-        .and_then(|m32| m32.explicit_params.get(name).copied());
+        .and_then(|m32| m32.explicit_args_size_align.iter().find(|(k, _)| k == name).map(|(_, a)| a.len()));
     // 32-bit addresses are the allocations' own (the AGX backend allocates below 4 GiB): base 0
     let hidden32 = if explicit_params.is_some() {
         std::iter::once(0u64).chain(m.globals32.iter().map(|g| g.1)).collect()

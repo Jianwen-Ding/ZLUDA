@@ -100,20 +100,12 @@ pub struct DeviceGlobal {
     pub size: u64,
 }
 
-/// `.address_size 32` modules (ptx's convert_32bit_to_64bit pass): every kernel takes, after
-/// its own parameters, a 64-bit base and a 32-bit pseudo-pointer per module variable; 32-bit
-/// addresses are offsets from the base.
-#[derive(Clone, Debug, Default)]
-pub struct Module32 {
-    /// kernel name -> number of its source (explicit) parameters
-    pub explicit_params: std::collections::HashMap<String, usize>,
-    /// module variables: (name, initial bytes, alignment), in hidden-argument order
-    pub globals: Vec<(String, Vec<u8>, u32)>,
-}
-
 #[derive(Clone, Debug)]
 pub struct CompiledModule {
-    pub module32: Option<Module32>,
+    /// `.address_size 32` modules (ptx's convert_32bit_to_64bit pass): every kernel takes, after its own
+    /// parameters, a 64-bit base and a 32-bit pseudo-pointer per module variable (`globals`, in that order); 32-bit
+    /// addresses are offsets from the base
+    pub module32: Option<std::sync::Arc<kernel_metadata::ModuleMetadata32Bit>>,
     pub kernels: Vec<Kernel>,
     pub globals: Vec<DeviceGlobal>,
     /// Initial contents of the device-globals buffer
@@ -194,7 +186,7 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     })?;
     lap("parse");
     let launch = launch_directives(&ast);
-    let module = ptx::to_llvm_module(
+    let mut module = ptx::to_llvm_module(
         ast,
         ptx::Attributes {
             clock_rate: crate::cuda::CLOCK_KHZ as u32,
@@ -226,18 +218,7 @@ pub fn compile_ptx(ptx: &str, opts: Options) -> Result<CompiledModule, String> {
     }
     let metallib = write_metallib(&lowered.kernels)?;
     lap("metallib");
-    let module32 = module.metadata32.as_ref().map(|m| Module32 {
-        explicit_params: m
-            .explicit_args_size_align
-            .iter()
-            .map(|(k, a)| (k.clone(), a.len()))
-            .collect(),
-        globals: m
-            .globals
-            .iter()
-            .map(|g| (g.name.clone(), g.initializer.clone(), g.align))
-            .collect(),
-    });
+    let module32 = module.metadata32.take().map(std::sync::Arc::new);
     Ok(CompiledModule {
         module32,
         kernels: lowered.kernels,

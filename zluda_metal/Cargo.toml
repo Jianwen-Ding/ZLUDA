@@ -9,6 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ptx = { path = "../ptx" }
+kernel_metadata = { path = "../kernel_metadata" }
 ptx_parser = { path = "../ptx_parser" }
 llvm_zluda = { path = "../llvm_zluda" }
 agx-sim = { path = "../../AGX-Performance-Simulator/rust" }

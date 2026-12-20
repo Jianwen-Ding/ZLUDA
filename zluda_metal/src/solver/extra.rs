@@ -560,7 +560,7 @@ unsafe fn gels_batched<F: Field>(h: cublasHandle_t, trans: c_int, m: c_int, n: c
     Ok(())
 }
 
-unsafe fn cgeqrf_batched<F: Field>(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
+unsafe fn cx_geqrf_batched<F: Field>(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
                                    tau: *const *mut c_void, inf: *mut c_int, batch: c_int) -> R {
     let mut ih = internal(h)?;
     let bad = if m < 0 { 2 } else if n < 0 { 3 } else if lda < m.max(1) { 5 } else if batch < 0 { 8 } else { 0 };
@@ -572,40 +572,43 @@ unsafe fn cgeqrf_batched<F: Field>(h: cublasHandle_t, m: c_int, n: c_int, a: *co
     }
     let (am, tm) = (ptrs(a, batch)?, ptrs(tau, batch)?);
     for i in 0..batch as usize {
-        F::geqrf(&mut *ih, m, n, am[i] as u64, lda, tm[i] as u64)?;
+        F::geqrf(ih.as_handle(), m, n, am[i] as u64, lda, tm[i] as u64)?;
     }
     Ok(())
 }
 
-macro_rules! cublas_typed {
-    ($($name:ident: [$f:ty] ($($a:ident: $t:ty),*) => $g:ident($($call:expr),*);)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "system" fn $name($($a: $t),*) -> c_int {
-            if !crate::cuda::library_sync(stringify!($name)) {
-                return 15; // CUBLAS_STATUS_NOT_SUPPORTED
-            }
-            cublas_status($g::<$f>($($call),*))
-        }
-    )*};
+pub(crate) unsafe fn cgeqrf_batched(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut cuComplex, lda: c_int,
+                                    tau: *const *mut cuComplex, inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_geqrf_batched::<Co<f32>>(h, m, n, a as _, lda, tau as _, inf, batch))
 }
 
-cublas_typed! {
-    cublasSgelsBatched: [Re<f32>] (h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, nrhs: c_int,
-        a: *const *mut c_void, lda: c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, dinf: *mut c_int,
-        batch: c_int) => gels_batched(h, trans, m, n, nrhs, a, lda, c, ldc, inf, dinf, batch);
-    cublasDgelsBatched: [Re<f64>] (h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, nrhs: c_int,
-        a: *const *mut c_void, lda: c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, dinf: *mut c_int,
-        batch: c_int) => gels_batched(h, trans, m, n, nrhs, a, lda, c, ldc, inf, dinf, batch);
-    cublasCgelsBatched: [Co<f32>] (h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, nrhs: c_int,
-        a: *const *mut c_void, lda: c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, dinf: *mut c_int,
-        batch: c_int) => gels_batched(h, trans, m, n, nrhs, a, lda, c, ldc, inf, dinf, batch);
-    cublasZgelsBatched: [Co<f64>] (h: cublasHandle_t, trans: c_int, m: c_int, n: c_int, nrhs: c_int,
-        a: *const *mut c_void, lda: c_int, c: *const *mut c_void, ldc: c_int, inf: *mut c_int, dinf: *mut c_int,
-        batch: c_int) => gels_batched(h, trans, m, n, nrhs, a, lda, c, ldc, inf, dinf, batch);
-    cublasCgeqrfBatched: [Co<f32>] (h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
-        tau: *const *mut c_void, inf: *mut c_int, batch: c_int) => cgeqrf_batched(h, m, n, a, lda, tau, inf, batch);
-    cublasZgeqrfBatched: [Co<f64>] (h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut c_void, lda: c_int,
-        tau: *const *mut c_void, inf: *mut c_int, batch: c_int) => cgeqrf_batched(h, m, n, a, lda, tau, inf, batch);
+pub(crate) unsafe fn zgeqrf_batched(h: cublasHandle_t, m: c_int, n: c_int, a: *const *mut cuDoubleComplex, lda: c_int,
+                                    tau: *const *mut cuDoubleComplex, inf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(cx_geqrf_batched::<Co<f64>>(h, m, n, a as _, lda, tau as _, inf, batch))
+}
+
+pub(crate) unsafe fn sgels_batched(h: cublasHandle_t, trans: cublasOperation_t, m: c_int, n: c_int, nrhs: c_int,
+                                   a: *const *mut f32, lda: c_int, c: *const *mut f32, ldc: c_int, inf: *mut c_int,
+                                   dinf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(gels_batched::<Re<f32>>(h, trans.0 as c_int, m, n, nrhs, a as _, lda, c as _, ldc, inf, dinf, batch))
+}
+
+pub(crate) unsafe fn dgels_batched(h: cublasHandle_t, trans: cublasOperation_t, m: c_int, n: c_int, nrhs: c_int,
+                                   a: *const *mut f64, lda: c_int, c: *const *mut f64, ldc: c_int, inf: *mut c_int,
+                                   dinf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(gels_batched::<Re<f64>>(h, trans.0 as c_int, m, n, nrhs, a as _, lda, c as _, ldc, inf, dinf, batch))
+}
+
+pub(crate) unsafe fn cgels_batched(h: cublasHandle_t, trans: cublasOperation_t, m: c_int, n: c_int, nrhs: c_int,
+                                   a: *const *mut cuComplex, lda: c_int, c: *const *mut cuComplex, ldc: c_int,
+                                   inf: *mut c_int, dinf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(gels_batched::<Co<f32>>(h, trans.0 as c_int, m, n, nrhs, a as _, lda, c as _, ldc, inf, dinf, batch))
+}
+
+pub(crate) unsafe fn zgels_batched(h: cublasHandle_t, trans: cublasOperation_t, m: c_int, n: c_int, nrhs: c_int,
+                                   a: *const *mut cuDoubleComplex, lda: c_int, c: *const *mut cuDoubleComplex,
+                                   ldc: c_int, inf: *mut c_int, dinf: *mut c_int, batch: c_int) -> cublasStatus_t {
+    cublas_status(gels_batched::<Co<f64>>(h, trans.0 as c_int, m, n, nrhs, a as _, lda, c as _, ldc, inf, dinf, batch))
 }
 
 // ------------------------------------------------------------------ eigenvalue ranges (syevdx, sygvdx)

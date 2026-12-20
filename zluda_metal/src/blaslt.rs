@@ -15,7 +15,7 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::agx::{self, Arg};
-use crate::blas::{gemm_launch, i32v, launch};
+use crate::blas::{fail, gemm_launch, i32v, launch};
 use cuda_types::cublas::{cublasComputeType_t, cublasError_t, cublasOperation_t, cublasStatus_t};
 use cuda_types::cublaslt::*;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
@@ -166,29 +166,6 @@ const POINTER_MODE_HOST: cublasLtPointerMode_t = cublasLtPointerMode_t::CUBLASLT
 const POINTER_MODE_DEVICE: cublasLtPointerMode_t = cublasLtPointerMode_t::CUBLASLT_POINTER_MODE_DEVICE;
 
 type R = cublasStatus_t;
-
-// cuBLAS's helpers (src/blas.rs) report its integer status codes
-
-fn blas_error(e: crate::blas::cublasStatus_t) -> cublasError_t {
-    cublasError_t(std::num::NonZeroU32::new(e as u32).unwrap_or(cublasError_t::INTERNAL_ERROR.0))
-}
-
-fn blas(r: crate::blas::R) -> R {
-    r.map_err(blas_error)
-}
-
-/// The status as cuBLAS's integer code
-fn status_code(st: cublasStatus_t) -> crate::blas::cublasStatus_t {
-    match st {
-        Ok(()) => 0,
-        Err(e) => e.0.get() as crate::blas::cublasStatus_t,
-    }
-}
-
-fn fail(msg: impl std::fmt::Display, st: cublasError_t) -> cublasError_t {
-    crate::blas::fail(msg, status_code(Err(st)));
-    st
-}
 
 // ================================================================================================= descriptors
 
@@ -431,11 +408,11 @@ unsafe fn epilogue(t: &str, m: i64, n: i64, batch: i32, src: (u64, i64, i64, i64
     }
     let grid = (total as u64).div_ceil(256).clamp(1, 1 << 16) as u32;
     let bias = if bias == 0 { dst.0 } else { bias };
-    blas(launch(&format!("lt_epilogue_{t}"), [grid, 1, 1], [256, 1, 1], &[
+    launch(&format!("lt_epilogue_{t}"), [grid, 1, 1], [256, 1, 1], &[
         i32v(total as i32), i32v(m as i32), i32v(n as i32), Arg::Addr(src.0), i32v(src.1 as i32), i32v(src.2 as i32),
         i32v(src.3 as i32), Arg::Addr(dst.0), i32v(dst.1 as i32), i32v(dst.2 as i32), i32v(dst.3 as i32), i32v(mode),
         Arg::Addr(bias), i32v(baxis), i32v(bstride as i32),
-    ]))
+    ])
 }
 
 /// The GEMM kernel of the data types of A, B, C and D (None: not supported)
@@ -576,9 +553,9 @@ unsafe fn run_matmul(desc: &MatmulDesc, alpha: *const c_void, a: u64, al: &Layou
             }
         }
     } else {
-        blas(gemm_launch(name, op0.0 as c_int, op1.0 as c_int, gm as c_int, gn as c_int, k as c_int, alb, p0,
-                         l0.ld as c_int, batch_stride(l0), p1, l1.ld as c_int, batch_stride(l1), beb, d,
-                         dl.ld as c_int, batch_stride(dl), batch))?;
+        gemm_launch(name, op0.0 as c_int, op1.0 as c_int, gm as c_int, gn as c_int, k as c_int, alb, p0,
+                    l0.ld as c_int, batch_stride(l0), p1, l1.ld as c_int, batch_stride(l1), beb, d,
+                    dl.ld as c_int, batch_stride(dl), batch)?;
     }
     if mode != 0 {
         // the bias is per row of D: a column index of the stored transpose of a row-major D
@@ -716,11 +693,11 @@ unsafe fn transform(d: &TransformDesc, alpha: *const c_void, a: u64, al: &Layout
         let (m, n) = (m as i32, n as i32);
         let (ars, acs, brs, bcs, crs, ccs) = (ars as i32, acs as i32, brs as i32, bcs as i32, crs as i32, ccs as i32);
         if cl.ty == R_64F {
-            blas(crate::blas::geam_launch::<f64>(m, n, 0, al_v, pa, 0, ars, acs, 0, 0, be_v, pb, 0, brs, bcs, pc, 0,
-                                                 crs, ccs))?;
+            crate::blas::geam_launch::<f64>(m, n, 0, al_v, pa, 0, ars, acs, 0, 0, be_v, pb, 0, brs, bcs, pc, 0,
+                                            crs, ccs)?;
         } else {
-            blas(crate::blas::geam_launch::<f32>(m, n, 0, al_v as f32, pa, 0, ars, acs, 0, 0, be_v as f32, pb, 0,
-                                                 brs, bcs, pc, 0, crs, ccs))?;
+            crate::blas::geam_launch::<f32>(m, n, 0, al_v as f32, pa, 0, ars, acs, 0, 0, be_v as f32, pb, 0,
+                                            brs, bcs, pc, 0, crs, ccs)?;
         }
     }
     Ok(())
@@ -793,7 +770,7 @@ pub(crate) unsafe fn create(h: &mut cublasLtHandle_t) -> R {
     if !crate::backend::use_agx() {
         return Err(fail("cuBLASLt needs ZLUDA_METAL_BACKEND=agx", cublasError_t::NOT_SUPPORTED));
     }
-    crate::blas::library().map_err(blas_error)?;
+    crate::blas::library()?;
     *h = wrap(Handle);
     Ok(())
 }
@@ -815,11 +792,11 @@ pub(crate) unsafe fn get_cudart_version() -> usize {
 }
 
 pub(crate) unsafe fn get_status_name(st: cublasStatus_t) -> *const c_char {
-    crate::blas::cublasGetStatusName(status_code(st))
+    crate::blas::get_status_name(st)
 }
 
 pub(crate) unsafe fn get_status_string(st: cublasStatus_t) -> *const c_char {
-    crate::blas::cublasGetStatusString(status_code(st))
+    crate::blas::get_status_string(st)
 }
 
 pub(crate) unsafe fn matmul_desc_create(d: &mut cublasLtMatmulDesc_t, compute: cublasComputeType_t,

@@ -1103,8 +1103,8 @@ unsafe fn geometry(x: &Tensor, w: &Filter, c: &Conv, y: &Tensor) -> Result<Geo, 
     Ok(geo)
 }
 
-fn blas(r: Result<(), c_int>) -> R {
-    r.map_err(|e| fail(format!("GEMM failed (cuBLAS status {e})"), CUDNN_STATUS_EXECUTION_FAILED))
+fn blas(r: crate::blas::R) -> R {
+    r.map_err(|e| fail(format!("GEMM failed (cuBLAS status {})", e.0), CUDNN_STATUS_EXECUTION_FAILED))
 }
 
 /// The filter as packed K x CRS (its own memory when it is NCHW, else a packed copy)

@@ -235,6 +235,10 @@ passes `-agx-uniform-constants -agx-launch-divisors` (wide constants and launch-
 registers). Constants may sit anywhere in u0-u255: the simulator once dropped bit 8 of a compare-and-select's
 uniform source (u128 and up read u0-u127; cuRAND's Sobol f64 normals were off by up to 6%), fixed in
 AGX-Performance-Simulator together with lifting the fork's interim u0-u127 cap.
+Every cuBLAS entry point is declared by `cuda_macros::cublas_function_declarations!` (`cuda_types::cublas`'s
+types; `cublasGetVersion` / `cublasGetProperty` report 12.4.0, the libcublas.so.12 this stands in for); the ones not
+implemented (`SetEnvironmentMode`, `Uint8gemmBias`) answer `CUBLAS_STATUS_NOT_SUPPORTED`. cublasXt and the
+fixed-point emulation settings, which `cuda_types::cublas` does not declare, are exported alongside.
 
 * handle, stream, pointer mode (host and device scalars), math mode, atomics mode, SM count target, workspace,
   `GetProperty`, `GetCudartVersion`; `Set/GetVector`, `Set/GetMatrix` and their `Async` forms (synchronous)

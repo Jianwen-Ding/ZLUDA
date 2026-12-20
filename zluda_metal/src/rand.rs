@@ -60,13 +60,6 @@ fn scrambled(ty: c_int) -> bool {
 
 type R = Result<(), curandStatus_t>;
 
-fn status(r: R) -> curandStatus_t {
-    match r {
-        Ok(()) => CURAND_STATUS_SUCCESS,
-        Err(e) => e,
-    }
-}
-
 fn fail(msg: impl std::fmt::Display, st: curandStatus_t) -> curandStatus_t {
     if std::env::var_os("ZLUDA_RAND_TRACE").is_some() || st == CURAND_STATUS_LAUNCH_FAILURE {
         eprintln!("[zluda rand] {msg}");
@@ -674,16 +667,7 @@ unsafe fn create(g: *mut curandGenerator_t, kind: c_int, host: bool) -> R {
 // ================================================================================================= entry points
 
 macro_rules! entry {
-    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "system" fn $name($($a: $t),*) -> curandStatus_t {
-            // the work already queued on the context's streams comes first (stream order); refused during a capture
-            if !crate::cuda::library_sync(stringify!($name)) {
-                return CURAND_STATUS_LAUNCH_FAILURE;
-            }
-            status((|| -> R { $body })())
-        }
-    )*};
+    ($($f:tt)*) => { library_entries!(curandStatus_t, CURAND_STATUS_SUCCESS, CURAND_STATUS_LAUNCH_FAILURE; $($f)*); };
 }
 
 entry! {

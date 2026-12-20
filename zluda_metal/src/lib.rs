@@ -4,6 +4,25 @@
 //! Build with `ZLUDA_SYSTEM_LLVM_CONFIG=llvm-config-18 cargo build -p zluda_metal`;
 //! the resulting `libzluda_metal.so` (or `.dylib`) exports the CUDA driver API
 //! and can be used as `libcuda.so.1`.
+/// Exports `fn name(args) { body }` items, written as returning `Result<(), Status>`, as C entry points
+/// returning `Status`: work already queued on the context's streams runs first (stream order), and a
+/// call refused during a stream capture returns `$refused`. Used by the hand-written libraries that have
+/// no `cuda_types` bindings (cuRAND, cuSOLVER).
+macro_rules! library_entries {
+    ($st:ty, $ok:expr, $refused:expr; $(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "system" fn $name($($a: $t),*) -> $st {
+            if !crate::cuda::library_sync(stringify!($name)) {
+                return $refused;
+            }
+            match (|| -> Result<(), $st> { $body })() {
+                Ok(()) => $ok,
+                Err(e) => e,
+            }
+        }
+    )*};
+}
+
 pub mod agx;
 pub mod blas;
 pub mod fft;

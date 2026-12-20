@@ -949,23 +949,8 @@ unsafe fn gesvd_opts<T: Elem>(h: &mut Handle, jobu: c_char, jobvt: c_char, m: c_
 
 // ------------------------------------------------------------------------------------------------- entry points
 
-fn status(r: R) -> cusolverStatus_t {
-    match r {
-        Ok(()) => CUSOLVER_STATUS_SUCCESS,
-        Err(e) => e,
-    }
-}
-
 macro_rules! entry {
-    ($(fn $name:ident($($a:ident: $t:ty),*) $body:block)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "system" fn $name($($a: $t),*) -> cusolverStatus_t {
-            if !crate::cuda::library_sync(stringify!($name)) {
-                return CUSOLVER_STATUS_NOT_SUPPORTED;
-            }
-            status((|| -> R { $body })())
-        }
-    )*};
+    ($($f:tt)*) => { library_entries!(cusolverStatus_t, CUSOLVER_STATUS_SUCCESS, CUSOLVER_STATUS_NOT_SUPPORTED; $($f)*); };
 }
 
 unsafe fn lwork(p: *mut c_int, v: c_int) -> R {

@@ -1671,18 +1671,21 @@ fn set_stream(plan: cufftHandle, stream: cudaStream_t) -> cufftResult {
     with_plan(plan, |p| p.stream = stream)
 }
 
+/// The cuFFT this stands in for: 11.2, the libcufft.so.11 of CUDA 12 (cuda_types' CUFFT_VERSION is a later one)
+const VERSION: (c_int, c_int, c_int) = (11, 2, 0);
+
 fn get_version(version: &mut c_int) -> cufftResult {
-    *version = CUFFT_VERSION as c_int;
+    *version = VERSION.0 * 1000 + VERSION.1 * 100 + VERSION.2;
     Ok(())
 }
 
 fn get_property(kind: libraryPropertyType, value: &mut c_int) -> cufftResult {
     *value = match kind {
-        libraryPropertyType::MAJOR_VERSION => CUFFT_VER_MAJOR,
-        libraryPropertyType::MINOR_VERSION => CUFFT_VER_MINOR,
-        libraryPropertyType::PATCH_LEVEL => CUFFT_VER_PATCH,
+        libraryPropertyType::MAJOR_VERSION => VERSION.0,
+        libraryPropertyType::MINOR_VERSION => VERSION.1,
+        libraryPropertyType::PATCH_LEVEL => VERSION.2,
         _ => return Err(cufftError_t::INVALID_VALUE),
-    } as c_int;
+    };
     Ok(())
 }
 

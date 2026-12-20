@@ -219,10 +219,13 @@ pub struct Layout {
     stride: i64,
 }
 
-/// Fits cublasLtMatmulPreferenceOpaque_t (96 bytes), which cublasLtMatmulPreferenceInit fills in place
+/// Fits cublasLtMatmulPreferenceOpaque_t (64 bytes), which cublasLtMatmulPreferenceInit fills in place
+#[derive(Default)]
 pub struct Preference {
-    /// every attribute as set (cublasLtMatmulPreferenceGetAttribute reads them back), in pref_width's slots
-    attrs: [i64; 12],
+    /// every attribute as set (cublasLtMatmulPreferenceGetAttribute reads them back), in pref_slot's slots:
+    /// the 4-byte ones and the 8-byte ones
+    narrow: [i32; 7],
+    wide: [i64; 2],
 }
 
 /// cublasLtMatrixTransformDesc: the scale type, pointer mode and the operations on A and B
@@ -743,22 +746,44 @@ unsafe fn heuristic(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t, l: [cublasL
     Ok(())
 }
 
-/// A matmul preference attribute's index and width in bytes (the cuBLASLt documentation's types): search mode,
-/// reduction scheme mask, the four minimum alignments (uint32), the maximum workspace, the implementation mask
-/// (uint64), the maximum waves count (float, kept as its bits)
-fn pref_width(attr: cublasLtMatmulPreferenceAttributes_t) -> Result<(usize, usize), cublasError_t> {
+/// A matmul preference attribute's slot (the cuBLASLt documentation's types): search mode, reduction scheme mask,
+/// the four minimum alignments (uint32) and the maximum waves count (float, kept as its bits) are 4-byte, the
+/// maximum workspace and the implementation mask (uint64) 8-byte
+fn pref_slot(attr: cublasLtMatmulPreferenceAttributes_t) -> Result<PrefSlot, cublasError_t> {
     use cublasLtMatmulPreferenceAttributes_t as P;
-    match attr {
-        P::CUBLASLT_MATMUL_PREF_SEARCH_MODE
-        | P::CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK
-        | P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES
-        | P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES
-        | P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES
-        | P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES
-        | P::CUBLASLT_MATMUL_PREF_MAX_WAVES_COUNT => Ok((attr.0 as usize, 4)),
-        P::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES => Ok((1, 8)),
-        P::CUBLASLT_MATMUL_PREF_IMPL_MASK => Ok((2, 8)), // slot 2: attribute 2 is not defined
-        _ => Err(cublasError_t::INVALID_VALUE),
+    Ok(match attr {
+        P::CUBLASLT_MATMUL_PREF_SEARCH_MODE => PrefSlot::Narrow(0),
+        P::CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK => PrefSlot::Narrow(1),
+        P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES => PrefSlot::Narrow(2),
+        P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES => PrefSlot::Narrow(3),
+        P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES => PrefSlot::Narrow(4),
+        P::CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES => PrefSlot::Narrow(5),
+        P::CUBLASLT_MATMUL_PREF_MAX_WAVES_COUNT => PrefSlot::Narrow(6),
+        P::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES => PrefSlot::Wide(0),
+        P::CUBLASLT_MATMUL_PREF_IMPL_MASK => PrefSlot::Wide(1),
+        _ => return Err(cublasError_t::INVALID_VALUE),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum PrefSlot {
+    Narrow(usize),
+    Wide(usize),
+}
+
+impl Preference {
+    /// (value, width in bytes)
+    fn get(&self, s: PrefSlot) -> (i64, usize) {
+        match s {
+            PrefSlot::Narrow(i) => (self.narrow[i] as i64, 4),
+            PrefSlot::Wide(i) => (self.wide[i], 8),
+        }
+    }
+    fn set(&mut self, s: PrefSlot, v: i64) {
+        match s {
+            PrefSlot::Narrow(i) => self.narrow[i] = v as i32,
+            PrefSlot::Wide(i) => self.wide[i] = v,
+        }
     }
 }
 
@@ -899,7 +924,7 @@ pub(crate) unsafe fn matrix_layout_get_attribute(l: cublasLtMatrixLayout_t, attr
 }
 
 pub(crate) unsafe fn matmul_preference_create(p: &mut cublasLtMatmulPreference_t) -> R {
-    *p = wrap(Preference { attrs: [0; 12] });
+    *p = wrap(Preference::default());
     Ok(())
 }
 
@@ -914,7 +939,7 @@ pub(crate) unsafe fn matmul_preference_set_attribute(p: cublasLtMatmulPreference
     let p = d_mut(p)?;
     let v = read_attr(buf, size)?;
     // kept for GetAttribute; none has an effect (heuristics return one algorithm with no workspace)
-    p.attrs[pref_width(attr)?.0] = v;
+    p.set(pref_slot(attr)?, v);
     Ok(())
 }
 
@@ -922,8 +947,8 @@ pub(crate) unsafe fn matmul_preference_get_attribute(p: cublasLtMatmulPreference
                                                      attr: cublasLtMatmulPreferenceAttributes_t, buf: *mut c_void,
                                                      size: usize, written: *mut usize) -> R {
     let p = d(p)?;
-    let (slot, width) = pref_width(attr)?;
-    write_attr(buf, size, written, p.attrs[slot], width)
+    let (v, width) = p.get(pref_slot(attr)?);
+    write_attr(buf, size, written, v, width)
 }
 
 pub(crate) unsafe fn matmul_algo_get_heuristic(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t,

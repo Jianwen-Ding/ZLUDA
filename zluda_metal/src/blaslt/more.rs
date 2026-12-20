@@ -1,9 +1,10 @@
 //! The rest of cuBLASLt's helper API: descriptors built in the caller's opaque storage (the *Init functions),
 //! the library-wide settings, cublasLtMatmulAlgoGetHeuristicForStream, and the emulation descriptor.
 //!
-//! The *Init functions write our descriptor into the caller's cublasLt*Opaque_t (sizes from CUDA.jl's bindings:
-//! MatmulDesc 256 bytes, MatrixLayout 112, MatmulPreference 96, MatrixTransformDesc 64, EmulationDesc 64); our
-//! structures hold no allocations, so such a descriptor needs no Destroy (and must not be passed to one).
+//! The *Init functions write our descriptor into the caller's cublasLt*Opaque_t (cuda_types' sizes: MatmulDesc 256
+//! bytes, MatrixLayout 64, MatmulPreference 64, MatrixTransformDesc 64; EmulationDesc, which cuda_types does not
+//! declare, 64); our structures hold no allocations, so such a descriptor needs no Destroy (and must not be passed
+//! to one).
 
 use super::*;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -44,13 +45,12 @@ static CACHE_CAPACITY: AtomicUsize = AtomicUsize::new(8192);
 /// The CPU instruction mask as set (the host code has no instruction-set dispatch)
 static CPU_MASK: AtomicU32 = AtomicU32::new(0);
 
-// the opaque descriptor sizes (bytes), as in CUDA.jl's open-source bindings (MIT,
-// lib/cublas/src/libcublasLt.jl; the matmul descriptor's 256 also in this repository's cuda_types); see
-// zluda_metal/PROVENANCE.md
-const MATMUL_DESC_OPAQUE: usize = 256;
-const LAYOUT_OPAQUE: usize = 112;
-const PREFERENCE_OPAQUE: usize = 96;
-const TRANSFORM_OPAQUE: usize = 64;
+// the opaque descriptor sizes (bytes)
+const MATMUL_DESC_OPAQUE: usize = std::mem::size_of::<cublasLtMatmulDescOpaque_t>();
+const LAYOUT_OPAQUE: usize = std::mem::size_of::<cublasLtMatrixLayoutOpaque_t>();
+const PREFERENCE_OPAQUE: usize = std::mem::size_of::<cublasLtMatmulPreferenceOpaque_t>();
+const TRANSFORM_OPAQUE: usize = std::mem::size_of::<cublasLtMatrixTransformDescOpaque_t>();
+// (cublasLtEmulationDescOpaque_t, as CUDA.jl's open-source bindings (MIT) declare it; see zluda_metal/PROVENANCE.md)
 const EMULATION_OPAQUE: usize = 64;
 
 // the descriptors fit the storage the *Init functions are given
@@ -99,7 +99,7 @@ pub(crate) unsafe fn matrix_layout_init_internal(l: cublasLtMatrixLayout_t, size
 }
 
 pub(crate) unsafe fn matmul_preference_init_internal(p: cublasLtMatmulPreference_t, size: usize) -> R {
-    init_in_place(p, size, Preference { attrs: [0; 12] })
+    init_in_place(p, size, Preference::default())
 }
 
 undeclared! {
@@ -119,7 +119,7 @@ undeclared! {
         init_in_place(l, LAYOUT_OPAQUE, new_layout(ty, rows, cols, ld)?)
     }
     fn cublasLtMatmulPreferenceInit(p: cublasLtMatmulPreference_t) {
-        init_in_place(p, PREFERENCE_OPAQUE, Preference { attrs: [0; 12] })
+        init_in_place(p, PREFERENCE_OPAQUE, Preference::default())
     }
     fn cublasLtMatrixTransformDescInit(d: cublasLtMatrixTransformDesc_t, scale: cudaDataType) {
         init_in_place(d, TRANSFORM_OPAQUE, new_transform_desc(scale))

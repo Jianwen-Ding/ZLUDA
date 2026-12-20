@@ -1858,6 +1858,18 @@ pub(crate) mod cublas {
                            sgeqrf_batched, sgetrf_batched, sgetri_batched, sgetrs_batched, smatinv_batched};
 }
 
+/// the four types' entries of one routine
+macro_rules! sdcz {
+    ($($s:ident $d:ident $c:ident $z:ident ($($a:ident: $t:ty),*) => $f:ident($($call:expr),*);)*) => {
+        entry! {$(
+            fn $s($($a: $t),*) { $f::<Re<f32>>($($call),*) }
+            fn $d($($a: $t),*) { $f::<Re<f64>>($($call),*) }
+            fn $c($($a: $t),*) { $f::<Co<f32>>($($call),*) }
+            fn $z($($a: $t),*) { $f::<Co<f64>>($($call),*) }
+        )*}
+    };
+}
+
 mod complex;
 mod extra;
 mod geev;

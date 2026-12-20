@@ -660,17 +660,6 @@ unsafe fn orgbr_entry<F: Hh>(h: cusolverDnHandle_t, side: c_int, m: c_int, n: c_
     info(inf, 0)
 }
 
-macro_rules! sdcz_hh {
-    ($($s:ident $d:ident $c:ident $z:ident ($($a:ident: $t:ty),*) => $f:ident($($call:expr),*);)*) => {
-        entry! {$(
-            fn $s($($a: $t),*) { $f::<Re<f32>>($($call),*) }
-            fn $d($($a: $t),*) { $f::<Re<f64>>($($call),*) }
-            fn $c($($a: $t),*) { $f::<Co<f32>>($($call),*) }
-            fn $z($($a: $t),*) { $f::<Co<f64>>($($call),*) }
-        )*}
-    };
-}
-
 entry! {
     fn cusolverDnSsytrd_bufferSize(h: cusolverDnHandle_t, _uplo: c_int, _n: c_int, _a: *const c_void, _lda: c_int,
                                    _d: *const c_void, _e: *const c_void, _tau: *const c_void, lw: *mut c_int) {
@@ -702,7 +691,7 @@ entry! {
     }
 }
 
-sdcz_hh! {
+sdcz! {
     cusolverDnSsytrd cusolverDnDsytrd cusolverDnChetrd cusolverDnZhetrd
         (h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *mut c_void, lda: c_int, d: *mut c_void, e: *mut c_void,
          tau: *mut c_void, _work: *mut c_void, _lwork: c_int, inf: *mut c_int)

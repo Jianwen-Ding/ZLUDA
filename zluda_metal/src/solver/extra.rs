@@ -476,18 +476,6 @@ unsafe fn lw_n(h: cusolverDnHandle_t, n: c_int, lw: *mut c_int) -> R {
     lwork(lw, n.max(1))
 }
 
-/// the four types' entries of one routine
-macro_rules! sdcz {
-    ($($s:ident $d:ident $c:ident $z:ident ($($a:ident: $t:ty),*) => $f:ident($($call:expr),*);)*) => {
-        entry! {$(
-            fn $s($($a: $t),*) { $f::<Re<f32>>($($call),*) }
-            fn $d($($a: $t),*) { $f::<Re<f64>>($($call),*) }
-            fn $c($($a: $t),*) { $f::<Co<f32>>($($call),*) }
-            fn $z($($a: $t),*) { $f::<Co<f64>>($($call),*) }
-        )*}
-    };
-}
-
 unsafe fn lw_f<F: Field>(h: cusolverDnHandle_t, n: c_int, lw: *mut c_int) -> R {
     lw_n(h, n, lw)
 }
@@ -1631,19 +1619,6 @@ unsafe fn sytri_entry<F: Sym>(h: cusolverDnHandle_t, uplo: c_int, n: c_int, a: *
     info(inf, r)
 }
 
-/// a generic API routine for the data type, of the Sym routines
-macro_rules! by_sym {
-    ($dt:expr, $f:ident, $($a:expr),*) => {
-        match $dt {
-            CUDA_R_32F => $f::<Re<f32>>($($a),*),
-            CUDA_R_64F => $f::<Re<f64>>($($a),*),
-            complex::CUDA_C_32F => $f::<Co<f32>>($($a),*),
-            complex::CUDA_C_64F => $f::<Co<f64>>($($a),*),
-            _ => Err(CUSOLVER_STATUS_NOT_SUPPORTED),
-        }
-    };
-}
-
 sdcz! {
     cusolverDnSsytrf_bufferSize cusolverDnDsytrf_bufferSize cusolverDnCsytrf_bufferSize cusolverDnZsytrf_bufferSize
         (h: cusolverDnHandle_t, n: c_int, _a: *mut c_void, _lda: c_int, lw: *mut c_int) => lw_f(h, n, lw);
@@ -1681,7 +1656,7 @@ entry! {
     fn cusolverDnXsytrf(h: cusolverDnHandle_t, _p: cusolverDnParams_t, uplo: c_int, n: i64, ta: c_int, a: *mut c_void,
                         lda: i64, ipiv: *mut i64, _tc: c_int, _bd: *mut c_void, _sd: usize, _bh: *mut c_void,
                         _sh: usize, inf: *mut c_int) {
-        by_sym!(ta, sytrf_entry, h, uplo, n, a, lda, ipiv as u64, true, inf)
+        by_field!(ta, sytrf_entry, h, uplo, n, a, lda, ipiv as u64, true, inf)
     }
     fn cusolverDnXsytrs_bufferSize(h: cusolverDnHandle_t, _uplo: c_int, n: i64, _nrhs: i64, _ta: c_int,
                                    _a: *const c_void, _lda: i64, _ipiv: *const i64, _tb: c_int, _b: *const c_void,
@@ -1695,7 +1670,7 @@ entry! {
         if tb != ta {
             return Err(CUSOLVER_STATUS_NOT_SUPPORTED);
         }
-        by_sym!(ta, sytrs_entry, h, uplo, n, nrhs, a, lda, ipiv as u64, true, b, ldb, inf)
+        by_field!(ta, sytrs_entry, h, uplo, n, nrhs, a, lda, ipiv as u64, true, b, ldb, inf)
     }
 }
 

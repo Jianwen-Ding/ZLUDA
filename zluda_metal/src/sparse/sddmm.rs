@@ -17,35 +17,35 @@ struct Operands<'a> {
     e: u64,
 }
 
-unsafe fn operands<'a>(opa: c_int, opb: c_int, a: *const DnMat, b: *const DnMat, c: *const SpMat, compute: c_int)
-    -> Result<Operands<'a>, cusparseStatus_t> {
-    let (a, b, c) = (a.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?, b.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?,
-                     c.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?);
-    if !(0..=2).contains(&opa) || !(0..=2).contains(&opb) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+unsafe fn operands<'a>(opa: cusparseOperation_t, opb: cusparseOperation_t, a: cusparseConstDnMatDescr_t,
+                       b: cusparseConstDnMatDescr_t, c: cusparseSpMatDescr_t, compute: cudaDataType)
+    -> Result<Operands<'a>, cusparseError_t> {
+    let (a, b, c) = (d(a)?, d(b)?, d(c)?);
+    if opa.0 > 2 || opb.0 > 2 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (p, e) = elem(c.vtype)?;
     if a.vtype != c.vtype || b.vtype != c.vtype || compute != c.vtype {
-        return Err(fail("cuSPARSE SDDMM: mixed data types are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
+        return Err(fail("cuSPARSE SDDMM: mixed data types are not supported", cusparseError_t::NOT_SUPPORTED));
     }
     let (m, k, _, _) = dn_strides(a, opa);
     let (k2, n, _, _) = dn_strides(b, opb);
     if k != k2 || m != c.rows || n != c.cols {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     Ok(Operands { a, b, c, p, e })
 }
 
 /// Each stored entry's (row, column), base 0, in storage order
-unsafe fn entries(c: &SpMat) -> Result<(Vec<i32>, Vec<i32>), cusparseStatus_t> {
-    let base = c.base as i64;
+unsafe fn entries(c: &SpMat) -> Result<(Vec<i32>, Vec<i32>), cusparseError_t> {
+    let base = c.base.0 as i64;
     let (outer, inner) = match c.format {
         Format::Csr | Format::Csc => {
             let n = if c.format == Format::Csr { c.rows } else { c.cols };
             let ptr = read_idx(c.p0, n + 1, c.p0_type)?;
             let count = ptr[n as usize] - base;
             if ptr[0] != base || count > c.nnz || ptr.windows(2).any(|w| w[1] < w[0]) {
-                return Err(CUSPARSE_STATUS_INVALID_VALUE);
+                return Err(cusparseError_t::INVALID_VALUE);
             }
             let mut outer = Vec::with_capacity(count as usize);
             for r in 0..n as usize {
@@ -59,17 +59,18 @@ unsafe fn entries(c: &SpMat) -> Result<(Vec<i32>, Vec<i32>), cusparseStatus_t> {
             let q = read_idx(c.p1, c.nnz, c.p1_type)?.into_iter().map(|x| (x - base) as i32).collect();
             (r, q)
         }
-        Format::Bsr | Format::BlockedEll | Format::SlicedEll => return Err(CUSPARSE_STATUS_NOT_SUPPORTED),
+        Format::Bsr | Format::BlockedEll | Format::SlicedEll => return Err(cusparseError_t::NOT_SUPPORTED),
     };
     let (rows, cols) = if c.format == Format::Csc { (inner, outer) } else { (outer, inner) };
     if rows.iter().any(|&r| r < 0 || r as i64 >= c.rows) || cols.iter().any(|&q| q < 0 || q as i64 >= c.cols) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     Ok((rows, cols))
 }
 
-unsafe fn sddmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void, a: *const DnMat, b: *const DnMat,
-                beta: *const c_void, c: *const SpMat, compute: c_int) -> R {
+unsafe fn sddmm(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t, alpha: *const c_void,
+                a: cusparseConstDnMatDescr_t, b: cusparseConstDnMatDescr_t, beta: *const c_void,
+                c: cusparseSpMatDescr_t, compute: cudaDataType) -> R {
     let h = handle(h)?;
     let o = operands(opa, opb, a, b, c, compute)?;
     let (al, be) = (scalar(h, alpha, o.e)?, scalar(h, beta, o.e)?);
@@ -100,28 +101,33 @@ unsafe fn sddmm(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_voi
     ])
 }
 
-entry! {
-    fn cusparseSDDMM_bufferSize(h: cusparseHandle_t, opa: c_int, opb: c_int, _alpha: *const c_void,
-                                a: cusparseDnMatDescr_t, b: cusparseDnMatDescr_t, _beta: *const c_void,
-                                c: cusparseSpMatDescr_t, compute: c_int, _alg: c_int, size: *mut usize) {
-        handle(h)?;
-        operands(opa, opb, a, b, c, compute)?;
-        if size.is_null() {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
-        }
-        *size = BUFFER;
-        Ok(())
+pub(crate) unsafe fn s_d_d_m_m_buffer_size(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t,
+                                           _alpha: *const c_void, a: cusparseConstDnMatDescr_t,
+                                           b: cusparseConstDnMatDescr_t, _beta: *const c_void, c: cusparseSpMatDescr_t,
+                                           compute: cudaDataType, _alg: cusparseSDDMMAlg_t,
+                                           size: *mut usize) -> cusparseStatus_t {
+    handle(h)?;
+    operands(opa, opb, a, b, c, compute)?;
+    if size.is_null() {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    fn cusparseSDDMM_preprocess(h: cusparseHandle_t, opa: c_int, opb: c_int, _alpha: *const c_void,
-                                a: cusparseDnMatDescr_t, b: cusparseDnMatDescr_t, _beta: *const c_void,
-                                c: cusparseSpMatDescr_t, compute: c_int, _alg: c_int, _buffer: *mut c_void) {
-        handle(h)?;
-        operands(opa, opb, a, b, c, compute)?;
-        Ok(())
-    }
-    fn cusparseSDDMM(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void, a: cusparseDnMatDescr_t,
-                     b: cusparseDnMatDescr_t, beta: *const c_void, c: cusparseSpMatDescr_t, compute: c_int,
-                     _alg: c_int, _buffer: *mut c_void) {
-        sddmm(h, opa, opb, alpha, a, b, beta, c, compute)
-    }
+    *size = BUFFER;
+    Ok(())
+}
+
+pub(crate) unsafe fn s_d_d_m_m_preprocess(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t,
+                                          _alpha: *const c_void, a: cusparseConstDnMatDescr_t,
+                                          b: cusparseConstDnMatDescr_t, _beta: *const c_void, c: cusparseSpMatDescr_t,
+                                          compute: cudaDataType, _alg: cusparseSDDMMAlg_t,
+                                          _buffer: *mut c_void) -> cusparseStatus_t {
+    handle(h)?;
+    operands(opa, opb, a, b, c, compute)?;
+    Ok(())
+}
+
+pub(crate) unsafe fn s_d_d_m_m(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t,
+                               alpha: *const c_void, a: cusparseConstDnMatDescr_t, b: cusparseConstDnMatDescr_t,
+                               beta: *const c_void, c: cusparseSpMatDescr_t, compute: cudaDataType,
+                               _alg: cusparseSDDMMAlg_t, _buffer: *mut c_void) -> cusparseStatus_t {
+    sddmm(h, opa, opb, alpha, a, b, beta, c, compute)
 }

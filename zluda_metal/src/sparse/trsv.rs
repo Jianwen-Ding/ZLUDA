@@ -38,13 +38,16 @@ pub struct SpSV {
     /// cusparseSpSV_updateMatrix's values, in place of matA's
     values: Option<u64>,
 }
-pub type cusparseSpSVDescr_t = *mut SpSV;
-pub type cusparseSpSMDescr_t = *mut SpSV;
+
+opaque! {
+    cusparseSpSVDescr => SpSV,
+    cusparseSpSMDescr => SpSV,
+}
 
 struct Plan {
     n: i64,
-    op: c_int,
-    vtype: c_int,
+    op: cusparseOperation_t,
+    vtype: cudaDataType,
     unit: bool,
     /// the host's copy of levptr: the launches are planned from it
     lev: Vec<i32>,
@@ -65,16 +68,16 @@ struct Plan {
 }
 
 /// The level sets of op(A) (square) and its strict triangle in level order
-unsafe fn analyse(a: &SpMat, op: c_int) -> Result<Plan, cusparseStatus_t> {
-    if !(0..=2).contains(&op) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+unsafe fn analyse(a: &SpMat, op: cusparseOperation_t) -> Result<Plan, cusparseError_t> {
+    if op.0 > 2 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     elem(a.vtype)?;
     if a.rows != a.cols {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     if a.nnz > i32::MAX as i64 || a.rows > i32::MAX as i64 {
-        return Err(fail("cuSPARSE SpSV: dimension beyond 2^31", CUSPARSE_STATUS_NOT_SUPPORTED));
+        return Err(fail("cuSPARSE SpSV: dimension beyond 2^31", cusparseError_t::NOT_SUPPORTED));
     }
     let n = a.rows;
     let lower = (a.attrs[0] == 0) == (op == OP_N);
@@ -92,12 +95,12 @@ unsafe fn analyse(a: &SpMat, op: c_int) -> Result<Plan, cusparseStatus_t> {
     for r in 0..nu {
         let (s, e) = (ptr[r] - b, ptr[r + 1] - b);
         if s < 0 || e < s || e > a.nnz {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
         for k in s as usize..e as usize {
             let c = ci[k] - b;
             if c < 0 || c >= n {
-                return Err(CUSPARSE_STATUS_INVALID_VALUE);
+                return Err(cusparseError_t::INVALID_VALUE);
             }
             let c = c as usize;
             if c == r {
@@ -175,26 +178,28 @@ unsafe fn analyse(a: &SpMat, op: c_int) -> Result<Plan, cusparseStatus_t> {
 
 fn launch_g(name: &str, grid: u32, block: u32, args: &[Arg]) -> R {
     if crate::cuda::current_sticky() != 0 {
-        return Err(CUSPARSE_STATUS_EXECUTION_FAILED);
+        return Err(cusparseError_t::EXECUTION_FAILED);
     }
     crate::cuda::launch_result(kernel(name)?.launch_args([grid, 1, 1], [block, 1, 1], args, 0))
-        .map_err(|crate::cuda::CUerror(e)| fail(format!("{name}: launch failed ({e})"), CUSPARSE_STATUS_EXECUTION_FAILED))
+        .map_err(|crate::cuda::CUerror(e)| {
+            fail(format!("{name}: launch failed ({e})"), cusparseError_t::EXECUTION_FAILED)
+        })
 }
 
 /// The values in slot order: the strict triangles', the diagonals (1 with unit, 0 for a missing diagonal) and each
 /// slot's first strict value (0 for none)
-unsafe fn gather(pl: &Plan, vals: u64, nnz: i64, e: u64) -> Result<(Tmp, Tmp, Tmp), cusparseStatus_t> {
+unsafe fn gather_values(pl: &Plan, vals: u64, nnz: i64, e: u64) -> Result<(Tmp, Tmp, Tmp), cusparseError_t> {
     let (sv, dv, fv) = (Tmp::new(pl.vidx.len() as u64 * e)?, Tmp::new(pl.diag.len() as u64 * e)?,
                         Tmp::new(pl.diag.len() as u64 * e)?);
-    let (sp, _) = agx::host_pointer(sv.0).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
-    let (dp, _) = agx::host_pointer(dv.0).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
-    let (fp, _) = agx::host_pointer(fv.0).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
+    let (sp, _) = agx::host_pointer(sv.0).ok_or(cusparseError_t::INTERNAL_ERROR)?;
+    let (dp, _) = agx::host_pointer(dv.0).ok_or(cusparseError_t::INTERNAL_ERROR)?;
+    let (fp, _) = agx::host_pointer(fv.0).ok_or(cusparseError_t::INTERNAL_ERROR)?;
     let first: Vec<i32> = pl.rowptr_h.windows(2)
         .map(|w| if w[0] < w[1] { pl.vidx[w[0] as usize] } else { -1 }).collect();
     let src = if nnz > 0 {
-        let (p, n) = agx::host_pointer(vals).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        let (p, n) = agx::host_pointer(vals).ok_or(cusparseError_t::INVALID_VALUE)?;
         if n < nnz as u64 * e {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
         p as *const u8
     } else {
@@ -219,14 +224,14 @@ unsafe fn gather(pl: &Plan, vals: u64, nnz: i64, e: u64) -> Result<(Tmp, Tmp, Tm
 }
 
 /// X in slot order (xs[q ncol + c] = X(rows[q], c)), the pipelined kernels' right-hand sides
-unsafe fn gather_x(pl: &Plan, ncol: i64, x: u64, xrs: i64, xcs: i64, e: u64) -> Result<Tmp, cusparseStatus_t> {
+unsafe fn gather_x(pl: &Plan, ncol: i64, x: u64, xrs: i64, xcs: i64, e: u64) -> Result<Tmp, cusparseError_t> {
     let n = pl.n;
     let t = Tmp::new((n * ncol) as u64 * e)?;
-    let (tp, _) = agx::host_pointer(t.0).ok_or(CUSPARSE_STATUS_INTERNAL_ERROR)?;
-    let (xp, xn) = agx::host_pointer(x).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    let (tp, _) = agx::host_pointer(t.0).ok_or(cusparseError_t::INTERNAL_ERROR)?;
+    let (xp, xn) = agx::host_pointer(x).ok_or(cusparseError_t::INVALID_VALUE)?;
     let last = (n - 1) * xrs + (ncol - 1) * xcs;
     if xn < (last as u64 + 1) * e {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let mut k = 0;
     for &r in &pl.rows_h {
@@ -240,11 +245,12 @@ unsafe fn gather_x(pl: &Plan, ncol: i64, x: u64, xrs: i64, xcs: i64, e: u64) -> 
 }
 
 /// Y = op(A)^-1 alpha X for ncol columns (X(r, c) at x + (r xrs + c xcs) elements; X and Y may be the same)
-unsafe fn solve(h: &Handle, d: &SpSV, a: &SpMat, op: c_int, alpha: *const c_void, ncol: i64, x: u64, xrs: i64,
-                xcs: i64, y: u64, yrs: i64, ycs: i64) -> R {
-    let pl = d.analysed.as_ref().ok_or_else(|| fail("cuSPARSE SpSV / SpSM: solve before analysis", CUSPARSE_STATUS_INVALID_VALUE))?;
+unsafe fn solve(h: &Handle, d: &SpSV, a: &SpMat, op: cusparseOperation_t, alpha: *const c_void, ncol: i64, x: u64,
+                xrs: i64, xcs: i64, y: u64, yrs: i64, ycs: i64) -> R {
+    let pl = d.analysed.as_ref()
+        .ok_or_else(|| fail("cuSPARSE SpSV / SpSM: solve before analysis", cusparseError_t::INVALID_VALUE))?;
     if pl.op != op || pl.vtype != a.vtype || pl.n != a.rows || a.rows != a.cols {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let (p, e) = elem(a.vtype)?;
     let al = scalar(h, alpha, e)?;
@@ -252,9 +258,9 @@ unsafe fn solve(h: &Handle, d: &SpSV, a: &SpMat, op: c_int, alpha: *const c_void
         return Ok(());
     }
     if pl.n * ncol > i32::MAX as i64 {
-        return Err(fail("cuSPARSE SpSV / SpSM: dimension beyond 2^31", CUSPARSE_STATUS_NOT_SUPPORTED));
+        return Err(fail("cuSPARSE SpSV / SpSM: dimension beyond 2^31", cusparseError_t::NOT_SUPPORTED));
     }
-    let (svals, dvals, f0val) = gather(pl, d.values.unwrap_or(a.vals), a.nnz, e)?;
+    let (svals, dvals, f0val) = gather_values(pl, d.values.unwrap_or(a.vals), a.nnz, e)?;
     let (name, name1, name1s) = (format!("{p}sptrsv"), format!("{p}sptrsv1"), format!("{p}sptrsv1s"));
     let (namec, nameb) = (format!("{p}sptrsvc"), format!("{p}sptrsvb"));
     let bidiag = std::env::var("ZLUDA_SPSV_BIDIAG").as_deref() != Ok("0");
@@ -346,42 +352,35 @@ unsafe fn solve(h: &Handle, d: &SpSV, a: &SpMat, op: c_int, alpha: *const c_void
     Ok(())
 }
 
-unsafe fn desc<'a>(d: *mut SpSV) -> Result<&'a mut SpSV, cusparseStatus_t> {
-    d.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)
-}
-
-unsafe fn mat<'a>(a: cusparseSpMatDescr_t) -> Result<&'a SpMat, cusparseStatus_t> {
-    a.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)
-}
-
-unsafe fn vec_check(a: &SpMat, x: cusparseDnVecDescr_t, y: cusparseDnVecDescr_t, compute: c_int)
-    -> Result<(&DnVec, &DnVec), cusparseStatus_t> {
-    let (x, y) = (x.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?, y.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?);
+unsafe fn vec_check(a: &SpMat, x: cusparseConstDnVecDescr_t, y: cusparseConstDnVecDescr_t, compute: cudaDataType)
+    -> Result<(&DnVec, &DnVec), cusparseError_t> {
+    let (x, y) = (d(x)?, d(y)?);
     elem(a.vtype)?;
     if x.vtype != a.vtype || y.vtype != a.vtype || compute != a.vtype {
-        return Err(fail("cuSPARSE SpSV: mixed data types are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
+        return Err(fail("cuSPARSE SpSV: mixed data types are not supported", cusparseError_t::NOT_SUPPORTED));
     }
     if x.size != a.rows || y.size != a.rows || a.rows != a.cols {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     Ok((x, y))
 }
 
 /// op(B) and C's shapes and strides for SpSM: (columns, B's row and column strides, C's)
-unsafe fn mat_check(a: &SpMat, opb: c_int, b: cusparseDnMatDescr_t, c: cusparseDnMatDescr_t, compute: c_int)
-    -> Result<(i64, i64, i64, u64, i64, i64, u64), cusparseStatus_t> {
-    let (b, c) = (b.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?, c.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?);
-    if !(0..=2).contains(&opb) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+unsafe fn mat_check(a: &SpMat, opb: cusparseOperation_t, b: cusparseConstDnMatDescr_t, c: cusparseConstDnMatDescr_t,
+                    compute: cudaDataType)
+    -> Result<(i64, i64, i64, u64, i64, i64, u64), cusparseError_t> {
+    let (b, c) = (d(b)?, d(c)?);
+    if opb.0 > 2 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     elem(a.vtype)?;
     if b.vtype != a.vtype || c.vtype != a.vtype || compute != a.vtype {
-        return Err(fail("cuSPARSE SpSM: mixed data types are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
+        return Err(fail("cuSPARSE SpSM: mixed data types are not supported", cusparseError_t::NOT_SUPPORTED));
     }
     let (bm, bn, brs, bcs) = dn_strides(b, opb);
     let (cm, cn, crs, ccs) = dn_strides(c, OP_N);
     if bm != a.rows || cm != a.rows || bn != cn || a.rows != a.cols {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     Ok((cn, brs, bcs, b.values, crs, ccs, c.values))
 }
@@ -389,114 +388,122 @@ unsafe fn mat_check(a: &SpMat, opb: c_int, b: cusparseDnMatDescr_t, c: cusparseD
 /// the workspace the *_bufferSize calls ask for (the analysis allocates its own)
 const BUFFER: usize = 8;
 
-entry! {
-    fn cusparseSpSV_createDescr(d: *mut cusparseSpSVDescr_t) {
-        if d.is_null() {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
-        }
-        *d = Box::into_raw(Box::new(SpSV { analysed: None, values: None }));
-        Ok(())
+pub(crate) unsafe fn sp_s_v_create_descr(d: &mut cusparseSpSVDescr_t) -> cusparseStatus_t {
+    *d = wrap(SpSV { analysed: None, values: None });
+    Ok(())
+}
+
+pub(crate) unsafe fn sp_s_v_destroy_descr(d: cusparseSpSVDescr_t) -> cusparseStatus_t {
+    free(d);
+    Ok(())
+}
+
+pub(crate) unsafe fn sp_s_v_buffer_size(h: cusparseHandle_t, _op: cusparseOperation_t, _alpha: *const c_void,
+                                        a: cusparseConstSpMatDescr_t, x: cusparseConstDnVecDescr_t,
+                                        y: cusparseDnVecDescr_t, compute: cudaDataType, _alg: cusparseSpSVAlg_t,
+                                        d: cusparseSpSVDescr_t, size: *mut usize) -> cusparseStatus_t {
+    handle(h)?;
+    super::d(d)?;
+    vec_check(super::d(a)?, x, y, compute)?;
+    if size.is_null() {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    fn cusparseSpSV_destroyDescr(d: cusparseSpSVDescr_t) {
-        if !d.is_null() {
-            drop(Box::from_raw(d));
-        }
-        Ok(())
+    *size = BUFFER;
+    Ok(())
+}
+
+pub(crate) unsafe fn sp_s_v_analysis(h: cusparseHandle_t, op: cusparseOperation_t, _alpha: *const c_void,
+                                     a: cusparseConstSpMatDescr_t, x: cusparseConstDnVecDescr_t,
+                                     y: cusparseDnVecDescr_t, compute: cudaDataType, _alg: cusparseSpSVAlg_t,
+                                     d: cusparseSpSVDescr_t, _buffer: *mut c_void) -> cusparseStatus_t {
+    handle(h)?;
+    let d = super::d(d)?;
+    let a = super::d(a)?;
+    vec_check(a, x, y, compute)?;
+    d.analysed = Some(analyse(a, op)?);
+    d.values = None;
+    Ok(())
+}
+
+pub(crate) unsafe fn sp_s_v_solve(h: cusparseHandle_t, op: cusparseOperation_t, alpha: *const c_void,
+                                  a: cusparseConstSpMatDescr_t, x: cusparseConstDnVecDescr_t, y: cusparseDnVecDescr_t,
+                                  compute: cudaDataType, _alg: cusparseSpSVAlg_t,
+                                  d: cusparseSpSVDescr_t) -> cusparseStatus_t {
+    let h = handle(h)?;
+    let a = super::d(a)?;
+    let (x, y) = vec_check(a, x, y, compute)?;
+    solve(h, super::d(d)?, a, op, alpha, 1, x.values, 1, 0, y.values, 1, 0)
+}
+
+pub(crate) unsafe fn sp_s_v_update_matrix(h: cusparseHandle_t, d: cusparseSpSVDescr_t, values: *mut c_void,
+                                          part: cusparseSpSVUpdate_t) -> cusparseStatus_t {
+    handle(h)?;
+    let d = super::d(d)?;
+    // CUSPARSE_SPSV_UPDATE_GENERAL (0) and _DIAGONAL (1): both are the whole values array
+    if values.is_null() || part.0 > 1 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    fn cusparseSpSV_bufferSize(h: cusparseHandle_t, _op: c_int, _alpha: *const c_void, a: cusparseSpMatDescr_t,
-                               x: cusparseDnVecDescr_t, y: cusparseDnVecDescr_t, compute: c_int, _alg: c_int,
-                               d: cusparseSpSVDescr_t, size: *mut usize) {
-        handle(h)?;
-        desc(d)?;
-        vec_check(mat(a)?, x, y, compute)?;
-        if size.is_null() {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
-        }
-        *size = BUFFER;
-        Ok(())
+    d.values = Some(values as u64);
+    Ok(())
+}
+
+pub(crate) unsafe fn sp_s_m_create_descr(d: &mut cusparseSpSMDescr_t) -> cusparseStatus_t {
+    *d = wrap(SpSV { analysed: None, values: None });
+    Ok(())
+}
+
+pub(crate) unsafe fn sp_s_m_destroy_descr(d: cusparseSpSMDescr_t) -> cusparseStatus_t {
+    free(d);
+    Ok(())
+}
+
+pub(crate) unsafe fn sp_s_m_buffer_size(h: cusparseHandle_t, _opa: cusparseOperation_t, opb: cusparseOperation_t,
+                                        _alpha: *const c_void, a: cusparseConstSpMatDescr_t,
+                                        b: cusparseConstDnMatDescr_t, c: cusparseDnMatDescr_t, compute: cudaDataType,
+                                        _alg: cusparseSpSMAlg_t, d: cusparseSpSMDescr_t,
+                                        size: *mut usize) -> cusparseStatus_t {
+    handle(h)?;
+    super::d(d)?;
+    mat_check(super::d(a)?, opb, b, c, compute)?;
+    if size.is_null() {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    fn cusparseSpSV_analysis(h: cusparseHandle_t, op: c_int, _alpha: *const c_void, a: cusparseSpMatDescr_t,
-                             x: cusparseDnVecDescr_t, y: cusparseDnVecDescr_t, compute: c_int, _alg: c_int,
-                             d: cusparseSpSVDescr_t, _buffer: *mut c_void) {
-        handle(h)?;
-        let d = desc(d)?;
-        let a = mat(a)?;
-        vec_check(a, x, y, compute)?;
-        d.analysed = Some(analyse(a, op)?);
-        d.values = None;
-        Ok(())
+    *size = BUFFER;
+    Ok(())
+}
+
+pub(crate) unsafe fn sp_s_m_analysis(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t,
+                                     _alpha: *const c_void, a: cusparseConstSpMatDescr_t, b: cusparseConstDnMatDescr_t,
+                                     c: cusparseDnMatDescr_t, compute: cudaDataType, _alg: cusparseSpSMAlg_t,
+                                     d: cusparseSpSMDescr_t, _buffer: *mut c_void) -> cusparseStatus_t {
+    handle(h)?;
+    let d = super::d(d)?;
+    let a = super::d(a)?;
+    mat_check(a, opb, b, c, compute)?;
+    d.analysed = Some(analyse(a, opa)?);
+    d.values = None;
+    Ok(())
+}
+
+pub(crate) unsafe fn sp_s_m_solve(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t,
+                                  alpha: *const c_void, a: cusparseConstSpMatDescr_t, b: cusparseConstDnMatDescr_t,
+                                  c: cusparseDnMatDescr_t, compute: cudaDataType, _alg: cusparseSpSMAlg_t,
+                                  d: cusparseSpSMDescr_t) -> cusparseStatus_t {
+    let h = handle(h)?;
+    let a = super::d(a)?;
+    let (ncol, brs, bcs, bv, crs, ccs, cv) = mat_check(a, opb, b, c, compute)?;
+    solve(h, super::d(d)?, a, opa, alpha, ncol, bv, brs, bcs, cv, crs, ccs)
+}
+
+pub(crate) unsafe fn sp_s_m_update_matrix(h: cusparseHandle_t, d: cusparseSpSMDescr_t, values: *mut c_void,
+                                          part: cusparseSpSMUpdate_t) -> cusparseStatus_t {
+    handle(h)?;
+    let d = super::d(d)?;
+    if values.is_null() || part.0 > 1 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
-    fn cusparseSpSV_solve(h: cusparseHandle_t, op: c_int, alpha: *const c_void, a: cusparseSpMatDescr_t,
-                          x: cusparseDnVecDescr_t, y: cusparseDnVecDescr_t, compute: c_int, _alg: c_int,
-                          d: cusparseSpSVDescr_t) {
-        let h = handle(h)?;
-        let a = mat(a)?;
-        let (x, y) = vec_check(a, x, y, compute)?;
-        solve(h, desc(d)?, a, op, alpha, 1, x.values, 1, 0, y.values, 1, 0)
-    }
-    fn cusparseSpSV_updateMatrix(h: cusparseHandle_t, d: cusparseSpSVDescr_t, values: *mut c_void, part: c_int) {
-        handle(h)?;
-        let d = desc(d)?;
-        // CUSPARSE_SPSV_UPDATE_GENERAL (0) and _DIAGONAL (1): both are the whole values array
-        if values.is_null() || !matches!(part, 0 | 1) {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
-        }
-        d.values = Some(values as u64);
-        Ok(())
-    }
-    fn cusparseSpSM_createDescr(d: *mut cusparseSpSMDescr_t) {
-        if d.is_null() {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
-        }
-        *d = Box::into_raw(Box::new(SpSV { analysed: None, values: None }));
-        Ok(())
-    }
-    fn cusparseSpSM_destroyDescr(d: cusparseSpSMDescr_t) {
-        if !d.is_null() {
-            drop(Box::from_raw(d));
-        }
-        Ok(())
-    }
-    fn cusparseSpSM_bufferSize(h: cusparseHandle_t, _opa: c_int, opb: c_int, _alpha: *const c_void,
-                               a: cusparseSpMatDescr_t, b: cusparseDnMatDescr_t, c: cusparseDnMatDescr_t,
-                               compute: c_int, _alg: c_int, d: cusparseSpSMDescr_t, size: *mut usize) {
-        handle(h)?;
-        desc(d)?;
-        mat_check(mat(a)?, opb, b, c, compute)?;
-        if size.is_null() {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
-        }
-        *size = BUFFER;
-        Ok(())
-    }
-    fn cusparseSpSM_analysis(h: cusparseHandle_t, opa: c_int, opb: c_int, _alpha: *const c_void,
-                             a: cusparseSpMatDescr_t, b: cusparseDnMatDescr_t, c: cusparseDnMatDescr_t,
-                             compute: c_int, _alg: c_int, d: cusparseSpSMDescr_t, _buffer: *mut c_void) {
-        handle(h)?;
-        let d = desc(d)?;
-        let a = mat(a)?;
-        mat_check(a, opb, b, c, compute)?;
-        d.analysed = Some(analyse(a, opa)?);
-        d.values = None;
-        Ok(())
-    }
-    fn cusparseSpSM_solve(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void, a: cusparseSpMatDescr_t,
-                          b: cusparseDnMatDescr_t, c: cusparseDnMatDescr_t, compute: c_int, _alg: c_int,
-                          d: cusparseSpSMDescr_t) {
-        let h = handle(h)?;
-        let a = mat(a)?;
-        let (ncol, brs, bcs, bv, crs, ccs, cv) = mat_check(a, opb, b, c, compute)?;
-        solve(h, desc(d)?, a, opa, alpha, ncol, bv, brs, bcs, cv, crs, ccs)
-    }
-    fn cusparseSpSM_updateMatrix(h: cusparseHandle_t, d: cusparseSpSMDescr_t, values: *mut c_void, part: c_int) {
-        handle(h)?;
-        let d = desc(d)?;
-        if values.is_null() || !matches!(part, 0 | 1) {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
-        }
-        d.values = Some(values as u64);
-        Ok(())
-    }
+    d.values = Some(values as u64);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -325,6 +325,10 @@ arrays for CSR with 32-bit indices and op N, otherwise a CSR structure of op(A) 
 counting sort; the values are reached through its permutation). Each row is summed in order: deterministic
 results. `tests/sparse/test_sparse.py` checks it against numpy (410 cases), `tests/sparse/test_sparse_api.py` (18
 cases, from the dreamy-clarke line) the complex types, sparse vectors and conversions against scipy.
+Every cuSPARSE entry point is declared by `cuda_macros::cusparse_function_declarations!` (`cuda_types::cusparse`'s
+types; `cusparseGetVersion` / `cusparseGetProperty` report 12.5.0, the libcusparse.so.12 this stands in for); the
+ones not implemented (`SpMMOp`, `SpMMOp_createPlan`, `SpMMOp_destroyPlan`) answer `CUSPARSE_STATUS_NOT_SUPPORTED`.
+The H prune family and SpGEAM, which `cuda_types::cusparse` does not declare, are exported alongside.
 
 * handle, stream, pointer mode, version, `GetProperty`, error names; the legacy matrix descriptor (`Create/
   DestroyMatDescr`, `SetMatType/FillMode/DiagType/IndexBase`)

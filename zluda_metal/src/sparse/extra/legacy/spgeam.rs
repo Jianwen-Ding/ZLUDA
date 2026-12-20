@@ -19,13 +19,14 @@ pub type cusparseSpGEAMDescr_t = *mut SpGeamDescr;
 const BUFFER: usize = 8;
 
 /// op(M)'s rows as (column, value) runs (values zero when `vt` is None)
-unsafe fn op_rows(m: &SpMat, op: c_int, vt: Option<VT>) -> Result<(i64, i64, Vec<Vec<(i32, Cx)>>), cusparseStatus_t> {
+unsafe fn op_rows(m: &SpMat, op: cusparseOperation_t, vt: Option<VT>)
+    -> Result<(i64, i64, Vec<Vec<(i32, Cx)>>), cusparseError_t> {
     let v = view_any(m, op)?;
     let b = v.base;
     let rp = read_idx(v.rowptr, v.rows + 1, INDEX_32I)?;
     let n = rp[v.rows as usize] - b;
     if rp[0] != b || n != v.nnz || rp.windows(2).any(|w| w[1] < w[0]) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let ci = read_idx(v.colind, n, INDEX_32I)?;
     let vi: Vec<i64> = if v.usep { read_idx(v.perm, n, INDEX_32I)? } else { (0..n).collect() };
@@ -40,12 +41,12 @@ unsafe fn op_rows(m: &SpMat, op: c_int, vt: Option<VT>) -> Result<(i64, i64, Vec
         for k in (rp[r] - b) as usize..(rp[r + 1] - b) as usize {
             let c = ci[k] - b;
             if c < 0 || c >= v.cols {
-                return Err(CUSPARSE_STATUS_INVALID_VALUE);
+                return Err(cusparseError_t::INVALID_VALUE);
             }
             let x = match vt {
                 Some(_) => {
                     let q = vi[k] as usize;
-                    let x = *vals.get(q).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+                    let x = *vals.get(q).ok_or(cusparseError_t::INVALID_VALUE)?;
                     if conj { x.conj() } else { x }
                 }
                 None => Cx::ZERO,
@@ -64,31 +65,30 @@ struct Args<'a> {
     vt: VT,
 }
 
-unsafe fn args<'a>(opa: c_int, opb: c_int, a: *const SpMat, b: *const SpMat, c: *mut SpMat, compute: c_int)
-    -> Result<Args<'a>, cusparseStatus_t> {
-    let (a, b, c) = (a.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?, b.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?,
-                     c.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?);
-    if !(0..=2).contains(&opa) || !(0..=2).contains(&opb) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+unsafe fn args<'a>(opa: cusparseOperation_t, opb: cusparseOperation_t, a: cusparseSpMatDescr_t, b: cusparseSpMatDescr_t,
+                   c: cusparseSpMatDescr_t, compute: cudaDataType) -> Result<Args<'a>, cusparseError_t> {
+    let (a, b, c) = (d(a)?, d(b)?, d(c)?);
+    if opa.0 > 2 || opb.0 > 2 {
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     let vt = VT::of(a.vtype)?;
     if b.vtype != a.vtype || c.vtype != a.vtype || compute != a.vtype {
-        return Err(fail("cuSPARSE SpGEAM: mixed data types are not supported", CUSPARSE_STATUS_NOT_SUPPORTED));
+        return Err(fail("cuSPARSE SpGEAM: mixed data types are not supported", cusparseError_t::NOT_SUPPORTED));
     }
     if c.format != Format::Csr {
-        return Err(fail("cuSPARSE SpGEAM: C must be CSR", CUSPARSE_STATUS_NOT_SUPPORTED));
+        return Err(fail("cuSPARSE SpGEAM: C must be CSR", cusparseError_t::NOT_SUPPORTED));
     }
     let (am, an) = if opa == OP_N { (a.rows, a.cols) } else { (a.cols, a.rows) };
     let (bm, bn) = if opb == OP_N { (b.rows, b.cols) } else { (b.cols, b.rows) };
     if (am, an) != (bm, bn) || (am, an) != (c.rows, c.cols) {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     Ok(Args { a, b, c, vt })
 }
 
 /// The rows of alpha op(A) + beta op(B) (the pattern alone when `values` is false)
-unsafe fn sum_rows(x: &Args, opa: c_int, opb: c_int, values: bool, alpha: Cx, beta: Cx)
-    -> Result<Vec<Vec<(i32, Cx)>>, cusparseStatus_t> {
+unsafe fn sum_rows(x: &Args, opa: cusparseOperation_t, opb: cusparseOperation_t, values: bool, alpha: Cx, beta: Cx)
+    -> Result<Vec<Vec<(i32, Cx)>>, cusparseError_t> {
     let vt = if values { Some(x.vt) } else { None };
     let (_, _, ra) = op_rows(x.a, opa, vt)?;
     let (_, _, rb) = op_rows(x.b, opb, vt)?;
@@ -100,15 +100,15 @@ unsafe fn sum_rows(x: &Args, opa: c_int, opb: c_int, values: bool, alpha: Cx, be
 }
 
 /// Indices of width `ty` (with `base` added) at addr
-unsafe fn write_ix(addr: u64, v: impl ExactSizeIterator<Item = i64>, base: i64, ty: c_int) -> R {
+unsafe fn write_ix(addr: u64, v: impl ExactSizeIterator<Item = i64>, base: i64, ty: cusparseIndexType_t) -> R {
     let n = v.len();
     if n == 0 {
         return Ok(());
     }
     let w = if ty == INDEX_64I { 8 } else { 4 };
-    let (p, len) = agx::host_pointer(addr).ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+    let (p, len) = agx::host_pointer(addr).ok_or(cusparseError_t::INVALID_VALUE)?;
     if (len as usize) < n * w {
-        return Err(CUSPARSE_STATUS_INVALID_VALUE);
+        return Err(cusparseError_t::INVALID_VALUE);
     }
     for (k, x) in v.enumerate() {
         let x = x + base;
@@ -116,7 +116,7 @@ unsafe fn write_ix(addr: u64, v: impl ExactSizeIterator<Item = i64>, base: i64, 
             std::ptr::write_unaligned((p as *mut i64).add(k), x);
         } else {
             if x > i32::MAX as i64 {
-                return Err(CUSPARSE_STATUS_NOT_SUPPORTED);
+                return Err(cusparseError_t::NOT_SUPPORTED);
             }
             std::ptr::write_unaligned((p as *mut i32).add(k), x as i32);
         }
@@ -133,10 +133,10 @@ fn offsets(rows: &[Vec<(i32, Cx)>]) -> Vec<i64> {
     p
 }
 
-entry! {
+undeclared! {
     fn cusparseSpGEAM_createDescr(d: *mut cusparseSpGEAMDescr_t) {
         if d.is_null() {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
         *d = Box::into_raw(Box::new(SpGeamDescr { pat: None }));
         Ok(())
@@ -147,54 +147,54 @@ entry! {
         }
         Ok(())
     }
-    fn cusparseSpGEAM_bufferSize(h: cusparseHandle_t, opa: c_int, opb: c_int, _alpha: *const c_void,
-                                 a: cusparseSpMatDescr_t, _beta: *const c_void, b: cusparseSpMatDescr_t,
-                                 c: cusparseSpMatDescr_t, compute: c_int, _alg: c_int, d: cusparseSpGEAMDescr_t,
-                                 size: *mut usize) {
+    fn cusparseSpGEAM_bufferSize(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t,
+                                 _alpha: *const c_void, a: cusparseSpMatDescr_t, _beta: *const c_void,
+                                 b: cusparseSpMatDescr_t, c: cusparseSpMatDescr_t, compute: cudaDataType, _alg: c_int,
+                                 d: cusparseSpGEAMDescr_t, size: *mut usize) {
         handle(h)?;
-        d.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        d.as_ref().ok_or(cusparseError_t::INVALID_VALUE)?;
         args(opa, opb, a, b, c, compute)?;
         if size.is_null() {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
         *size = BUFFER;
         Ok(())
     }
-    fn cusparseSpGEAM_nnz(h: cusparseHandle_t, opa: c_int, opb: c_int, _alpha: *const c_void,
-                          a: cusparseSpMatDescr_t, _beta: *const c_void, b: cusparseSpMatDescr_t,
-                          c: cusparseSpMatDescr_t, compute: c_int, _alg: c_int, d: cusparseSpGEAMDescr_t,
+    fn cusparseSpGEAM_nnz(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t,
+                          _alpha: *const c_void, a: cusparseSpMatDescr_t, _beta: *const c_void, b: cusparseSpMatDescr_t,
+                          c: cusparseSpMatDescr_t, compute: cudaDataType, _alg: c_int, d: cusparseSpGEAMDescr_t,
                           _buffer: *mut c_void) {
         handle(h)?;
-        let d = d.as_mut().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        let d = d.as_mut().ok_or(cusparseError_t::INVALID_VALUE)?;
         let x = args(opa, opb, a, b, c, compute)?;
         let rows = sum_rows(&x, opa, opb, false, Cx::ZERO, Cx::ZERO)?;
         let rp = offsets(&rows);
         let ci: Vec<i32> = rows.iter().flat_map(|r| r.iter().map(|e| e.0)).collect();
         if x.c.p0 != 0 {
-            write_ix(x.c.p0, rp.iter().copied(), x.c.base as i64, x.c.p0_type)?;
+            write_ix(x.c.p0, rp.iter().copied(), x.c.base.0 as i64, x.c.p0_type)?;
         }
         x.c.nnz = ci.len() as i64;
         d.pat = Some((rp, ci));
         Ok(())
     }
-    fn cusparseSpGEAM(h: cusparseHandle_t, opa: c_int, opb: c_int, alpha: *const c_void, a: cusparseSpMatDescr_t,
-                      beta: *const c_void, b: cusparseSpMatDescr_t, c: cusparseSpMatDescr_t, compute: c_int,
-                      _alg: c_int, d: cusparseSpGEAMDescr_t, _buffer: *mut c_void) {
+    fn cusparseSpGEAM(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t, alpha: *const c_void,
+                      a: cusparseSpMatDescr_t, beta: *const c_void, b: cusparseSpMatDescr_t, c: cusparseSpMatDescr_t,
+                      compute: cudaDataType, _alg: c_int, d: cusparseSpGEAMDescr_t, _buffer: *mut c_void) {
         let hd = handle(h)?;
-        let d = d.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        let d = d.as_ref().ok_or(cusparseError_t::INVALID_VALUE)?;
         let x = args(opa, opb, a, b, c, compute)?;
-        let (prp, pci) = d.pat.as_ref().ok_or(CUSPARSE_STATUS_INVALID_VALUE)?;
+        let (prp, pci) = d.pat.as_ref().ok_or(cusparseError_t::INVALID_VALUE)?;
         let (al, be) = (scalar_v(hd, alpha, x.vt)?, scalar_v(hd, beta, x.vt)?);
         let rows = sum_rows(&x, opa, opb, true, Cx(al.0, al.1), Cx(be.0, be.1))?;
         let rp = offsets(&rows);
         if &rp != prp || rows.iter().flat_map(|r| r.iter().map(|e| e.0)).ne(pci.iter().copied()) {
-            return Err(fail("cuSPARSE SpGEAM: the pattern changed since SpGEAM_nnz", CUSPARSE_STATUS_INVALID_VALUE));
+            return Err(fail("cuSPARSE SpGEAM: the pattern changed since SpGEAM_nnz", cusparseError_t::INVALID_VALUE));
         }
         let nnz = pci.len();
         if x.c.nnz != nnz as i64 || x.c.p0 == 0 || (nnz > 0 && (x.c.p1 == 0 || x.c.vals == 0)) {
-            return Err(CUSPARSE_STATUS_INVALID_VALUE);
+            return Err(cusparseError_t::INVALID_VALUE);
         }
-        let base = x.c.base as i64;
+        let base = x.c.base.0 as i64;
         write_ix(x.c.p0, rp.iter().copied(), base, x.c.p0_type)?;
         write_ix(x.c.p1, pci.iter().map(|&c| c as i64), base, x.c.p1_type)?;
         let vals: Vec<Cx> = rows.into_iter().flat_map(|r| r.into_iter().map(|e| e.1)).collect();

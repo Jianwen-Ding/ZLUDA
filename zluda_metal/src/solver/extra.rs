@@ -411,11 +411,7 @@ unsafe fn ls<F: Field>(h: &mut Handle, m: c_int, n: c_int, nrhs: c_int, a: u64, 
 
 unsafe fn irs_bytes<F: Field>(h: cusolverDnHandle_t, m: c_int, n: c_int, nrhs: c_int, lw: *mut usize) -> R {
     hd(h)?;
-    if lw.is_null() {
-        return Err(CUSOLVER_STATUS_INVALID_VALUE);
-    }
-    *lw = ((m.max(1) * (n.max(1) + nrhs.max(1))) as u64 * esz::<F>()) as usize;
-    Ok(())
+    crate::out(lw, ((m.max(1) * (n.max(1) + nrhs.max(1))) as u64 * esz::<F>()) as usize, CUSOLVER_STATUS_INVALID_VALUE)
 }
 
 /// the <t1><t2>gesv / gels entries and their buffer sizes for one data type (all lower precisions alike)
@@ -699,11 +695,7 @@ unsafe fn evx_entry<F: Field>(h: cusolverDnHandle_t, itype: c_int, jobz: c_int, 
 
 /// meig: host memory
 unsafe fn meig_out<T>(p: *mut T, v: T) -> R {
-    if p.is_null() {
-        return Err(CUSOLVER_STATUS_INVALID_VALUE);
-    }
-    *p = v;
-    Ok(())
+    crate::out(p, v, CUSOLVER_STATUS_INVALID_VALUE)
 }
 
 macro_rules! evx_entries {

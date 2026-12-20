@@ -283,11 +283,7 @@ pub(crate) unsafe fn sp_g_e_m_m_work_estimation(h: cusparseHandle_t, opa: cuspar
 }
 
 pub(crate) unsafe fn sp_g_e_m_m_get_num_products(d: cusparseSpGEMMDescr_t, num: *mut i64) -> cusparseStatus_t {
-    if num.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *num = super::d(d)?.products;
-    Ok(())
+    out(num, super::d(d)?.products)
 }
 
 pub(crate) unsafe fn sp_g_e_m_m_estimate_memory(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t,
@@ -301,10 +297,7 @@ pub(crate) unsafe fn sp_g_e_m_m_estimate_memory(h: cusparseHandle_t, opa: cuspar
     super::d(d)?;
     let o = operands(a, b, c, compute)?;
     shapes(&o, opa, opb)?;
-    if size3.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *size3 = BUFFER;
+    out(size3, BUFFER)?;
     if !size2.is_null() {
         *size2 = BUFFER;
     }

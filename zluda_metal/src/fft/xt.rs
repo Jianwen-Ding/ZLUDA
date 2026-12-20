@@ -215,11 +215,7 @@ pub(super) fn xt_query_plan(plan: cufftHandle, query: *mut c_void, kind: cufftXt
 pub(super) unsafe fn get_plan_property_int64(plan: cufftHandle, prop: cufftProperty, v: *mut c_longlong)
                                              -> cufftResult {
     prop_ok(plan, prop)?;
-    if v.is_null() {
-        return Err(cufftError_t::INVALID_VALUE);
-    }
-    *v = props().lock().unwrap().get(&(plan, prop)).copied().unwrap_or(0);
-    Ok(())
+    crate::out(v, props().lock().unwrap().get(&(plan, prop)).copied().unwrap_or(0), cufftError_t::INVALID_VALUE)
 }
 
 pub(super) fn set_plan_property_int64(plan: cufftHandle, prop: cufftProperty, v: c_longlong) -> cufftResult {

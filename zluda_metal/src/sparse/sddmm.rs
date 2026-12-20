@@ -108,11 +108,7 @@ pub(crate) unsafe fn s_d_d_m_m_buffer_size(h: cusparseHandle_t, opa: cusparseOpe
                                            size: *mut usize) -> cusparseStatus_t {
     handle(h)?;
     operands(opa, opb, a, b, c, compute)?;
-    if size.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *size = BUFFER;
-    Ok(())
+    out(size, BUFFER)
 }
 
 pub(crate) unsafe fn s_d_d_m_m_preprocess(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t,

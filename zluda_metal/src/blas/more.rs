@@ -320,11 +320,7 @@ undeclared! {
     }
     fn cublasGetFixedPointEmulationMantissaBitCountPointer(h: cublasHandle_t, p: *mut *mut c_int) {
         check(h)?;
-        if p.is_null() {
-            return Err(cublasError_t::INVALID_VALUE);
-        }
-        *p = hd(h).emu[5] as usize as *mut c_int;
-        Ok(())
+        crate::out(p, hd(h).emu[5] as usize as *mut c_int, cublasError_t::INVALID_VALUE)
     }
 }
 

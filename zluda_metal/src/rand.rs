@@ -760,25 +760,13 @@ entry! {
         Ok(())
     }
     fn curandGetScrambleConstants32(c: *mut *const u32) {
-        if c.is_null() {
-            return Err(CURAND_STATUS_OUT_OF_RANGE);
-        }
-        *c = tables().2.as_ptr();
-        Ok(())
+        crate::out(c, tables().2.as_ptr(), CURAND_STATUS_OUT_OF_RANGE)
     }
     fn curandGetScrambleConstants64(c: *mut *const u64) {
-        if c.is_null() {
-            return Err(CURAND_STATUS_OUT_OF_RANGE);
-        }
-        *c = tables().3.as_ptr();
-        Ok(())
+        crate::out(c, tables().3.as_ptr(), CURAND_STATUS_OUT_OF_RANGE)
     }
     fn curandGetVersion(v: *mut c_int) {
-        if v.is_null() {
-            return Err(CURAND_STATUS_OUT_OF_RANGE);
-        }
-        *v = 10304;
-        Ok(())
+        crate::out(v, 10304, CURAND_STATUS_OUT_OF_RANGE)
     }
     fn curandGetProperty(kind: c_int, v: *mut c_int) {
         if v.is_null() {

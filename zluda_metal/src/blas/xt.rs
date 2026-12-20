@@ -257,11 +257,7 @@ undeclared! {
         Ok(())
     }
     fn cublasXtMaxBoards(boards: *mut c_int) {
-        if boards.is_null() {
-            return Err(cublasError_t::INVALID_VALUE);
-        }
-        *boards = 1;
-        Ok(())
+        crate::out(boards, 1, cublasError_t::INVALID_VALUE)
     }
     fn cublasXtDeviceSelect(h: cublasXtHandle_t, nb: c_int, ids: *const c_int) {
         let x = h.as_mut().ok_or(cublasError_t::NOT_INITIALIZED)?;
@@ -286,11 +282,7 @@ undeclared! {
     }
     fn cublasXtGetBlockDim(h: cublasXtHandle_t, v: *mut c_int) {
         let x = h.as_ref().ok_or(cublasError_t::NOT_INITIALIZED)?;
-        if v.is_null() {
-            return Err(cublasError_t::INVALID_VALUE);
-        }
-        *v = x.block_dim;
-        Ok(())
+        crate::out(v, x.block_dim, cublasError_t::INVALID_VALUE)
     }
     fn cublasXtSetPinningMemMode(h: cublasXtHandle_t, v: c_int) {
         let x = h.as_mut().ok_or(cublasError_t::NOT_INITIALIZED)?;
@@ -303,11 +295,7 @@ undeclared! {
     }
     fn cublasXtGetPinningMemMode(h: cublasXtHandle_t, v: *mut c_int) {
         let x = h.as_ref().ok_or(cublasError_t::NOT_INITIALIZED)?;
-        if v.is_null() {
-            return Err(cublasError_t::INVALID_VALUE);
-        }
-        *v = x.pinning;
-        Ok(())
+        crate::out(v, x.pinning, cublasError_t::INVALID_VALUE)
     }
     fn cublasXtSetCpuRoutine(h: cublasXtHandle_t, op: c_int, t: c_int, f: *mut c_void) {
         let _ = (f, h.as_ref().ok_or(cublasError_t::NOT_INITIALIZED)?);

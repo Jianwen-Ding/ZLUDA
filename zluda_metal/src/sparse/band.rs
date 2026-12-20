@@ -88,11 +88,7 @@ fn work_bytes<T: Band>(kl: i64, m: i64, cnt: i64) -> usize {
 }
 
 unsafe fn size_out(p: *mut usize, v: usize) -> R {
-    if p.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *p = v;
-    Ok(())
+    out(p, v)
 }
 
 /// Solves `cnt` systems: thread g's band entries of row r at g cs + r ce, its right-hand side / solution entry r at

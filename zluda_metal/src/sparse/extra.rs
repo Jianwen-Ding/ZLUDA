@@ -244,14 +244,6 @@ unsafe fn legacy<'a>(d: cusparseMatDescr_t) -> Option<&'a MatDescr> {
     (d as *const MatDescr).as_ref()
 }
 
-unsafe fn out<T>(p: *mut T, v: T) -> R {
-    if p.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *p = v;
-    Ok(())
-}
-
 fn format_code(f: Format) -> cusparseFormat_t {
     match f {
         Format::Csr => cusparseFormat_t::CUSPARSE_FORMAT_CSR,

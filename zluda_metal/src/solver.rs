@@ -954,11 +954,7 @@ macro_rules! entry {
 }
 
 unsafe fn lwork(p: *mut c_int, v: c_int) -> R {
-    if p.is_null() {
-        return Err(CUSOLVER_STATUS_INVALID_VALUE);
-    }
-    *p = v.max(1);
-    Ok(())
+    crate::out(p, v.max(1), CUSOLVER_STATUS_INVALID_VALUE)
 }
 
 unsafe fn bytes(dev: *mut usize, host: *mut usize, v: usize) -> R {
@@ -1172,18 +1168,10 @@ entry! {
     }
     fn cusolverDnGetStream(handle: cusolverDnHandle_t, stream: *mut *mut c_void) {
         let h = hd(handle)?;
-        if stream.is_null() {
-            return Err(CUSOLVER_STATUS_INVALID_VALUE);
-        }
-        *stream = h.stream;
-        Ok(())
+        crate::out(stream, h.stream, CUSOLVER_STATUS_INVALID_VALUE)
     }
     fn cusolverGetVersion(version: *mut c_int) {
-        if version.is_null() {
-            return Err(CUSOLVER_STATUS_INVALID_VALUE);
-        }
-        *version = 11600;
-        Ok(())
+        crate::out(version, 11600, CUSOLVER_STATUS_INVALID_VALUE)
     }
     fn cusolverGetProperty(ty: c_int, value: *mut c_int) {
         if value.is_null() {

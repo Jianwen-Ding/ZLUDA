@@ -257,6 +257,10 @@ const POINTER_MODE_DEVICE: cusparsePointerMode_t = cusparsePointerMode_t::CUSPAR
 
 type R = cusparseStatus_t;
 
+unsafe fn out<T>(p: *mut T, v: T) -> R {
+    crate::out(p, v, cusparseError_t::INVALID_VALUE)
+}
+
 fn fail(msg: impl std::fmt::Display, st: cusparseError_t) -> cusparseError_t {
     if std::env::var_os("ZLUDA_SPARSE_TRACE").is_some() || st == cusparseError_t::EXECUTION_FAILED {
         eprintln!("[zluda sparse] {msg}");
@@ -1055,11 +1059,7 @@ pub(crate) unsafe fn get_pointer_mode(h: cusparseHandle_t, m: &mut cusparsePoint
 
 pub(crate) unsafe fn get_version(h: cusparseHandle_t, v: *mut c_int) -> cusparseStatus_t {
     handle(h)?;
-    if v.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *v = VERSION.0 * 1000 + VERSION.1 * 100 + VERSION.2;
-    Ok(())
+    out(v, VERSION.0 * 1000 + VERSION.1 * 100 + VERSION.2)
 }
 
 pub(crate) unsafe fn get_property(kind: libraryPropertyType, v: *mut c_int) -> cusparseStatus_t {
@@ -1133,11 +1133,7 @@ pub(crate) unsafe fn sp_mat_get_size(d: cusparseConstSpMatDescr_t, rows: *mut i6
 
 pub(crate) unsafe fn sp_mat_get_values(d: cusparseSpMatDescr_t, v: *mut *mut c_void) -> cusparseStatus_t {
     let d = self::d(d)?;
-    if v.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *v = d.vals as *mut c_void;
-    Ok(())
+    out(v, d.vals as *mut c_void)
 }
 
 pub(crate) unsafe fn sp_mat_set_values(d: cusparseSpMatDescr_t, v: *mut c_void) -> cusparseStatus_t {
@@ -1191,11 +1187,7 @@ pub(crate) unsafe fn destroy_dn_vec(d: cusparseConstDnVecDescr_t) -> cusparseSta
 
 pub(crate) unsafe fn dn_vec_get_values(d: cusparseDnVecDescr_t, v: *mut *mut c_void) -> cusparseStatus_t {
     let d = self::d(d)?;
-    if v.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *v = d.values as *mut c_void;
-    Ok(())
+    out(v, d.values as *mut c_void)
 }
 
 pub(crate) unsafe fn dn_vec_set_values(d: cusparseDnVecDescr_t, v: *mut c_void) -> cusparseStatus_t {
@@ -1229,11 +1221,7 @@ pub(crate) unsafe fn destroy_dn_mat(d: cusparseConstDnMatDescr_t) -> cusparseSta
 
 pub(crate) unsafe fn dn_mat_get_values(d: cusparseDnMatDescr_t, v: *mut *mut c_void) -> cusparseStatus_t {
     let d = self::d(d)?;
-    if v.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *v = d.values as *mut c_void;
-    Ok(())
+    out(v, d.values as *mut c_void)
 }
 
 pub(crate) unsafe fn dn_mat_set_values(d: cusparseDnMatDescr_t, v: *mut c_void) -> cusparseStatus_t {
@@ -1246,11 +1234,7 @@ pub(crate) unsafe fn sp_m_v_buffer_size(h: cusparseHandle_t, _op: cusparseOperat
                                         _beta: *const c_void, _y: cusparseDnVecDescr_t, _compute: cudaDataType,
                                         _alg: cusparseSpMVAlg_t, size: *mut usize) -> cusparseStatus_t {
     handle(h)?;
-    if size.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *size = 0;
-    Ok(())
+    out(size, 0)
 }
 
 pub(crate) unsafe fn sp_m_v_preprocess(h: cusparseHandle_t, _op: cusparseOperation_t, _alpha: *const c_void,
@@ -1274,11 +1258,7 @@ pub(crate) unsafe fn sp_m_m_buffer_size(h: cusparseHandle_t, _opa: cusparseOpera
                                         _compute: cudaDataType, _alg: cusparseSpMMAlg_t,
                                         size: *mut usize) -> cusparseStatus_t {
     handle(h)?;
-    if size.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *size = 0;
-    Ok(())
+    out(size, 0)
 }
 
 pub(crate) unsafe fn sp_m_m_preprocess(h: cusparseHandle_t, _opa: cusparseOperation_t, _opb: cusparseOperation_t,

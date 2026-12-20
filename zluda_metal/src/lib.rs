@@ -23,6 +23,15 @@ macro_rules! library_entries {
     )*};
 }
 
+/// Writes `v` through a caller's out-pointer, or fails with `null` if the pointer is null.
+unsafe fn out<T, E>(p: *mut T, v: T, null: E) -> Result<(), E> {
+    if p.is_null() {
+        return Err(null);
+    }
+    *p = v;
+    Ok(())
+}
+
 pub mod agx;
 pub mod blas;
 pub mod fft;

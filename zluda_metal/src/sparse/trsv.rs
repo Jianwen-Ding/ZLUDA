@@ -405,11 +405,7 @@ pub(crate) unsafe fn sp_s_v_buffer_size(h: cusparseHandle_t, _op: cusparseOperat
     handle(h)?;
     super::d(d)?;
     vec_check(super::d(a)?, x, y, compute)?;
-    if size.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *size = BUFFER;
-    Ok(())
+    out(size, BUFFER)
 }
 
 pub(crate) unsafe fn sp_s_v_analysis(h: cusparseHandle_t, op: cusparseOperation_t, _alpha: *const c_void,
@@ -465,11 +461,7 @@ pub(crate) unsafe fn sp_s_m_buffer_size(h: cusparseHandle_t, _opa: cusparseOpera
     handle(h)?;
     super::d(d)?;
     mat_check(super::d(a)?, opb, b, c, compute)?;
-    if size.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *size = BUFFER;
-    Ok(())
+    out(size, BUFFER)
 }
 
 pub(crate) unsafe fn sp_s_m_analysis(h: cusparseHandle_t, opa: cusparseOperation_t, opb: cusparseOperation_t,

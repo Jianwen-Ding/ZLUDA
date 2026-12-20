@@ -178,14 +178,6 @@ pub(super) unsafe fn to_dense(a: &SpMat, values: u64, rs: i64, cs: i64) -> R {
     Ok(())
 }
 
-unsafe fn out<T>(p: *mut T, v: T) -> R {
-    if p.is_null() {
-        return Err(cusparseError_t::INVALID_VALUE);
-    }
-    *p = v;
-    Ok(())
-}
-
 fn bsr(brows: i64, bcols: i64, bnnz: i64, rb: i64, cb: i64, offsets: *const c_void, ind: *const c_void,
        vals: *const c_void, ot: cusparseIndexType_t, it: cusparseIndexType_t, base: cusparseIndexBase_t,
        vtype: cudaDataType, order: cusparseOrder_t) -> Result<SpMat, cusparseError_t> {

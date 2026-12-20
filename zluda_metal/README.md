@@ -436,6 +436,10 @@ in its tanh form; f16 / bf16 computed in f32). The heuristic returns one algorit
 `tests/blaslt/test_blaslt.py` checks it against numpy (311 cases), `tests/blaslt/test_blaslt_extra.py` (10 cases, from
 the dreamy-clarke line) types, transposes and orders again, `tests/blaslt/test_blaslt_more.py` (5 cases) the helper
 API of `src/blaslt/more.rs`.
+Every cuBLASLt entry point is declared by `cuda_macros::cublaslt_function_declarations!` (`cuda_types::cublaslt`'s
+types; `cublasLtGetVersion` / `cublasLtGetProperty` report 12.4.0, the libcublasLt.so.12 this stands in for), and
+all of them are implemented. The `*ForStream` variants, the `*Init` functions without a size, the grouped layouts and
+the emulation descriptor, which `cuda_types::cublaslt` does not declare, are exported alongside.
 
 * `cublasLtCreate Destroy GetVersion GetCudartVersion`, `MatmulDescCreate/Destroy/Set/GetAttribute` (compute and
   scale type, pointer mode, transposes, epilogue, bias pointer and batch stride), `MatrixLayoutCreate/Destroy/Set/

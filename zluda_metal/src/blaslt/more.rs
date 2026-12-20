@@ -15,32 +15,28 @@ pub struct EmulationDesc {
 }
 pub type cublasLtEmulationDesc_t = *mut EmulationDesc;
 
+opaque! {
+    EmulationDesc => EmulationDesc,
+}
+
 /// An emulation descriptor attribute's width in bytes: strategy, special values mask, mantissa control, the two
 /// bit counts and the offset (32-bit), the device pointer for the bit count used (64-bit)
-fn emulation_width(attr: u32) -> Result<usize, cublasStatus_t> {
+fn emulation_width(attr: u32) -> Result<usize, cublasError_t> {
     match attr {
         0..=4 => Ok(4),
         5 => Ok(8),
-        _ => Err(CUBLAS_STATUS_INVALID_VALUE),
+        _ => Err(cublasError_t::INVALID_VALUE),
     }
 }
 
 /// Writes `v` into the caller's storage of `size` bytes, if it fits
-unsafe fn init_in_place<T>(p: *mut T, size: usize, v: T) -> R {
-    if p.is_null() || size < std::mem::size_of::<T>() || (p as usize) % std::mem::align_of::<T>() != 0 {
-        return Err(CUBLAS_STATUS_INVALID_VALUE);
+unsafe fn init_in_place<T: Opaque>(p: *mut T, size: usize, v: T::Data) -> R {
+    let p = p as *mut T::Data;
+    if p.is_null() || size < std::mem::size_of::<T::Data>() || (p as usize) % std::mem::align_of::<T::Data>() != 0 {
+        return Err(cublasError_t::INVALID_VALUE);
     }
     std::ptr::write(p, v);
     Ok(())
-}
-
-fn new_matmul_desc(compute: c_int, scale: u32) -> MatmulDesc {
-    MatmulDesc { compute, scale, pointer_mode: 0, ta: OP_N, tb: OP_N, epilogue: EPI_DEFAULT, bias: 0, bias_stride: 0 }
-}
-
-fn new_layout(ty: u32, rows: u64, cols: u64, ld: i64) -> Result<Layout, cublasStatus_t> {
-    type_name(ty).ok_or(CUBLAS_STATUS_NOT_SUPPORTED)?;
-    Ok(Layout { ty, order: ORDER_COL, rows, cols, ld, batch: 1, stride: 0 })
 }
 
 /// The heuristics cache's capacity as set (nothing is cached: there is one algorithm)
@@ -64,81 +60,91 @@ const _: () = assert!(std::mem::size_of::<Preference>() <= PREFERENCE_OPAQUE);
 const _: () = assert!(std::mem::size_of::<TransformDesc>() <= TRANSFORM_OPAQUE);
 const _: () = assert!(std::mem::size_of::<EmulationDesc>() <= EMULATION_OPAQUE);
 
-entry! {
-    // libraryPropertyType: major, minor, patch of the version cublasLtGetVersion reports (12.4.0)
-    fn cublasLtGetProperty(kind: c_int, value: *mut c_int) {
-        if value.is_null() {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-        *value = match kind {
-            0 => 12,
-            1 => 4,
-            2 => 0,
-            _ => return Err(CUBLAS_STATUS_INVALID_VALUE),
-        };
-        Ok(())
-    }
-    fn cublasLtHeuristicsCacheGetCapacity(capacity: *mut usize) {
-        if capacity.is_null() {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
-        }
-        *capacity = CACHE_CAPACITY.load(Ordering::Relaxed);
-        Ok(())
-    }
-    fn cublasLtHeuristicsCacheSetCapacity(capacity: usize) {
-        CACHE_CAPACITY.store(capacity, Ordering::Relaxed);
-        Ok(())
-    }
+
+// libraryPropertyType: major, minor, patch of the version cublasLtGetVersion reports
+pub(crate) unsafe fn get_property(kind: libraryPropertyType, value: &mut c_int) -> R {
+    *value = match kind {
+        libraryPropertyType::MAJOR_VERSION => VERSION.0,
+        libraryPropertyType::MINOR_VERSION => VERSION.1,
+        libraryPropertyType::PATCH_LEVEL => VERSION.2,
+        _ => return Err(cublasError_t::INVALID_VALUE),
+    };
+    Ok(())
+}
+
+pub(crate) unsafe fn heuristics_cache_get_capacity(capacity: &mut usize) -> R {
+    *capacity = CACHE_CAPACITY.load(Ordering::Relaxed);
+    Ok(())
+}
+
+pub(crate) unsafe fn heuristics_cache_set_capacity(capacity: usize) -> R {
+    CACHE_CAPACITY.store(capacity, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Sets the instruction sets the host code must not use and returns the previous mask (the host code uses none
+/// selectively, so the mask has no effect)
+pub(crate) unsafe fn disable_cpu_instructions_set_mask(mask: c_uint) -> c_uint {
+    CPU_MASK.swap(mask, Ordering::Relaxed)
+}
+
+pub(crate) unsafe fn matmul_desc_init_internal(d: cublasLtMatmulDesc_t, size: usize, compute: cublasComputeType_t,
+                                               scale: cudaDataType) -> R {
+    init_in_place(d, size, new_matmul_desc(compute, scale))
+}
+
+pub(crate) unsafe fn matrix_layout_init_internal(l: cublasLtMatrixLayout_t, size: usize, ty: cudaDataType, rows: u64,
+                                                 cols: u64, ld: i64) -> R {
+    init_in_place(l, size, new_layout(ty, rows, cols, ld)?)
+}
+
+pub(crate) unsafe fn matmul_preference_init_internal(p: cublasLtMatmulPreference_t, size: usize) -> R {
+    init_in_place(p, size, Preference { attrs: [0; 12] })
+}
+
+undeclared! {
     fn cublasLtMatmulAlgoGetHeuristicForStream(h: cublasLtHandle_t, desc: cublasLtMatmulDesc_t,
                                                a: cublasLtMatrixLayout_t, b: cublasLtMatrixLayout_t,
                                                c: cublasLtMatrixLayout_t, d: cublasLtMatrixLayout_t,
                                                _pref: cublasLtMatmulPreference_t, requested: c_int,
-                                               results: *mut HeuristicResult, count: *mut c_int, _stream: *mut c_void) {
+                                               results: *mut cublasLtMatmulHeuristicResult_t, count: *mut c_int,
+                                               _stream: cudaStream_t) {
         heuristic(h, desc, [a, b, c, d], requested, results, count)
     }
 
-    fn cublasLtMatmulDescInit_internal(d: cublasLtMatmulDesc_t, size: usize, compute: c_int, scale: u32) {
-        init_in_place(d, size, new_matmul_desc(compute, scale))
-    }
-    fn cublasLtMatmulDescInit(d: cublasLtMatmulDesc_t, compute: c_int, scale: u32) {
+    fn cublasLtMatmulDescInit(d: cublasLtMatmulDesc_t, compute: cublasComputeType_t, scale: cudaDataType) {
         init_in_place(d, MATMUL_DESC_OPAQUE, new_matmul_desc(compute, scale))
     }
-    fn cublasLtMatrixLayoutInit_internal(l: cublasLtMatrixLayout_t, size: usize, ty: u32, rows: u64, cols: u64,
-                                         ld: i64) {
-        init_in_place(l, size, new_layout(ty, rows, cols, ld)?)
-    }
-    fn cublasLtMatrixLayoutInit(l: cublasLtMatrixLayout_t, ty: u32, rows: u64, cols: u64, ld: i64) {
+    fn cublasLtMatrixLayoutInit(l: cublasLtMatrixLayout_t, ty: cudaDataType, rows: u64, cols: u64, ld: i64) {
         init_in_place(l, LAYOUT_OPAQUE, new_layout(ty, rows, cols, ld)?)
-    }
-    fn cublasLtMatmulPreferenceInit_internal(p: cublasLtMatmulPreference_t, size: usize) {
-        init_in_place(p, size, Preference { attrs: [0; 12] })
     }
     fn cublasLtMatmulPreferenceInit(p: cublasLtMatmulPreference_t) {
         init_in_place(p, PREFERENCE_OPAQUE, Preference { attrs: [0; 12] })
     }
-    fn cublasLtMatrixTransformDescInit(d: cublasLtMatrixTransformDesc_t, scale: u32) {
-        init_in_place(d, TRANSFORM_OPAQUE, TransformDesc { scale, pointer_mode: 0, ta: OP_N, tb: OP_N })
+    fn cublasLtMatrixTransformDescInit(d: cublasLtMatrixTransformDesc_t, scale: cudaDataType) {
+        init_in_place(d, TRANSFORM_OPAQUE, new_transform_desc(scale))
     }
 
     // grouped layouts (a different shape per group) are not supported by Matmul
-    fn cublasLtGroupedMatrixLayoutCreate(_l: *mut cublasLtMatrixLayout_t, _ty: u32, _groups: c_int,
+    fn cublasLtGroupedMatrixLayoutCreate(_l: *mut cublasLtMatrixLayout_t, _ty: cudaDataType, _groups: c_int,
                                          _rows: *const c_void, _cols: *const c_void, _ld: *const c_void) {
-        Err(CUBLAS_STATUS_NOT_SUPPORTED)
+        Err(cublasError_t::NOT_SUPPORTED)
     }
-    fn cublasLtGroupedMatrixLayoutInit_internal(_l: cublasLtMatrixLayout_t, _size: usize, _ty: u32, _groups: c_int,
-                                                _rows: *const c_void, _cols: *const c_void, _ld: *const c_void) {
-        Err(CUBLAS_STATUS_NOT_SUPPORTED)
+    fn cublasLtGroupedMatrixLayoutInit_internal(_l: cublasLtMatrixLayout_t, _size: usize, _ty: cudaDataType,
+                                                _groups: c_int, _rows: *const c_void, _cols: *const c_void,
+                                                _ld: *const c_void) {
+        Err(cublasError_t::NOT_SUPPORTED)
     }
-    fn cublasLtGroupedMatrixLayoutInit(_l: cublasLtMatrixLayout_t, _ty: u32, _groups: c_int, _rows: *const c_void,
-                                       _cols: *const c_void, _ld: *const c_void) {
-        Err(CUBLAS_STATUS_NOT_SUPPORTED)
+    fn cublasLtGroupedMatrixLayoutInit(_l: cublasLtMatrixLayout_t, _ty: cudaDataType, _groups: c_int,
+                                       _rows: *const c_void, _cols: *const c_void, _ld: *const c_void) {
+        Err(cublasError_t::NOT_SUPPORTED)
     }
 
     fn cublasLtEmulationDescCreate(d: *mut cublasLtEmulationDesc_t) {
         if d.is_null() {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
+            return Err(cublasError_t::INVALID_VALUE);
         }
-        *d = Box::into_raw(Box::new(EmulationDesc { attrs: [0; 6] }));
+        *d = wrap(EmulationDesc { attrs: [0; 6] });
         Ok(())
     }
     fn cublasLtEmulationDescInit_internal(d: cublasLtEmulationDesc_t, size: usize) {
@@ -148,31 +154,22 @@ entry! {
         init_in_place(d, EMULATION_OPAQUE, EmulationDesc { attrs: [0; 6] })
     }
     fn cublasLtEmulationDescDestroy(d: cublasLtEmulationDesc_t) {
-        if !d.is_null() {
-            drop(Box::from_raw(d));
-        }
+        free(d);
         Ok(())
     }
-    fn cublasLtEmulationDescSetAttribute(d: cublasLtEmulationDesc_t, attr: u32, buf: *const c_void, size: usize) {
-        let d = d.as_mut().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+    fn cublasLtEmulationDescSetAttribute(desc: cublasLtEmulationDesc_t, attr: u32, buf: *const c_void, size: usize) {
+        let desc = d_mut(desc)?;
         let w = emulation_width(attr)?;
         if size != w {
-            return Err(CUBLAS_STATUS_INVALID_VALUE);
+            return Err(cublasError_t::INVALID_VALUE);
         }
-        d.attrs[attr as usize] = read_attr(buf, size)?;
+        desc.attrs[attr as usize] = read_attr(buf, size)?;
         Ok(())
     }
-    fn cublasLtEmulationDescGetAttribute(d: cublasLtEmulationDesc_t, attr: u32, buf: *mut c_void, size: usize,
+    fn cublasLtEmulationDescGetAttribute(desc: cublasLtEmulationDesc_t, attr: u32, buf: *mut c_void, size: usize,
                                          written: *mut usize) {
-        let d = d.as_ref().ok_or(CUBLAS_STATUS_INVALID_VALUE)?;
+        let desc = d(desc)?;
         let w = emulation_width(attr)?;
-        write_attr(buf, size, written, d.attrs[attr as usize], w)
+        write_attr(buf, size, written, desc.attrs[attr as usize], w)
     }
-}
-
-/// Sets the instruction sets the host code must not use and returns the previous mask (the host code uses none
-/// selectively, so the mask has no effect)
-#[no_mangle]
-pub unsafe extern "system" fn cublasLtDisableCpuInstructionsSetMask(mask: u32) -> u32 {
-    CPU_MASK.swap(mask, Ordering::Relaxed)
 }

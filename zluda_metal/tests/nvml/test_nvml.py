@@ -122,7 +122,7 @@ def main():
         r = getattr(l, f)(dev, buf, 96) if f == "nvmlDeviceGetSerial" else getattr(l, f)(dev, arg)
         assert r == 3, (f, r)
     st = ctypes.c_int()
-    assert l.nvmlDeviceGetP2PStatus(dev, dev, 0, ctypes.byref(st)) == 0 and st.value == 4
+    assert l.nvmlDeviceGetP2PStatus(dev, dev, 0, ctypes.byref(st)) == 0 and st.value == 5  # NVML_P2P_STATUS_NOT_SUPPORTED
     assert l.nvmlSystemGetCudaDriverVersion_v2(ctypes.byref(v)) == 0 and v.value >= 12000
     drv = ctypes.c_int()
     assert l.cuDriverGetVersion(ctypes.byref(drv)) == 0 and drv.value == v.value

@@ -451,8 +451,7 @@ fn device_get_p2_p_status(
 ) -> nvmlReturn_t {
     dev(a)?;
     dev(b)?;
-    // 4, as this has always answered (cuda_types names 4 NVML_P2P_STATUS_DISABLED_BY_REGKEY)
-    *status = nvmlGpuP2PStatus_t::NVML_P2P_STATUS_DISABLED_BY_REGKEY;
+    *status = nvmlGpuP2PStatus_t::NVML_P2P_STATUS_NOT_SUPPORTED;
     Ok(())
 }
 
